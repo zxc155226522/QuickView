@@ -65,6 +65,18 @@ New-Item -ItemType Directory -Force $releaseDir | Out-Null
 $exePath = Join-Path $ProjectPath "out\build\Release-LTO\QuickView.exe"
 Copy-Item $exePath $releaseDir -Force
 
+# 拷贝彩色文字图标目录（文件类型角标依赖；缺失会导致角标显示为白页/通用图标）
+$iconsSrc = Join-Path $ProjectPath "QuickView\icons"
+Copy-Item $iconsSrc $releaseDir -Recurse -Force -Exclude "__pycache__"
+
+# 拷贝缩略图提供器 DLL（资源管理器 Shell 扩展依赖；缺失会导致缩略图不生效）
+$dllSrc = Join-Path $ProjectPath "out\build\Release-LTO\QuickViewThumbnailProvider.dll"
+if (Test-Path $dllSrc) {
+    Copy-Item $dllSrc $releaseDir -Force
+} else {
+    Write-Host "  警告: 未找到 QuickViewThumbnailProvider.dll，缩略图 Shell 扩展将失效！" -ForegroundColor Red
+}
+
 # 删除 junction
 cmd /c rmdir $JunctionPath 2>$null
 

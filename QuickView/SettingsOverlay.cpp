@@ -379,8 +379,13 @@ bool SettingsOverlay::RegisterAssociations() {
     // carrying the thumbnail handler. Raster formats keep the shared
     // QuickView.Image ProgID, so their fast in-process/system thumbnails are
     // untouched (registering a handler on the shared ProgID would hijack jpg/png).
-    static const wchar_t* kVectorThumbExts[] = {
-        L".cdr", L".cmx", L".plt", L".dxf", L".dwg", L".pdf", L".ai", L".svg", L".svgz"
+    // Provider 真正接管的扩展名清单（与 ThumbnailProvider.cpp 的 kThumbnailExts 保持一致）。
+    // 扩展名级 DefaultIcon / ShellEx 只注册此清单：这些格式系统本身不生成好缩略图，
+    // 由我们的文字角标 + 缩略图 provider 接管；其余光栅格式(jpg/png 等)不在此列，
+    // 以免 .ext\DefaultIcon 覆盖系统原生照片缩略图图标。
+    static const wchar_t* kThumbnailExts[] = {
+        L".cdr", L".cmx", L".plt", L".dxf", L".dwg", L".pdf", L".ai", L".svg", L".svgz",
+        L".tif", L".tiff"
     };
 
     HKEY hKey;
@@ -416,9 +421,12 @@ bool SettingsOverlay::RegisterAssociations() {
     // ========================================================================
     // 每扩展名独立 ProgID：列表/详情/平铺视图显示各自彩色文字图标。
     // 根因：一个 ProgID 只能配一个 DefaultIcon，而 QuickView.Vector/Image
-    // 各只有一个 exe 图标，无法给每种格式配不同图标；且 .ext\DefaultIcon 在
-    // 扩展名已指向 ProgID 时被系统忽略。故为每种扩展名建 QuickView.<EXT>，
-    // 各自 DefaultIcon=<iconsDir>\<EXT>.ico。
+    // 各只有一个 exe 图标，无法给每种格式配不同图标。故为每种扩展名建
+    // QuickView.<EXT>，各自 ProgID 级 DefaultIcon=<iconsDir>\<EXT>.ico。
+    // 关键修正：扩展名级 .ext\DefaultIcon 优先级高于 ProgID/UserChoice，并不会
+    // "被忽略"；下方循环对 provider 接管的格式额外写 .ext\DefaultIcon，彻底绕过
+    // UserChoice 让角标在所有视图稳定生效（此前 register_text_icons.py 的本职，
+    // 但它在构建/发布流程中从未被调用，故角标长期缺失）。
     // 缩略图由该 ProgID 的 ShellEx 指向我们的 IThumbnailProvider（与 .ext 级
     // ShellEx 并存，优先级最高），故缩略图视图不受影响。
     // 例外：.ico 系统原生即显示图标内容，覆盖成文字标签会丢失预览，故跳过。
@@ -438,6 +446,19 @@ bool SettingsOverlay::RegisterAssociations() {
         SafeRegSetString(HKEY_CURRENT_USER, (pidKey + L"\\ShellEx\\" + qvThumbIID).c_str(), NULL, qvClsid);
         // .ext 默认指向本扩展名 ProgID
         SafeRegSetString(HKEY_CURRENT_USER, (L"Software\\Classes\\" + std::wstring(extStr)).c_str(), NULL, pid.c_str());
+
+        // [Fix] 扩展名级 DefaultIcon：优先级高于 ProgID/UserChoice，强制显示专用文字角标。
+        // 仅对 provider 真正接管的格式(kThumbnailExts)写入，避免覆盖 jpg/png 等光栅格式
+        // 的系统原生照片缩略图图标。
+        bool isThumbFormat = false;
+        for (const wchar_t* t : kThumbnailExts) {
+            if (QuickView::ExtEqualsIgnoreCase(extStr, t)) { isThumbFormat = true; break; }
+        }
+        if (isThumbFormat) {
+            SafeRegSetString(HKEY_CURRENT_USER,
+                (L"Software\\Classes\\" + std::wstring(extStr) + L"\\DefaultIcon").c_str(), NULL,
+                (iconsDir + L"\\" + std::wstring(extStr.substr(1)) + L".ico").c_str());
+        }
     }
 
     // 4. For each USER-SELECTED extension: OpenWithList / OpenWithProgids 清理。
@@ -558,7 +579,7 @@ bool SettingsOverlay::RegisterAssociations() {
             // svg/ai/pdf/... file through our provider regardless of which
             // app (WPS/Edge) holds the default-app UserChoice hash. WPS/Edge
             // do NOT register any .ext-level ShellEx, so this is safe and wins.
-            for (const wchar_t* vExt : kVectorThumbExts) {
+            for (const wchar_t* vExt : kThumbnailExts) {
                 std::wstring shellexKeyExt = L"Software\\Classes\\" + std::wstring(vExt) +
                                               L"\\ShellEx\\" + std::wstring(thumbnailIID);
                 SafeRegSetString(HKEY_CURRENT_USER, shellexKeyExt.c_str(), NULL, clsid);
