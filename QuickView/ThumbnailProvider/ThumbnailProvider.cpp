@@ -568,6 +568,7 @@ namespace {
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.DrawImage(badge, x, y, bw, bh);   // 仅胶囊区(实色)覆盖，背景透明不覆盖
     }
+
 }
 
 // ============================================================================
