@@ -367,6 +367,13 @@ bool SettingsOverlay::RegisterAssociations() {
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     std::wstring exePathStr = exePath;
 
+    // 图标目录：与 exe 同级的 icons\（文字图标 .ico 由 gen_text_icons.py 生成并随包放置）。
+    // 列表/详情视图用每扩展名 ProgID 的 DefaultIcon 指向各自的 <EXT>.ico。
+    std::wstring exeDir = exePathStr;
+    size_t qvSlash = exeDir.find_last_of(L"\\/");
+    if (qvSlash != std::wstring::npos) exeDir = exeDir.substr(0, qvSlash);
+    std::wstring iconsDir = exeDir + L"\\icons";
+
     // Vector/document formats that take over the shell thumbnail
     // (IThumbnailProvider). These get a DEDICATED ProgID (QuickView.Vector)
     // carrying the thumbnail handler. Raster formats keep the shared
@@ -407,30 +414,36 @@ bool SettingsOverlay::RegisterAssociations() {
     SafeRegSetString(HKEY_CURRENT_USER, L"Software\\Classes\\QuickView.Vector", L"FriendlyTypeName", L"QuickView Vector Image");
 
     // ========================================================================
-    // CRITICAL FIX (2026-08-10): Unconditionally register ALL vector/document
-    // extensions (.ext → QuickView.Vector), regardless of user's "open with"
-    // selection. The .ext → ProgID mapping is the ROOT of the Shell thumbnail
-    // resolution chain:
-    //   .svg → (empty) → Shell cannot find ProgID → IThumbnailProvider never
-    //   called → no thumbnail in Explorer.
-    //
-    // This step is decoupled from the user's FileAssocExts (open-with) choice:
-    // - Thumbnail provider: ALWAYS active for all 9 vector formats
-    // - Double-click open: only for formats user actually selected
+    // 每扩展名独立 ProgID：列表/详情/平铺视图显示各自彩色文字图标。
+    // 根因：一个 ProgID 只能配一个 DefaultIcon，而 QuickView.Vector/Image
+    // 各只有一个 exe 图标，无法给每种格式配不同图标；且 .ext\DefaultIcon 在
+    // 扩展名已指向 ProgID 时被系统忽略。故为每种扩展名建 QuickView.<EXT>，
+    // 各自 DefaultIcon=<iconsDir>\<EXT>.ico。
+    // 缩略图由该 ProgID 的 ShellEx 指向我们的 IThumbnailProvider（与 .ext 级
+    // ShellEx 并存，优先级最高），故缩略图视图不受影响。
+    // 例外：.ico 系统原生即显示图标内容，覆盖成文字标签会丢失预览，故跳过。
     // ========================================================================
-    for (const wchar_t* vExt : kVectorThumbExts) {
-        SafeRegSetString(HKEY_CURRENT_USER, (L"Software\\Classes\\" + std::wstring(vExt)).c_str(), NULL,
-                         L"QuickView.Vector");
+    const wchar_t* qvThumbIID = L"{E357FCCD-A995-4576-B01F-234630154E96}";
+    std::wstring qvClsid = L"{4F8C2A6E-3B5D-4E7F-9A1C-2D3E4F5A6B7C}";
+    for (const auto& extStr : QuickView::SUPPORTED_EXTENSIONS) {
+        if (QuickView::ExtEqualsIgnoreCase(extStr, L".ico")) continue;   // .ico 保持系统原生渲染
+        std::wstring pid = L"QuickView" + std::wstring(extStr);          // e.g. QuickView.cdr
+        std::wstring pidKey = L"Software\\Classes\\" + pid;
+        SafeRegSetString(HKEY_CURRENT_USER, pidKey.c_str(), L"FriendlyTypeName", (L"QuickView " + std::wstring(extStr)).c_str());
+        // 文字图标（扩展名不带点）
+        SafeRegSetString(HKEY_CURRENT_USER, (pidKey + L"\\DefaultIcon").c_str(), NULL,
+                         (iconsDir + L"\\" + std::wstring(extStr.substr(1)) + L".ico").c_str());
+        SafeRegSetString(HKEY_CURRENT_USER, (pidKey + L"\\shell\\open\\command").c_str(), NULL, cmd);
+        // 缩略图处理器
+        SafeRegSetString(HKEY_CURRENT_USER, (pidKey + L"\\ShellEx\\" + qvThumbIID).c_str(), NULL, qvClsid);
+        // .ext 默认指向本扩展名 ProgID
+        SafeRegSetString(HKEY_CURRENT_USER, (L"Software\\Classes\\" + std::wstring(extStr)).c_str(), NULL, pid.c_str());
     }
 
-    // 4. For each USER-SELECTED extension: set up open command, OpenWithList,
-    // and override .ext default for raster formats (vector ones already set above).
-    // NOTE: For vector formats already pointing to QuickView.Vector, this re-writes
-    // the same value — harmless but keeps the single-loop logic simple.
+    // 4. For each USER-SELECTED extension: OpenWithList / OpenWithProgids 清理。
+    // .ext 默认指向 QuickView.<EXT> 已由上方"每扩展名独立 ProgID"循环统一写好，此处不再写。
     for (const auto& extStr : selectedExts) {
-        // Clean up old per-extension ProgID registrations from previous versions
         std::wstring progId = L"QuickView" + extStr;
-        RegDeleteTreeW(HKEY_CURRENT_USER, (L"Software\\Classes\\" + progId).c_str());
 
         // Remove stale OpenWithProgids entries (from older registration scheme)
         HKEY hKey;
@@ -439,17 +452,6 @@ bool SettingsOverlay::RegisterAssociations() {
             RegDeleteValueW(hKey, progId.c_str());
             RegDeleteValueW(hKey, L"QuickView.Image");
             RegCloseKey(hKey);
-        }
-
-        // Set .ext default value. Vector/document formats already set to
-        // QuickView.Vector above; raster formats get QuickView.Image here.
-        bool isVectorThumb = false;
-        for (const wchar_t* t : kVectorThumbExts)
-            if (QuickView::ExtEqualsIgnoreCase(extStr, t)) { isVectorThumb = true; break; }
-        // Only write raster formats (vector ones are unconditionally set above)
-        if (!isVectorThumb) {
-            SafeRegSetString(HKEY_CURRENT_USER, (L"Software\\Classes\\" + extStr).c_str(), NULL,
-                             L"QuickView.Image");
         }
 
         // Also add to OpenWithList — appears in "Open with" context menu
@@ -488,17 +490,12 @@ bool SettingsOverlay::RegisterAssociations() {
     std::wstring capKey = L"Software\\QuickView\\Capabilities\\FileAssociations";
     if (RegCreateKeyExW(HKEY_CURRENT_USER, capKey.c_str(), 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS) {
         for (const auto& extStr : selectedExts) {
-            // Map vector/document formats to QuickView.Vector (the ProgID that carries
-            // our thumbnail provider), raster formats to QuickView.Image. This is only
-            // used when the user (or SetAppAsDefault, step 8b) sets QuickView as the
-            // default app via Windows Settings — the ProgID chosen here becomes the
-            // UserChoice target and thus decides which ShellEx serves the thumbnail.
-            bool isVector = false;
-            for (const wchar_t* t : kVectorThumbExts)
-                if (QuickView::ExtEqualsIgnoreCase(extStr, t)) { isVector = true; break; }
-            const wchar_t* pid = isVector ? L"QuickView.Vector" : L"QuickView.Image";
-            RegSetValueExW(hKey, extStr.c_str(), 0, REG_SZ, (const BYTE*)pid,
-                           (DWORD)(sizeof(wchar_t) * (wcslen(pid) + 1)));
+            // 每个扩展名映射到其独立 ProgID QuickView.<EXT>（自带文字图标 +
+            // 缩略图 ShellEx）。当 SetAppAsDefault / Windows 设置把 QuickView 设为
+            // 默认应用时，UserChoice 目标即此 ProgID，从而列表图标也显示文字图标。
+            std::wstring pid = L"QuickView" + std::wstring(extStr);
+            RegSetValueExW(hKey, extStr.c_str(), 0, REG_SZ, (const BYTE*)pid.c_str(),
+                           (DWORD)(sizeof(wchar_t) * (pid.size() + 1)));
         }
         RegCloseKey(hKey);
     }
@@ -513,15 +510,15 @@ bool SettingsOverlay::RegisterAssociations() {
     // system API (same path as Windows Settings). This writes a VALID UserChoice hash,
     // so WPS/Edge can no longer hijack .svg/.ai/.pdf etc. Respects the user's open-with
     // selection: only formats they actually chose (or all when none selected).
-    for (const wchar_t* vExt : kVectorThumbExts) {
-        bool selected = g_config.FileAssocExts.empty();
-        if (!selected) {
-            for (const auto& s : selectedExts)
-                if (QuickView::ExtEqualsIgnoreCase(s, vExt)) { selected = true; break; }
-        }
-        if (selected) {
-            SetQuickViewAsDefaultForExt(vExt);
-        }
+    // 对所有"用户选择"的扩展名（除 .ico 外）接管默认应用。
+    // 这会经由官方 IApplicationAssociationRegistration 写入带合法哈希的
+    // UserChoice=QuickView.<ext>，使列表/详情视图图标显示各扩展名专属
+    // 文字图标，且双击由 QuickView 打开。
+    // 旧实现只对矢量/文档格式调用，导致光栅/PDF 等格式（.png/.jpg/.pdf…）
+    // 的 UserChoice 仍指向系统默认应用（照片/Edge），文字图标不生效。
+    for (const auto& extStr : selectedExts) {
+        if (QuickView::ExtEqualsIgnoreCase(extStr, L".ico")) continue;
+        SetQuickViewAsDefaultForExt(extStr.c_str());
     }
 
     // [Fix] Register Thumbnail Provider COM DLL for vector/document formats
