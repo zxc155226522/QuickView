@@ -36,9 +36,11 @@ static RVNGString doubleToString(const double value)
 {
 	RVNGString tempString;
 	if (value < 0.0001 && value > -0.0001)
-		tempString.sprintf("0.0000");
+		tempString.sprintf("0.00");
 	else
-		tempString.sprintf("%.4f", value);
+		// [A-Compact] %.4f -> %.2f: 0.01pt 精度足够屏幕显示, 每坐标省 2-3 字节
+		// (2200 万点 * 2 字节 = 44MB 节省)
+		tempString.sprintf("%.2f", value);
 #ifndef __ANDROID__
 	std::string decimalPoint(localeconv()->decimal_point);
 #else

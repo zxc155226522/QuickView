@@ -573,6 +573,10 @@ bool SwatchIsCheckerboard[9] = {true, true, true, false, false, false, false, fa
     bool RoundedCorners = true; // [v3.1.2] Toggle rounded corners
     bool EnableAmbientDimmer = true;    // [v9.0] Toggle background overlay for modals
     bool ShowCdrOutsidePage = true;      // [CDR] 显示页面外（画布外）内容
+    // [B-Simplify] CDR 路径抽稀（Douglas-Peucker）配置
+    bool CdrPathSimplify = true;         // 开关：对超长 path 抽稀
+    float CdrPathSimplifyTolerance = 0.5f; // 容差（pt），越大砍越多，印花场景 0.5 安全
+    int CdrPathSimplifyMinPoints = 200;   // 只对点数超过此值的 path 抽稀（CDR 单 path 平均千点级）
     int FullScreenZoomMode = 0;         // 0=Fit, 1=Auto
 
     // --- Window Size Limits ---

@@ -11777,11 +11777,266 @@ static void ConvertBmpDataUrisToPng(std::string &svg) {
 }
 
 // ----------------------------------------------------------------------------
-// [CDR/CMX] Shared SVG post-processing extracted from LoadCDR.
-// Applies: BMP data URI → PNG conversion → viewBox parsing → whitespace
-// crop → style inlining → page boundary rect insertion → out-of-canvas
-// viewBox expansion.
-// Returns one processed CdrPageData per input page.
+// [B-Simplify] CDR 路径抽稀 (Douglas-Peucker)
+// 对超长 <path d="..."> 做 DP 抽稀, 删除共线中间点, 大幅降低 SVG 体积
+// 仅对点数 > CdrPathSimplifyMinPoints 的 path 生效, 小 path 保持原样
+// ----------------------------------------------------------------------------
+
+// 解析 path d="..." 中 M/L 命令的坐标点, 返回点序列和命令标记
+// 格式: M x,y L x,y L x,y ... 或 M x,y L x,y L x,y ... Z
+struct PathSegment {
+  char cmd;   // 'M' / 'L' / 'Z' 等
+  double x, y;
+};
+
+static size_t ParsePathPoints(const std::string& d, std::vector<PathSegment>& outSegs) {
+  outSegs.clear();
+  size_t i = 0, n = d.size();
+  while (i < n) {
+    // 跳过分隔符（空格/逗号/换行）
+    while (i < n && (d[i] == ' ' || d[i] == ',' || d[i] == '\n' || d[i] == '\r' || d[i] == '\t'))
+      ++i;
+    if (i >= n) break;
+    char c = d[i];
+    if (c == 'M' || c == 'L' || c == 'H' || c == 'V' || c == 'C' ||
+        c == 'Q' || c == 'S' || c == 'T' || c == 'A' || c == 'Z' ||
+        c == 'm' || c == 'l' || c == 'h' || c == 'v' || c == 'c' ||
+        c == 'q' || c == 's' || c == 't' || c == 'a' || c == 'z') {
+      PathSegment seg{};
+      seg.cmd = c;
+      ++i;
+      if (c == 'Z' || c == 'z') {
+        outSegs.push_back(seg);
+        continue;
+      }
+      // 解析坐标（H 只 x, V 只 y, 其他 x,y）
+      auto parseNum = [&](double& val) -> bool {
+        while (i < n && (d[i] == ' ' || d[i] == ',')) ++i;
+        if (i >= n) return false;
+        char* endp = nullptr;
+        val = strtod(d.data() + i, &endp);
+        if (endp == d.data() + i) return false;
+        i = (size_t)(endp - d.data());
+        return true;
+      };
+      if (c == 'H' || c == 'h') {
+        parseNum(seg.x);
+        seg.y = 0; // 占位, 后续会从前一个点补
+      } else if (c == 'V' || c == 'v') {
+        seg.y = 0;
+        parseNum(seg.y);
+        seg.x = 0;
+      } else {
+        parseNum(seg.x);
+        parseNum(seg.y);
+      }
+      outSegs.push_back(seg);
+    } else {
+      ++i; // 跳过未知字符
+    }
+  }
+  return outSegs.size();
+}
+
+// Douglas-Peucker 递归抽稀（栈实现避免爆栈）
+// points: 输入点序列, tolerance: 容差, keep: 标记保留的点
+static void DouglasPeucker(const std::vector<PathSegment>& points,
+                           double tolerance, std::vector<bool>& keep) {
+  size_t n = points.size();
+  if (n < 3) {
+    keep.assign(n, true);
+    return;
+  }
+  keep.assign(n, false);
+  keep[0] = keep[n - 1] = true;
+  // 栈存 [start, end] 区间
+  std::vector<std::pair<size_t, size_t>> stack;
+  stack.reserve(n / 2);
+  stack.push_back({0, n - 1});
+  double tol2 = tolerance * tolerance;
+  while (!stack.empty()) {
+    auto [s, e] = stack.back();
+    stack.pop_back();
+    if (e <= s + 1) continue;
+    // 找区间 [s,e] 内距离起点-终点连线最远的点
+    double maxDist2 = 0;
+    size_t idx = s;
+    double dx = points[e].x - points[s].x;
+    double dy = points[e].y - points[s].y;
+    double len2 = dx * dx + dy * dy;
+    for (size_t i = s + 1; i < e; ++i) {
+      double px = points[i].x - points[s].x;
+      double py = points[i].y - points[s].y;
+      // 点到直线距离 = |cross| / |line|
+      double cross = dx * py - dy * px;
+      double dist2 = (len2 > 1e-12) ? (cross * cross) / len2
+                                     : (px * px + py * py);
+      if (dist2 > maxDist2) {
+        maxDist2 = dist2;
+        idx = i;
+      }
+    }
+    if (maxDist2 > tol2) {
+      keep[idx] = true;
+      stack.push_back({s, idx});
+      stack.push_back({idx, e});
+    }
+  }
+}
+
+// 对单个 <path d="..."> 做 DP 抽稀, 返回抽稀后的 d 字符串
+// 只处理 M/L 序列, 其他命令(C/Q/S/A)原样保留
+static std::string SimplifyPathD(const std::string& d, double tolerance,
+                                 int minPoints) {
+  std::vector<PathSegment> segs;
+  size_t cnt = ParsePathPoints(d, segs);
+  if ((int)cnt < minPoints) return d; // 点数不够, 不抽稀
+
+  // 分段子序列：按 M 命令分段（每个 M 开始一个子路径）
+  std::vector<std::string> outParts;
+  size_t segStart = 0;
+  for (size_t i = 0; i <= segs.size(); ++i) {
+    bool isEnd = (i == segs.size());
+    bool isNewSubpath = !isEnd && (segs[i].cmd == 'M' || segs[i].cmd == 'm') && i > segStart;
+    if (isEnd || isNewSubpath) {
+      // 处理 [segStart, i) 这一段
+      std::vector<PathSegment> sub(segs.begin() + segStart, segs.begin() + i);
+      // 只对纯 L 段（连续 L）抽稀，跳过 C/Q/S/A
+      bool allLine = true;
+      std::vector<size_t> lineIdx;
+      for (size_t j = 0; j < sub.size(); ++j) {
+        char c = sub[j].cmd;
+        if (c == 'L' || c == 'l') lineIdx.push_back(j);
+        else if (c != 'M' && c != 'm' && c != 'Z' && c != 'z') {
+          allLine = false;
+          break;
+        }
+      }
+      if (allLine && lineIdx.size() >= (size_t)minPoints) {
+        // 提取 L 点序列做 DP
+        std::vector<PathSegment> pts;
+        pts.push_back(sub[0]); // M 点作为起点
+        for (size_t j : lineIdx) {
+          PathSegment p = sub[j];
+          // 处理 H/V 的相对/绝对（简化：直接用解析值）
+          if (p.cmd == 'H' || p.cmd == 'h') { p.y = pts.back().y; }
+          if (p.cmd == 'V' || p.cmd == 'v') { p.x = pts.back().x; }
+          pts.push_back(p);
+        }
+        std::vector<bool> keep;
+        DouglasPeucker(pts, tolerance, keep);
+        // 重建子序列：M + 保留的 L 点
+        std::string part;
+        part += sub[0].cmd;
+        part += ' ';
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%.2f", sub[0].x);
+        part += buf;
+        part += ',';
+        snprintf(buf, sizeof(buf), "%.2f", sub[0].y);
+        part += buf;
+        for (size_t k = 1; k < pts.size(); ++k) {
+          if (!keep[k]) continue;
+          part += " L ";
+          snprintf(buf, sizeof(buf), "%.2f", pts[k].x);
+          part += buf;
+          part += ',';
+          snprintf(buf, sizeof(buf), "%.2f", pts[k].y);
+          part += buf;
+        }
+        outParts.push_back(part);
+      } else {
+        // 不抽稀，原样输出子序列
+        std::string part;
+        for (auto& s : sub) {
+          part += ' ';
+          part += s.cmd;
+          if (s.cmd != 'Z' && s.cmd != 'z') {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%.2f", s.x);
+            part += buf;
+            part += ',';
+            snprintf(buf, sizeof(buf), "%.2f", s.y);
+            part += buf;
+          }
+        }
+        outParts.push_back(part);
+      }
+      segStart = i;
+    }
+  }
+  std::string result;
+  for (size_t i = 0; i < outParts.size(); ++i) {
+    if (i) result += ' ';
+    result += outParts[i];
+  }
+  // 末尾 Z
+  for (auto& s : segs) {
+    if (s.cmd == 'Z' || s.cmd == 'z') {
+      result += " Z";
+    }
+  }
+  return result;
+}
+
+// 遍历 SVG 字符串, 对每个 <path d="..."> 调用 SimplifyPathD
+static void SimplifyCdrSvgPaths(std::string& svg) {
+  if (!g_config.CdrPathSimplify) return;
+  double tol = (double)g_config.CdrPathSimplifyTolerance;
+  int minPts = g_config.CdrPathSimplifyMinPoints;
+  if (tol <= 0 || minPts <= 0) return;
+
+  // 扫描所有 <path ... d="..." ...>
+  const std::string tag = "<path";
+  const std::string dAttr = "d=\"";
+  size_t pos = 0;
+  size_t totalPaths = 0, simplifiedPaths = 0;
+  size_t origBytes = 0, newBytes = 0;
+  while ((pos = svg.find(tag, pos)) != std::string::npos) {
+    // 找对应的 d=" 属性
+    size_t dPos = svg.find(dAttr, pos);
+    if (dPos == std::string::npos) { pos += tag.size(); continue; }
+    // 找 path 标签结束 >
+    size_t tagEnd = svg.find('>', pos);
+    if (tagEnd == std::string::npos || dPos > tagEnd) {
+      pos += tag.size();
+      continue;
+    }
+    size_t dStart = dPos + dAttr.size();
+    size_t dEnd = svg.find('"', dStart);
+    if (dEnd == std::string::npos || dEnd > tagEnd) {
+      pos += tag.size();
+      continue;
+    }
+    std::string d = svg.substr(dStart, dEnd - dStart);
+    totalPaths++;
+    origBytes += d.size();
+    std::string simplified = SimplifyPathD(d, tol, minPts);
+    newBytes += simplified.size();
+    if (simplified.size() < d.size()) {
+      simplifiedPaths++;
+      svg.replace(dStart, dEnd - dStart, simplified);
+      // 调整 tagEnd（替换后内容变短）
+      tagEnd = svg.find('>', pos);
+    }
+    pos += tag.size();
+  }
+  // [B-Diag] 诊断抽稀效果
+  if (totalPaths > 0) {
+    char diag[256];
+    snprintf(diag, sizeof(diag),
+             "[B-DIAG] SimplifyCdrSvgPaths: paths=%zu simplified=%zu "
+             "origBytes=%zu newBytes=%zu saved=%zu (%.1f%%)\n",
+             totalPaths, simplifiedPaths, origBytes, newBytes,
+             origBytes - newBytes,
+             origBytes > 0 ? 100.0 * (origBytes - newBytes) / origBytes : 0.0);
+    OutputDebugStringA(diag);
+    fprintf(stderr, "%s", diag);
+  }
+}
+
+// ----------------------------------------------------------------------------
+
 // fastMode=true: BMP→PNG真编码 + style inlining + 尺寸解析，跳过裁白边/页面矩形/viewBox扩展。
 //   用于看图渲染（D2D/resvg 渲染，需要 PNG data URI 和 inline style 属性）。
 // fastMode=false: 完整后处理，用于 CLI 导出 PDF/SVG/PNG（MuPDF 渲染）。
@@ -11798,6 +12053,10 @@ std::vector<CdrPageData> ProcessCdrSvgPages(
     // resvg 不支持 BMP data URI（不靠文件头检测格式），必须真正解码 BMP→重编码 PNG。
     // 无论 fastMode 还是完整模式，都需要真编码以支持 resvg 渲染。
     ConvertBmpDataUrisToPng(svgContent);
+
+    // [B-Simplify] 对超长 path 做 Douglas-Peucker 抽稀, 降低 SVG 体积
+    // 必须在 BMP→PNG 之后（避免抽稀 data URI），在 style inlining 之前
+    SimplifyCdrSvgPaths(svgContent);
 
 if (fastMode) {
 // 快速模式：BMP前缀重写 + style inlining + 尺寸解析，跳过裁白边/页面矩形/viewBox 扩展。

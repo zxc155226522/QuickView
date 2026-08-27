@@ -868,31 +868,33 @@ void RVNGSVGDrawingGenerator::drawPath(const RVNGPropertyList &propList)
 		bool coordOk=pList["svg:x"]&&pList["svg:y"];
 		bool coord1Ok=coordOk && pList["svg:x1"]&&pList["svg:y1"];
 		bool coord2Ok=coord1Ok && pList["svg:x2"]&&pList["svg:y2"];
+		// [A-Compact] 路径命令前用单空格而非换行, 大幅减小 SVG 体积
+		// (2200 万点 * 1 字节 = 22MB 仅换行符开销)
 		if (pList["svg:x"] && action[0] == 'H')
-			m_pImpl->m_outputSink << "\nH" << doubleToString(72*getInchValue(*pList["svg:x"]));
+			m_pImpl->m_outputSink << " H" << doubleToString(72*getInchValue(*pList["svg:x"]));
 		else if (pList["svg:y"] && action[0] == 'V')
-			m_pImpl->m_outputSink << "\nV" << doubleToString(72*getInchValue(*pList["svg:y"]));
+			m_pImpl->m_outputSink << " V" << doubleToString(72*getInchValue(*pList["svg:y"]));
 		else if (coordOk && (action[0] == 'M' || action[0] == 'L' || action[0] == 'T'))
 		{
-			m_pImpl->m_outputSink << "\n" << action;
+			m_pImpl->m_outputSink << " " << action;
 			m_pImpl->m_outputSink << doubleToString(72*getInchValue(*pList["svg:x"])) << "," << doubleToString(72*getInchValue(*pList["svg:y"]));
 		}
 		else if (coord1Ok && (action[0] == 'Q' || action[0] == 'S'))
 		{
-			m_pImpl->m_outputSink << "\n" << action;
+			m_pImpl->m_outputSink << " " << action;
 			m_pImpl->m_outputSink << doubleToString(72*getInchValue(*pList["svg:x1"])) << "," << doubleToString(72*getInchValue(*pList["svg:y1"])) << " ";
 			m_pImpl->m_outputSink << doubleToString(72*getInchValue(*pList["svg:x"])) << "," << doubleToString(72*getInchValue(*pList["svg:y"]));
 		}
 		else if (coord2Ok && action[0] == 'C')
 		{
-			m_pImpl->m_outputSink << "\nC";
+			m_pImpl->m_outputSink << " C";
 			m_pImpl->m_outputSink << doubleToString(72*getInchValue(*pList["svg:x1"])) << "," << doubleToString(72*getInchValue(*pList["svg:y1"])) << " ";
 			m_pImpl->m_outputSink << doubleToString(72*getInchValue(*pList["svg:x2"])) << "," << doubleToString(72*getInchValue(*pList["svg:y2"])) << " ";
 			m_pImpl->m_outputSink << doubleToString(72*getInchValue(*pList["svg:x"])) << "," << doubleToString(72*getInchValue(*pList["svg:y"]));
 		}
 		else if (coordOk && pList["svg:rx"] && pList["svg:ry"] && action[0] == 'A')
 		{
-			m_pImpl->m_outputSink << "\nA";
+			m_pImpl->m_outputSink << " A";
 			m_pImpl->m_outputSink << doubleToString(72*getInchValue(*pList["svg:rx"])) << "," << doubleToString(72*getInchValue(*pList["svg:ry"])) << " ";
 			m_pImpl->m_outputSink << doubleToString(pList["librevenge:rotate"] ? pList["librevenge:rotate"]->getDouble() : 0) << " ";
 			m_pImpl->m_outputSink << (pList["librevenge:large-arc"] ? pList["librevenge:large-arc"]->getInt() : 1) << ",";
@@ -902,11 +904,11 @@ void RVNGSVGDrawingGenerator::drawPath(const RVNGPropertyList &propList)
 		else if (action[0] == 'Z')
 		{
 			isClosed = true;
-			m_pImpl->m_outputSink << "\nZ";
+			m_pImpl->m_outputSink << " Z";
 		}
 	}
 
-	m_pImpl->m_outputSink << "\" \n";
+	m_pImpl->m_outputSink << "\" ";
 	m_pImpl->writeStyle(isClosed);
 	m_pImpl->m_outputSink << "/>\n";
 }
