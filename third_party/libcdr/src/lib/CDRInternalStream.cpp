@@ -69,6 +69,9 @@ libcdr::CDRInternalStream::CDRInternalStream(librevenge::RVNGInputStream *input,
     strm.avail_in = (uInt)tmpNumBytesRead;
     strm.next_in = const_cast<Bytef *>(tmpBuffer);
 
+    // [Perf] 预分配: 解压后通常 2-4 倍压缩尺寸, reserve 避免逐次 push_back 扩容
+    m_buffer.reserve(size * 4);
+
     do
     {
       strm.avail_out = CHUNK;
@@ -88,8 +91,8 @@ libcdr::CDRInternalStream::CDRInternalStream(librevenge::RVNGInputStream *input,
 
       unsigned have = CHUNK - strm.avail_out;
 
-      for (unsigned long i=0; i<have; i++)
-        m_buffer.push_back(out[i]);
+      // [Perf] 批量 insert 替代逐字节 push_back, 消除 O(n^2) 扩容开销
+      m_buffer.insert(m_buffer.end(), out, out + have);
 
     }
     while (strm.avail_out == 0);
