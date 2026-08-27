@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <string>
+#include <cstdio>
 
 #include <libcdr/libcdr.h>
 #include "CDRParser.h"

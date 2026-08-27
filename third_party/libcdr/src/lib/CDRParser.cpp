@@ -9,6 +9,8 @@
 
 #include "CDRParser.h"
 
+#include <map>
+#include <cstdio>
 #include <locale.h>
 #include <math.h>
 #include <string.h>
