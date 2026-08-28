@@ -35,7 +35,22 @@ namespace libcdr {
 
 namespace {
 
+// 直接向预分配缓冲区写入 LE uint16/uint32
+inline void putU16(unsigned char *&p, unsigned v) { p[0]=(unsigned char)(v&0xFF); p[1]=(unsigned char)((v>>8)&0xFF); p+=2; }
+inline void putU32(unsigned char *&p, unsigned v) { p[0]=(unsigned char)(v&0xFF); p[1]=(unsigned char)((v>>8)&0xFF); p[2]=(unsigned char)((v>>16)&0xFF); p[3]=(unsigned char)((v>>24)&0xFF); p+=4; }
+// 写入一个 BGRA 像素（BMP DIB 格式: Blue, Green, Red, Alpha）
+inline void putPixelBGRA(unsigned char *&p, unsigned rgb)
+{
+  // rgb = 0x00RRGGBB，BMP DIB 像素顺序为 BGRA
+  p[0] = (unsigned char)(rgb & 0xFF);         // Blue
+  p[1] = (unsigned char)((rgb >> 8) & 0xFF);  // Green
+  p[2] = (unsigned char)((rgb >> 16) & 0xFF); // Red
+  p[3] = 0;                                   // Alpha
+  p += 4;
+}
+
 // 将一张 Corel 私有裸像素转换为标准 BGRA DIB。失败（不支持的像素格式）时返回 false。
+// [Perf] 预分配整个缓冲区 + 直接内存写入，消除逐字节 append 开销
 bool convertRawToDIB(CDRParserState &ps, const CDRPendingBitmap &pb, librevenge::RVNGBinaryData &out)
 {
   unsigned height = pb.height;
@@ -43,110 +58,143 @@ bool convertRawToDIB(CDRParserState &ps, const CDRPendingBitmap &pb, librevenge:
   if (height == 0)
     height = 1;
 
-  unsigned tmpPixelSize = (unsigned)(height * width);
-  if (tmpPixelSize < (unsigned)height) // overflow
-    return false;
-
+  // 溢出检查
+  if (width > 0xFFFFFFFFu / height) return false;
+  unsigned tmpPixelSize = width * height;
+  if (tmpPixelSize > 0xFFFFFFFFu / 4) return false;
   unsigned tmpDIBImageSize = tmpPixelSize * 4;
-  if (tmpPixelSize > tmpDIBImageSize) // overflow
-    return false;
-
   unsigned tmpDIBOffsetBits = 14 + 40;
   unsigned tmpDIBFileSize = tmpDIBOffsetBits + tmpDIBImageSize;
-  if (tmpDIBImageSize > tmpDIBFileSize) // overflow
-    return false;
+  if (tmpDIBImageSize > tmpDIBFileSize) return false;
 
-  librevenge::RVNGBinaryData image;
-  writeU16(image, 0x4D42);  // Type
-  writeU32(image, tmpDIBFileSize); // Size
-  writeU16(image, 0); // Reserved1
-  writeU16(image, 0); // Reserved2
-  writeU32(image, tmpDIBOffsetBits); // OffsetBits
-  writeU32(image, 40); // DIB Info header size
-  writeU32(image, width);  // Width
-  writeU32(image, height); // Height
-  writeU16(image, 1); // Planes
-  writeU16(image, 32); // BitCount
-  writeU32(image, 0); // Compression
-  writeU32(image, tmpDIBImageSize); // SizeImage
-  writeU32(image, 0); // XPelsPerMeter
-  writeU32(image, 0); // YPelsPerMeter
-  writeU32(image, 0); // ColorsUsed
-  writeU32(image, 0); // ColorsImportant
+  // 预分配整个 BMP 缓冲区
+  std::vector<unsigned char> buf;
+  buf.resize(tmpDIBFileSize);
+  unsigned char *p = buf.data();
 
+  // BMP 文件头 (14 bytes)
+  putU16(p, 0x4D42);            // Type
+  putU32(p, tmpDIBFileSize);    // Size
+  putU16(p, 0);                 // Reserved1
+  putU16(p, 0);                 // Reserved2
+  putU32(p, tmpDIBOffsetBits); // OffsetBits
+  // DIB info header (40 bytes)
+  putU32(p, 40);               // Header size
+  putU32(p, width);            // Width
+  putU32(p, height);           // Height
+  putU16(p, 1);                // Planes
+  putU16(p, 32);               // BitCount
+  putU32(p, 0);                // Compression
+  putU32(p, tmpDIBImageSize);  // SizeImage
+  putU32(p, 0);                // XPelsPerMeter
+  putU32(p, 0);                // YPelsPerMeter
+  putU32(p, 0);                // ColorsUsed
+  putU32(p, 0);                // ColorsImportant
+
+  // p 现在指向像素数据起始位置
   unsigned long lineWidth = pb.bitmap.size() / height;
+  const unsigned char *src = pb.bitmap.data();
 
-  bool storeBMP = true;
-  for (unsigned j = 0; j < height; ++j)
+  if (pb.colorModel == 6)
   {
-    unsigned i = 0;
-    unsigned k = 0;
-    if (pb.colorModel == 6)
+    // 1-bit 黑白：每个字节 8 像素
+    for (unsigned j = 0; j < height; ++j)
     {
+      const unsigned char *row = src + (unsigned long)(j) * lineWidth;
+      unsigned i = 0, k = 0;
       while (i < lineWidth && k < width)
       {
+        unsigned char c = row[i++];
         unsigned l = 0;
-        unsigned char c = pb.bitmap[j*lineWidth+i];
-        i++;
         while (k < width && l < 8)
         {
-          if (c & 0x80)
-            writeU32(image, 0xffffff);
-          else
-            writeU32(image, 0);
+          unsigned rgb = (c & 0x80) ? 0xffffff : 0;
+          putPixelBGRA(p, rgb);
           c <<= 1;
           l++;
           k++;
         }
       }
     }
-    else if (pb.colorModel == 5)
-    {
-      while (i < lineWidth && i < width)
-      {
-        unsigned char c = pb.bitmap[j*lineWidth+i];
-        i++;
-        writeU32(image, ps.getBMPColor(libcdr::CDRColor((unsigned short)pb.colorModel, c)));
-      }
-    }
-    else if (!pb.palette.empty())
-    {
-      while (i < lineWidth && i < width)
-      {
-        unsigned long c = pb.bitmap[j*lineWidth+i];
-        if (c >= pb.palette.size())
-          c = pb.palette.size() - 1;
-        i++;
-        writeU32(image, ps.getBMPColor(libcdr::CDRColor((unsigned short)pb.colorModel, pb.palette[c])));
-      }
-    }
-    else if (pb.bpp == 24 && lineWidth >= 3)
-    {
-      while (i < lineWidth - 2 && k < width)
-      {
-        unsigned c = ((unsigned)pb.bitmap[j*lineWidth+i+2] << 16) | ((unsigned)pb.bitmap[j*lineWidth+i+1] << 8) | ((unsigned)pb.bitmap[j*lineWidth+i]);
-        i += 3;
-        writeU32(image, ps.getBMPColor(libcdr::CDRColor((unsigned short)pb.colorModel, c)));
-        k++;
-      }
-    }
-    else if (pb.bpp == 32 && lineWidth >= 4)
-    {
-      while (i < lineWidth - 3 && k < width)
-      {
-        unsigned c = (pb.bitmap[j*lineWidth+i+3] << 24) | (pb.bitmap[j*lineWidth+i+2] << 16) | (pb.bitmap[j*lineWidth+i+1] << 8) | (pb.bitmap[j*lineWidth+i]);
-        i += 4;
-        writeU32(image, ps.getBMPColor(libcdr::CDRColor((unsigned short)pb.colorModel, c)));
-        k++;
-      }
-    }
-    else
-      storeBMP = false;
   }
-
-  if (!storeBMP)
+  else if (pb.colorModel == 5)
+  {
+    // 灰度调色板：每字节 1 像素，预计算 256 项 LUT
+    unsigned lut[256];
+    for (unsigned i = 0; i < 256; ++i)
+      lut[i] = ps.getBMPColor(libcdr::CDRColor((unsigned short)pb.colorModel, i));
+    for (unsigned j = 0; j < height; ++j)
+    {
+      const unsigned char *row = src + (unsigned long)(j) * lineWidth;
+      unsigned limit = (lineWidth < width) ? lineWidth : width;
+      for (unsigned i = 0; i < limit; ++i)
+        putPixelBGRA(p, lut[row[i]]);
+      // 如果宽度大于行宽，填充剩余像素为黑色
+      for (unsigned i = limit; i < width; ++i)
+        putPixelBGRA(p, 0);
+    }
+  }
+  else if (!pb.palette.empty())
+  {
+    // 调色板模式：每字节 1 索引，预计算整个 palette 的颜色 LUT
+    unsigned palSize = (unsigned)pb.palette.size();
+    std::vector<unsigned> lut(palSize);
+    for (unsigned i = 0; i < palSize; ++i)
+      lut[i] = ps.getBMPColor(libcdr::CDRColor((unsigned short)pb.colorModel, pb.palette[i]));
+    for (unsigned j = 0; j < height; ++j)
+    {
+      const unsigned char *row = src + (unsigned long)(j) * lineWidth;
+      unsigned limit = (lineWidth < width) ? lineWidth : width;
+      for (unsigned i = 0; i < limit; ++i)
+      {
+        unsigned c = row[i];
+        if (c >= palSize) c = palSize - 1;
+        putPixelBGRA(p, lut[c]);
+      }
+      for (unsigned i = limit; i < width; ++i)
+        putPixelBGRA(p, lut[palSize - 1]);
+    }
+  }
+  else if (pb.bpp == 24 && lineWidth >= 3)
+  {
+    // 24-bit RGB：每 3 字节 1 像素
+    for (unsigned j = 0; j < height; ++j)
+    {
+      const unsigned char *row = src + (unsigned long)(j) * lineWidth;
+      unsigned i = 0, k = 0;
+      while (i + 2 < lineWidth && k < width)
+      {
+        unsigned c = ((unsigned)row[i+2] << 16) | ((unsigned)row[i+1] << 8) | ((unsigned)row[i]);
+        i += 3;
+        putPixelBGRA(p, ps.getBMPColor(libcdr::CDRColor((unsigned short)pb.colorModel, c)));
+        k++;
+      }
+      // 宽度不足时填充黑色
+      while (k < width) { putPixelBGRA(p, 0); k++; }
+    }
+  }
+  else if (pb.bpp == 32 && lineWidth >= 4)
+  {
+    // 32-bit RGBA：每 4 字节 1 像素
+    for (unsigned j = 0; j < height; ++j)
+    {
+      const unsigned char *row = src + (unsigned long)(j) * lineWidth;
+      unsigned i = 0, k = 0;
+      while (i + 3 < lineWidth && k < width)
+      {
+        unsigned c = ((unsigned)row[i+3] << 24) | ((unsigned)row[i+2] << 16) | ((unsigned)row[i+1] << 8) | ((unsigned)row[i]);
+        i += 4;
+        putPixelBGRA(p, ps.getBMPColor(libcdr::CDRColor((unsigned short)pb.colorModel, c)));
+        k++;
+      }
+      while (k < width) { putPixelBGRA(p, 0); k++; }
+    }
+  }
+  else
     return false;
-  out = image;
+
+  // 从预分配缓冲区一次性构造 RVNGBinaryData
+  out = librevenge::RVNGBinaryData(buf.data(), (unsigned long)buf.size());
   return true;
 }
 
