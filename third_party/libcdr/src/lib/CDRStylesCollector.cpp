@@ -363,4 +363,6 @@ void libcdr::CDRStylesCollector::collectLineStyle(unsigned id, const CDRLineStyl
   m_ps.m_lineStyles[id] = lineStyle;
 }
 
+} // namespace libcdr
+
 /* vim:set shiftwidth=2 softtabstop=2 expandtab: */
