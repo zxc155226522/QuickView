@@ -206,76 +206,31 @@ void libcdr::CDRStylesCollector::finalizeBitmaps()
   if (n == 0)
     return;
   const bool profile = (std::getenv("CDR_PROFILE") != nullptr);
-  unsigned hc = std::thread::hardware_concurrency();
-  if (hc == 0)
-    hc = 1;
-  unsigned threads = (unsigned)std::min<size_t>(hc, n);
-  std::vector<std::map<unsigned, librevenge::RVNGBinaryData>> results(threads);
-  // 每线程记录各自处理的位图耗时
-  std::vector<std::vector<CDRBmpTiming>> timings(threads);
-  std::vector<std::thread> pool;
-  for (unsigned t = 0; t < threads; ++t)
+
+  // [Fix] 单线程串行转换：避免多线程并发调用 lcms2 cmsDoTransform 导致 race condition
+  // 方案A 的预分配+直接内存写入已大幅提升单线程性能，不再需要多线程并行
+  for (size_t i = 0; i < n; ++i)
   {
-    const size_t start = n * t / threads;
-    const size_t end = n * (t + 1) / threads;
-    pool.emplace_back([this, start, end, &results, &timings, t, profile]() {
-      for (size_t i = start; i < end; ++i)
+    auto t0 = std::chrono::steady_clock::now();
+    librevenge::RVNGBinaryData img;
+    bool ok = convertRawToDIB(m_ps, m_pendingBitmaps[i], img);
+    auto t1 = std::chrono::steady_clock::now();
+    if (ok)
+    {
+      m_ps.m_bmps[m_pendingBitmaps[i].imageId] = std::move(img);
+      if (profile)
       {
-        auto t0 = std::chrono::steady_clock::now();
-        librevenge::RVNGBinaryData img;
-        bool ok = convertRawToDIB(m_ps, m_pendingBitmaps[i], img);
-        auto t1 = std::chrono::steady_clock::now();
-        if (ok)
-        {
-          results[t][m_pendingBitmaps[i].imageId] = std::move(img);
-          if (profile)
-          {
-            CDRBmpTiming bt;
-            bt.imageId = m_pendingBitmaps[i].imageId;
-            bt.width = m_pendingBitmaps[i].width;
-            bt.height = m_pendingBitmaps[i].height;
-            bt.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            timings[t].push_back(bt);
-          }
-        }
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        fprintf(stderr, "[CDR_PROFILE]   bmp id=%u %ux%u = %.1f ms\n",
+                m_pendingBitmaps[i].imageId, m_pendingBitmaps[i].width, m_pendingBitmaps[i].height, ms);
       }
-    });
+    }
   }
-  for (auto &th : pool)
-    th.join();
-  for (auto &m : results)
-    for (auto &kv : m)
-      m_ps.m_bmps[kv.first] = std::move(kv.second);
-  // 输出每张位图耗时分布（仅 CDR_PROFILE 模式）
+
   if (profile)
   {
-    size_t totalCount = 0;
-    double totalMs = 0;
-    double maxMs = 0;
-    unsigned maxId = 0;
-    for (auto &tv : timings)
-      for (auto &bt : tv)
-      {
-        totalCount++;
-        totalMs += bt.ms;
-        if (bt.ms > maxMs)
-        {
-          maxMs = bt.ms;
-          maxId = bt.imageId;
-        }
-      }
-    fprintf(stderr, "[CDR_PROFILE] finalize: %zu bmps, %zu px pending, threads=%u, sum=%f ms, max=%f ms (id=%u)\n",
-            n, m_pendingPixels, threads, totalMs, maxMs, maxId);
-    // 输出耗时前 5 的位图
-    std::vector<CDRBmpTiming> all;
-    for (auto &tv : timings)
-      for (auto &bt : tv)
-        all.push_back(bt);
-    std::sort(all.begin(), all.end(), [](const CDRBmpTiming &a, const CDRBmpTiming &b) { return a.ms > b.ms; });
-    size_t show = std::min<size_t>(all.size(), 5);
-    for (size_t i = 0; i < show; ++i)
-      fprintf(stderr, "[CDR_PROFILE]   top%zu: id=%u %ux%u = %.1f ms\n",
-              i + 1, all[i].imageId, all[i].width, all[i].height, all[i].ms);
+    fprintf(stderr, "[CDR_PROFILE] finalize: %zu bmps, %zu px pending, single-threaded\n",
+            n, m_pendingPixels);
   }
 }
 
