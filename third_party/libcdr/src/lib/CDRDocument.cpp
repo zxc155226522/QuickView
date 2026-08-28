@@ -132,7 +132,9 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
         retVal = false;
       if (retVal)
       {
+        auto tFinalize0 = std::chrono::steady_clock::now();
         stylesCollector.finalizeBitmaps();
+        auto tFinalize1 = std::chrono::steady_clock::now();
         input->seek(0, librevenge::RVNG_SEEK_SET);
         CDRContentCollector contentCollector(ps, painter);
         CDRParser contentParser(dummyDataStreams, &contentCollector);
@@ -145,8 +147,9 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
         if (profile)
         {
           double msStyles = std::chrono::duration<double, std::milli>(tStyles1 - tStyles0).count();
+          double msFinalize = std::chrono::duration<double, std::milli>(tFinalize1 - tFinalize0).count();
           double msContent = std::chrono::duration<double, std::milli>(tContent1 - tContent0).count();
-          fprintf(stderr, "[CDR_PROFILE] styles=%f ms content=%f ms total=%f ms\n", msStyles, msContent, msStyles + msContent);
+          fprintf(stderr, "[CDR_PROFILE] styles=%f ms finalize=%f ms content=%f ms total=%f ms\n", msStyles, msFinalize, msContent, msStyles + msFinalize + msContent);
         }
       }
       return retVal;
@@ -231,7 +234,9 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
       retVal = false;
     if (retVal)
     {
+      auto tFinalize0 = std::chrono::steady_clock::now();
       stylesCollector.finalizeBitmaps();
+      auto tFinalize1 = std::chrono::steady_clock::now();
       input->seek(0, librevenge::RVNG_SEEK_SET);
       CDRContentCollector contentCollector(ps, painter);
       CDRParser contentParser(dataStreams, &contentCollector);
@@ -241,8 +246,9 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
       if (profile)
       {
         double msStyles = std::chrono::duration<double, std::milli>(tStyles1 - tStyles0).count();
+        double msFinalize = std::chrono::duration<double, std::milli>(tFinalize1 - tFinalize0).count();
         double msContent = std::chrono::duration<double, std::milli>(tContent1 - tContent0).count();
-        fprintf(stderr, "[CDR_PROFILE] styles=%f ms content=%f ms total=%f ms\n", msStyles, msContent, msStyles + msContent);
+        fprintf(stderr, "[CDR_PROFILE] styles=%f ms finalize=%f ms content=%f ms total=%f ms\n", msStyles, msFinalize, msContent, msStyles + msFinalize + msContent);
       }
     }
   }

@@ -19,6 +19,15 @@
 #include "CDRTypes.h"
 #include "CDRCollector.h"
 
+// 每张位图的耗时分布记录（用于 finalizeBitmaps 性能分析）
+struct CDRBmpTiming
+{
+  unsigned imageId;
+  unsigned width;
+  unsigned height;
+  double ms;
+};
+
 namespace libcdr
 {
 
@@ -91,6 +100,8 @@ private:
   CDRParserState &m_ps;
   CDRPage m_page;
   std::vector<CDRPendingBitmap> m_pendingBitmaps;
+  // 统计：暂存位图总像素数（用于 profile 输出）
+  size_t m_pendingPixels = 0;
 };
 
 } // namespace libcdr
