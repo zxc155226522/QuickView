@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>CDR 大文件解析实测与优化方向</title>
+<style>
+  :root{ --bg:#f7f8fa; --card:#fff; --ink:#1d2129; --sub:#5b6573; --red:#d8392b; --teal:#0e8a7d; --amber:#c47f00; }
+  body{font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);margin:0;padding:22px;line-height:1.6}
+  h1{font-size:20px;margin:0 0 4px}
+  .sub{color:var(--sub);font-size:13px;margin-bottom:16px}
+  .card{background:var(--card);border:1px solid #e3e6ea;border-radius:10px;padding:16px 18px;margin:14px 0;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+  table{border-collapse:collapse;width:100%;font-size:13px;margin:8px 0}
+  th,td{border:1px solid #e3e6ea;padding:8px 10px;text-align:left}
+  th{background:#f0f2f5;font-weight:600}
+  .hot{color:var(--red);font-weight:600}
+  .c-red{color:var(--red)} .c-amber{color:var(--amber)} .c-teal{color:var(--teal)}
+  code{background:#f0f2f5;padding:2px 6px;border-radius:4px;font-size:12px}
+  .note{font-size:12px;color:var(--sub)}
+</style>
+</head>
+<body>
+<h1>CDR 大文件解析实测与优化方向</h1>
+<div class="sub">QuickView · 2026-08-28 · 实测目录 <code>cdr 测试文件/</code> · 计时方式 CDR_PROFILE=1 --export-svg 输出至 NUL（不产生大 SVG）</div>
+
+<div class="card">
+  <div style="font-weight:600;margin-bottom:6px">一、真实解析耗时（秒）</div>
+  <table>
+    <tr><th>文件</th><th>大小</th><th>styles 阶段</th><th>content 阶段</th><th>解析总计</th><th>备注</th></tr>
+    <tr><td>MERINO…裤子其他反光</td><td>948 MB</td><td class="hot">38.48</td><td class="hot">40.79</td><td class="hot">79.27</td><td>样式与内容各占一半</td></tr>
+    <tr><td>私人定织(1)</td><td>131 MB</td><td>5.24</td><td>6.14</td><td>11.38</td><td></td></tr>
+    <tr><td>10-22.X4</td><td>188 MB</td><td class="hot">16.95</td><td>3.53</td><td>20.48</td><td>styles 异常重</td></tr>
+    <tr><td>多个图</td><td>269 MB</td><td>5.22</td><td>0.16</td><td>5.38</td><td>页面内容极少</td></tr>
+    <tr><td>金鸟来26</td><td>204 MB</td><td>11.43</td><td class="hot">14.30</td><td>25.73</td><td></td></tr>
+    <tr><td>Backup_of_多个图</td><td>269 MB</td><td>5.29</td><td>0.15</td><td>5.44</td><td></td></tr>
+    <tr><td>G24585 烫画</td><td>471 MB</td><td colspan="3" style="color:var(--red)">解析失败 0x80004005</td><td>libcdr 兼容性 bug</td></tr>
+  </table>
+  <div class="note">注：每个文件的 styles 与 content 是 libcdr 两遍 parse 的两个阶段；渲染（resvg）额外另计，本测试仅测解析。</div>
+</div>
+
+<div class="card">
+  <div style="font-weight:600;margin-bottom:6px">二、核心结论</div>
+  <ul>
+    <li><b>两遍 parse 是结构性开销</b>：styles + content 几乎吃掉全部解析时间，二者量级相当。合并两遍可省掉一遍遍历与重复位图处理——理论收益最大。</li>
+    <li><b>styles 阶段偶尔异常重</b>（10-22.X4 17s、MERINO 38.5s）。结合 <code>CDRStylesCollector::collectBmp</code> 源码：它把每个位图按 <b>逐像素</b> 转成 DIB（O(宽×高)），服装印花/反光类文件含大量位图填充，这正是慢的根因。</li>
+    <li><b>部分文件 content 极小</b>（多个图 / Backup_of_多个图 仅 150ms）：这些是“缩略图/空页”型，优化收益有限，但说明“跳非页面内容”有空间。</li>
+    <li><b>G24585 烫画解析失败</b>（0x80004005）：属 libcdr 兼容性缺陷，与性能无关，需单独排查。</li>
+  </ul>
+</div>
+
+<div class="card">
+  <div style="font-weight:600;margin-bottom:6px">三、优化切入点（按优先级）</div>
+  <table>
+    <tr><th>方向</th><th>改动</th><th>风险</th><th>预期</th></tr>
+    <tr><td><b>合并两遍 parse</b></td><td><code>CDRDocument::parse</code> 让 Styles+Content 合一</td><td class="c-red">高</td><td>最大（省一遍遍历+位图转换）</td></tr>
+    <tr><td><b>位图转换缓存</b></td><td><code>collectBmp</code> 按 imageId 缓存，避免重复逐像素转 DIB</td><td class="c-teal">低</td><td>样式多/位图多的文件明显</td></tr>
+    <tr><td><b>渲染缓存</b></td><td>QuickView 上层缓存首次解析结果</td><td class="c-teal">低</td><td>体验最大（二次打开秒开）</td></tr>
+    <tr><td><b>跳文档级预览位图</b></td><td><code>readRecord</code> 跳过 bmpt/缩略图</td><td class="c-teal">低</td><td>小幅</td></tr>
+  </table>
+</div>
+
+<div class="card">
+  <div style="font-weight:600;margin-bottom:6px">四、下一步建议</div>
+  <p>先用 <b>位图转换缓存</b> 这一低风险项验证收益（尤其对 10-22.X4 / MERINO）。若收益足够就不必动合并两遍的高风险改造。同时建议单独排查 G24585 解析失败。</p>
+</div>
+</body>
+</html>

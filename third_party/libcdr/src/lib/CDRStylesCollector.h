@@ -25,6 +25,18 @@ namespace libcdr
 class CDRPath;
 class CDRTransforms;
 
+// 暂存一张尚未转换的位图（Corel 私有裸像素），待 styles 遍结束后并行转换为标准 BGRA DIB
+struct CDRPendingBitmap
+{
+  unsigned imageId;
+  unsigned colorModel;
+  unsigned width;
+  unsigned height;
+  unsigned bpp;
+  std::vector<unsigned> palette;
+  std::vector<unsigned char> bitmap;
+};
+
 class CDRStylesCollector : public CDRCollector
 {
 public:
@@ -69,12 +81,16 @@ public:
   void collectStld(unsigned id, const CDRStyle &style) override;
   void collectStyleId(unsigned) override {}
 
+  // 将 styles 遍中暂存的位图并行转换为标准 BGRA DIB，并写回 m_ps.m_bmps
+  void finalizeBitmaps();
+
 private:
   CDRStylesCollector(const CDRStylesCollector &);
   CDRStylesCollector &operator=(const CDRStylesCollector &);
 
   CDRParserState &m_ps;
   CDRPage m_page;
+  std::vector<CDRPendingBitmap> m_pendingBitmaps;
 };
 
 } // namespace libcdr

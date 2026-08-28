@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>libcdr 性能优化方案对比</title>
+<style>
+  :root{ --bg:#f7f8fa; --card:#fff; --ink:#1d2129; --sub:#5b6573; --red:#d8392b; --teal:#0e8a7d; --amber:#c47f00; --purple:#5b4bd6; }
+  body{font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);margin:0;padding:22px;line-height:1.6}
+  h1{font-size:20px;margin:0 0 4px}
+  .sub{color:var(--sub);font-size:13px;margin-bottom:18px}
+  .card{background:var(--card);border:1px solid #e3e6ea;border-radius:10px;padding:16px 18px;margin:14px 0;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+  table{border-collapse:collapse;width:100%;font-size:13px;margin:8px  ̄ 0}
+  th,td{border:1px solid #e3e6ea;padding:9px 10px;vertical-align:top;text-align:left}
+  th{background:#f0f2f5;font-weight:600}
+  .r-low{color:var(--teal);font-weight:600}
+  .r-mid{color:var(--amber);font-weight:600}
+  .r-high{color:var(--red);font-weight:600}
+  code{background:#f0f2f5;padding:2px 6px;border-radius:4px;font-size:12px}
+  .note{font-size:12px;color:var(--sub);margin-top:6px}
+  .done{color:var(--teal)}
+</style>
+</head>
+<body>
+<h1>libcdr 解析性能优化方案</h1>
+<div class="sub">QuickView · 2026-08-28 · 超大 CDR 打开慢问题</div>
+
+<div class="card">
+  <div class="done">✅ 已完成：修改前基线备份</div>
+  <p><code>git commit 08a1a59</code>「备份: 2026-08-28 libcdr 修改前基线」已固化 <code>third_party/libcdr</code> 状态，可 <code>git reset --hard 08a1a59</code> 回滚。</p>
+  <div class="done">✅ 已完成：诊断手段</div>
+  <p>在 <code>CDRDocument::parse</code> 加 <code>CDR_PROFILE=1</code> 环境变量计时（默认关闭），已编译验证。样本实测：styles 133ms、content 3688ms（占 96%）。</p>
+  <div class="done">✅ 已落地既有优化</div>
+  <p><code>CDRInternalStream</code> 批量解压（紫色文件 18.8s→11.8s）；librevenge 坐标精度 <code>%.4f→%.2f</code>。</p>
+</div>
+
+<div class="card">
+  <div style="font-weight:600;margin-bottom:6px">瓶颈拆解（G24018 / 741MB SVG）</div>
+  <ul>
+    <li>解析总计 ~15.2s；其中 content 阶段 ~9.1s（占 96%）</li>
+    <li>content 内部：容器递归 ~4s、位图解码 ~2.4s、cmpr 解压 ~2.6s、路径生成 ~0.9s</li>
+    <li>渲染（resvg 741MB SVG）额外 ~8.5s</li>
+  </ul>
+</div>
+
+<div class="card">
+  <div style="font-weight:600;margin-bottom:6px">可改项对比</div>
+  <table>
+    <tr><th>方案</th><th>改动位置</th><th>风险</th><th>预期收益</th><th>验证方式</th></tr>
+    <tr>
+      <td>跳过隐藏/非页面对象<br><span class="note">图层/对象可见性裁剪</span></td>
+      <td><code>CDRParser</code> sprs/hidden 标志 + 维护可见性栈</td>
+      <td class="r-high">高</td>
+      <td>视文件而定（隐藏内容多则有收益）</td>
+      <td>需大文件实测</td>
+    </tr>
+    <tr>
+      <td>并行解压 cmpr 块<br><span class="note">ZIP 内压缩块并发</span></td>
+      <td><code>CDRInternalStream</code> / <code>parseRecords</code></td>
+      <td class="r-mid">中</td>
+      <td>cmpr 分支明显（G24018 解压 2.6s 部分提速）</td>
+      <td>需大文件实测</td>
+    </tr>
+    <tr>
+      <td>合并两遍 parse<br><span class="note">Styles+Content 合一</span></td>
+      <td><code>CDRDocument::parse</code></td>
+      <td class="r-high">高</td>
+      <td>理论最大（省一遍遍历）</td>
+      <td>大量回归验证</td>
+    </tr>
+    <tr>
+      <td>跳文档级预览位图<br><span class="note">bmpt/缩略图，主视图不需要</span></td>
+      <td><code>readRecord</code> 中跳过预览 chunk</td>
+      <td class="r-low">低</td>
+      <td>小幅（取决于文件中预览图大小）</td>
+      <td>编译 + 小样本校验</td>
+    </tr>
+    <tr>
+      <td>渲染缓存<br><span class="note">首次慢、之后秒开</span></td>
+      <td>QuickView 上层（非 libcdr）</td>
+      <td class="r-low">低</td>
+      <td>体验层面最大（首次后免解析）</td>
+      <td>本机实测</td>
+    </tr>
+  </table>
+  <div class="note">⚠️ 大样本 G24018 不在本沙箱，改 libcdr 内部后只能在本机用 <code>CDR_PROFILE=1</code> 实测提速幅度。</div>
+</div>
+
+<div class="card">
+  <div style="font-weight:600;margin-bottom:6px">建议下一步</div>
+  <p>按「低风险优先 + 体验优先」原则，推荐顺序：<b>渲染缓存（体验最大）</b> → <b>跳文档级预览位图（低风险）</b> → 并行 cmpr 解压（中风险）→ 隐藏对象/合并两遍（高风险，按需）。</p>
+  <p>你本机可用 <code>CDR_PROFILE=1 QuickView.exe --export-svg 大文件.cdr out.svg</code> 先看细分热点，再决定从哪项切入。</p>
+</div>
+</body>
+</html>

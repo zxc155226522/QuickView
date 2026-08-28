@@ -9,6 +9,9 @@
 
 #include "CDRStylesCollector.h"
 
+#include <algorithm>
+#include <thread>
+
 #include "CDRInternalStream.h"
 #include "libcdr_utils.h"
 
@@ -26,40 +29,40 @@ libcdr::CDRStylesCollector::~CDRStylesCollector()
 {
 }
 
-void libcdr::CDRStylesCollector::collectBmp(unsigned imageId, unsigned colorModel, unsigned width, unsigned height, unsigned bpp, const std::vector<unsigned> &palette, const std::vector<unsigned char> &bitmap)
-{
-  libcdr::CDRInternalStream stream(bitmap);
-  librevenge::RVNGBinaryData image;
+namespace libcdr {
 
+namespace {
+
+// 将一张 Corel 私有裸像素转换为标准 BGRA DIB。失败（不支持的像素格式）时返回 false。
+bool convertRawToDIB(CDRParserState &ps, const CDRPendingBitmap &pb, librevenge::RVNGBinaryData &out)
+{
+  unsigned height = pb.height;
+  unsigned width = pb.width;
   if (height == 0)
     height = 1;
 
-  auto tmpPixelSize = (unsigned)(height * width);
+  unsigned tmpPixelSize = (unsigned)(height * width);
   if (tmpPixelSize < (unsigned)height) // overflow
-    return;
+    return false;
 
   unsigned tmpDIBImageSize = tmpPixelSize * 4;
-  if (tmpPixelSize > tmpDIBImageSize) // overflow !!!
-    return;
+  if (tmpPixelSize > tmpDIBImageSize) // overflow
+    return false;
 
   unsigned tmpDIBOffsetBits = 14 + 40;
   unsigned tmpDIBFileSize = tmpDIBOffsetBits + tmpDIBImageSize;
-  if (tmpDIBImageSize > tmpDIBFileSize) // overflow !!!
-    return;
+  if (tmpDIBImageSize > tmpDIBFileSize) // overflow
+    return false;
 
-  // Create DIB file header
+  librevenge::RVNGBinaryData image;
   writeU16(image, 0x4D42);  // Type
   writeU32(image, tmpDIBFileSize); // Size
   writeU16(image, 0); // Reserved1
   writeU16(image, 0); // Reserved2
   writeU32(image, tmpDIBOffsetBits); // OffsetBits
-
-  // Create DIB Info header
-  writeU32(image, 40); // Size
-
+  writeU32(image, 40); // DIB Info header size
   writeU32(image, width);  // Width
   writeU32(image, height); // Height
-
   writeU16(image, 1); // Planes
   writeU16(image, 32); // BitCount
   writeU32(image, 0); // Compression
@@ -69,21 +72,19 @@ void libcdr::CDRStylesCollector::collectBmp(unsigned imageId, unsigned colorMode
   writeU32(image, 0); // ColorsUsed
   writeU32(image, 0); // ColorsImportant
 
-  // Cater for eventual padding
-  unsigned long lineWidth = bitmap.size() / height;
+  unsigned long lineWidth = pb.bitmap.size() / height;
 
   bool storeBMP = true;
-
   for (unsigned j = 0; j < height; ++j)
   {
     unsigned i = 0;
     unsigned k = 0;
-    if (colorModel == 6)
+    if (pb.colorModel == 6)
     {
-      while (i <lineWidth && k < width)
+      while (i < lineWidth && k < width)
       {
         unsigned l = 0;
-        unsigned char c = bitmap[j*lineWidth+i];
+        unsigned char c = pb.bitmap[j*lineWidth+i];
         i++;
         while (k < width && l < 8)
         {
@@ -97,43 +98,43 @@ void libcdr::CDRStylesCollector::collectBmp(unsigned imageId, unsigned colorMode
         }
       }
     }
-    else if (colorModel == 5)
-    {
-      while (i <lineWidth && i < width)
-      {
-        unsigned char c = bitmap[j*lineWidth+i];
-        i++;
-        writeU32(image, m_ps.getBMPColor(libcdr::CDRColor((unsigned short)colorModel, c)));
-      }
-    }
-    else if (!palette.empty())
+    else if (pb.colorModel == 5)
     {
       while (i < lineWidth && i < width)
       {
-        unsigned long c = bitmap[j*lineWidth+i];
-        if (c >= palette.size())
-          c = palette.size() - 1;
+        unsigned char c = pb.bitmap[j*lineWidth+i];
         i++;
-        writeU32(image, m_ps.getBMPColor(libcdr::CDRColor((unsigned short)colorModel, palette[c])));
+        writeU32(image, ps.getBMPColor(libcdr::CDRColor((unsigned short)pb.colorModel, c)));
       }
     }
-    else if (bpp == 24 && lineWidth >= 3)
+    else if (!pb.palette.empty())
     {
-      while (i < lineWidth -2 && k < width)
+      while (i < lineWidth && i < width)
       {
-        unsigned c = ((unsigned)bitmap[j*lineWidth+i+2] << 16) | ((unsigned)bitmap[j*lineWidth+i+1] << 8) | ((unsigned)bitmap[j*lineWidth+i]);
+        unsigned long c = pb.bitmap[j*lineWidth+i];
+        if (c >= pb.palette.size())
+          c = pb.palette.size() - 1;
+        i++;
+        writeU32(image, ps.getBMPColor(libcdr::CDRColor((unsigned short)pb.colorModel, pb.palette[c])));
+      }
+    }
+    else if (pb.bpp == 24 && lineWidth >= 3)
+    {
+      while (i < lineWidth - 2 && k < width)
+      {
+        unsigned c = ((unsigned)pb.bitmap[j*lineWidth+i+2] << 16) | ((unsigned)pb.bitmap[j*lineWidth+i+1] << 8) | ((unsigned)pb.bitmap[j*lineWidth+i]);
         i += 3;
-        writeU32(image, m_ps.getBMPColor(libcdr::CDRColor((unsigned short)colorModel, c)));
+        writeU32(image, ps.getBMPColor(libcdr::CDRColor((unsigned short)pb.colorModel, c)));
         k++;
       }
     }
-    else if (bpp == 32 && lineWidth >= 4)
+    else if (pb.bpp == 32 && lineWidth >= 4)
     {
       while (i < lineWidth - 3 && k < width)
       {
-        unsigned c = (bitmap[j*lineWidth+i+3] << 24) | (bitmap[j*lineWidth+i+2] << 16) | (bitmap[j*lineWidth+i+1] << 8) | (bitmap[j*lineWidth+i]);
+        unsigned c = (pb.bitmap[j*lineWidth+i+3] << 24) | (pb.bitmap[j*lineWidth+i+2] << 16) | (pb.bitmap[j*lineWidth+i+1] << 8) | (pb.bitmap[j*lineWidth+i]);
         i += 4;
-        writeU32(image, m_ps.getBMPColor(libcdr::CDRColor((unsigned short)colorModel, c)));
+        writeU32(image, ps.getBMPColor(libcdr::CDRColor((unsigned short)pb.colorModel, c)));
         k++;
       }
     }
@@ -141,23 +142,57 @@ void libcdr::CDRStylesCollector::collectBmp(unsigned imageId, unsigned colorMode
       storeBMP = false;
   }
 
-  if (storeBMP)
-  {
-#if DUMP_IMAGE
-    librevenge::RVNGString filename;
-    filename.sprintf("bitmap%.8x.bmp", imageId);
-    FILE *f = fopen(filename.cstr(), "wb");
-    if (f)
-    {
-      const unsigned char *tmpBuffer = image.getDataBuffer();
-      for (unsigned long k = 0; k < image.size(); k++)
-        fprintf(f, "%c",tmpBuffer[k]);
-      fclose(f);
-    }
-#endif
+  if (!storeBMP)
+    return false;
+  out = image;
+  return true;
+}
 
-    m_ps.m_bmps[imageId] = image;
+}
+
+void libcdr::CDRStylesCollector::finalizeBitmaps()
+{
+  const size_t n = m_pendingBitmaps.size();
+  if (n == 0)
+    return;
+  unsigned hc = std::thread::hardware_concurrency();
+  if (hc == 0)
+    hc = 1;
+  unsigned threads = (unsigned)std::min<size_t>(hc, n);
+  std::vector<std::map<unsigned, librevenge::RVNGBinaryData>> results(threads);
+  std::vector<std::thread> pool;
+  for (unsigned t = 0; t < threads; ++t)
+  {
+    const size_t start = n * t / threads;
+    const size_t end = n * (t + 1) / threads;
+    pool.emplace_back([this, start, end, &results, t]() {
+      for (size_t i = start; i < end; ++i)
+      {
+        librevenge::RVNGBinaryData img;
+        if (convertRawToDIB(m_ps, m_pendingBitmaps[i], img))
+          results[t][m_pendingBitmaps[i].imageId] = std::move(img);
+      }
+    });
   }
+  for (auto &th : pool)
+    th.join();
+  for (auto &m : results)
+    for (auto &kv : m)
+      m_ps.m_bmps[kv.first] = std::move(kv.second);
+}
+
+void libcdr::CDRStylesCollector::collectBmp(unsigned imageId, unsigned colorModel, unsigned width, unsigned height, unsigned bpp, const std::vector<unsigned> &palette, const std::vector<unsigned char> &bitmap)
+{
+  // 暂存原始像素，延后到 styles 遍结束后由 finalizeBitmaps() 并行转换
+  CDRPendingBitmap pb;
+  pb.imageId = imageId;
+  pb.colorModel = colorModel;
+  pb.width = width;
+  pb.height = height;
+  pb.bpp = bpp;
+  pb.palette = palette;
+  pb.bitmap = bitmap;
+  m_pendingBitmaps.push_back(std::move(pb));
 }
 
 void libcdr::CDRStylesCollector::collectBmp(unsigned imageId, const std::vector<unsigned char> &bitmap)

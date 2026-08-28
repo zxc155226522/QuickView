@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <cstdio>
+#include <chrono>
 
 #include <libcdr/libcdr.h>
 #include "CDRParser.h"
@@ -110,6 +111,7 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
   input->seek(0, librevenge::RVNG_SEEK_SET);
   bool retVal = false;
   unsigned version = 0;
+  const bool profile = (std::getenv("CDR_PROFILE") != nullptr);
   try
   {
     version = getCDRVersion(input.get());
@@ -120,21 +122,32 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
       std::vector<std::unique_ptr<librevenge::RVNGInputStream>> dummyDataStreams;
       CDRStylesCollector stylesCollector(ps);
       CDRParser stylesParser(dummyDataStreams, &stylesCollector);
+      auto tStyles0 = std::chrono::steady_clock::now();
       if (version >= 300)
         retVal = stylesParser.parseRecords(input.get());
       else
         retVal = stylesParser.parseWaldo(input.get());
+      auto tStyles1 = std::chrono::steady_clock::now();
       if (ps.m_pages.empty())
         retVal = false;
       if (retVal)
       {
+        stylesCollector.finalizeBitmaps();
         input->seek(0, librevenge::RVNG_SEEK_SET);
         CDRContentCollector contentCollector(ps, painter);
         CDRParser contentParser(dummyDataStreams, &contentCollector);
+        auto tContent0 = std::chrono::steady_clock::now();
         if (version >= 300)
           retVal = contentParser.parseRecords(input.get());
         else
           retVal = contentParser.parseWaldo(input.get());
+        auto tContent1 = std::chrono::steady_clock::now();
+        if (profile)
+        {
+          double msStyles = std::chrono::duration<double, std::milli>(tStyles1 - tStyles0).count();
+          double msContent = std::chrono::duration<double, std::milli>(tContent1 - tContent0).count();
+          fprintf(stderr, "[CDR_PROFILE] styles=%f ms content=%f ms total=%f ms\n", msStyles, msContent, msStyles + msContent);
+        }
       }
       return retVal;
     }
@@ -211,15 +224,26 @@ CDRAPI bool libcdr::CDRDocument::parse(librevenge::RVNGInputStream *input_, libr
     CDRStylesCollector stylesCollector(ps);
     CDRParser stylesParser(dataStreams, &stylesCollector);
     input->seek(0, librevenge::RVNG_SEEK_SET);
+    auto tStyles0 = std::chrono::steady_clock::now();
     retVal = stylesParser.parseRecords(input.get());
+    auto tStyles1 = std::chrono::steady_clock::now();
     if (ps.m_pages.empty())
       retVal = false;
     if (retVal)
     {
+      stylesCollector.finalizeBitmaps();
       input->seek(0, librevenge::RVNG_SEEK_SET);
       CDRContentCollector contentCollector(ps, painter);
       CDRParser contentParser(dataStreams, &contentCollector);
+      auto tContent0 = std::chrono::steady_clock::now();
       retVal = contentParser.parseRecords(input.get());
+      auto tContent1 = std::chrono::steady_clock::now();
+      if (profile)
+      {
+        double msStyles = std::chrono::duration<double, std::milli>(tStyles1 - tStyles0).count();
+        double msContent = std::chrono::duration<double, std::milli>(tContent1 - tContent0).count();
+        fprintf(stderr, "[CDR_PROFILE] styles=%f ms content=%f ms total=%f ms\n", msStyles, msContent, msStyles + msContent);
+      }
     }
   }
   catch (libcdr::EndOfStreamException const &)
