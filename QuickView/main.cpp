@@ -2624,6 +2624,7 @@ bool RenderImageToDComp(HWND hwnd, ImageResource& res, bool isFastUpgrade) {
                     QuickView::AsyncRasterizeRequest req;
                     req.svgXml.assign(res.mupdfSrc->xmlData.begin(),
                                       res.mupdfSrc->xmlData.end());
+                    req.treeCache = res.treeCache;  // Shared render tree (display list)
                     req.zoom = zoom;
                     req.whiteBg = true;
                     req.notifyWindow = hwnd;
@@ -12368,14 +12369,35 @@ void ProcessEngineEvents(HWND hwnd) {
                             float fitScale = (std::min)(paneW / svgW, paneH / svgH) * kDpiScale;
                             if (fitScale < 0.01f) fitScale = 0.01f;
 
-                            // [resvg] Render CDR/CMX SVG via resvg rasterizer.
+                            // [Display List] Build a cached resvg_render_tree once,
+                            // then rasterize. The tree is stored in the pane resource
+                            // and reused for all subsequent re-rasterizations on zoom
+                            // (async path), eliminating SVG re-parsing overhead.
+                            auto& mupdfRes = GetPaneContext(PaneSlot::Primary).resource;
+                            if (!mupdfRes.treeCache) {
+                                mupdfRes.treeCache = std::make_shared<QuickView::ResvgTreeCache>();
+                                if (!mupdfRes.treeCache->Parse(
+                                        evt.rawFrame->svg->xmlData.data(),
+                                        evt.rawFrame->svg->xmlData.size(), true)) {
+                                    mupdfRes.treeCache.reset();
+                                }
+                            }
+
                             float zoom = fitScale;
-                            std::vector<uint8_t> svgData(evt.rawFrame->svg->xmlData.begin(),
-                                                          evt.rawFrame->svg->xmlData.end());
                             std::vector<uint8_t> bgra;
                             uint32_t rW = 0, rH = 0;
-                            HRESULT hr = QuickView::QvRasterizeSvgResvg(svgData, zoom, bgra, true, true,
-                                                             nullptr, nullptr, &rW, &rH);
+                            HRESULT hr;
+                            if (mupdfRes.treeCache && mupdfRes.treeCache->IsValid()) {
+                                // Fast path: render from cached tree (no SVG parse)
+                                hr = QuickView::QvRasterizeSvgResvgCached(
+                                    *mupdfRes.treeCache, zoom, bgra, true, &rW, &rH);
+                            } else {
+                                // Fallback: parse + render in one shot
+                                std::vector<uint8_t> svgData(evt.rawFrame->svg->xmlData.begin(),
+                                                              evt.rawFrame->svg->xmlData.end());
+                                hr = QuickView::QvRasterizeSvgResvg(svgData, zoom, bgra, true, true,
+                                                                 nullptr, nullptr, &rW, &rH);
+                            }
                             if (FAILED(hr) || rW == 0 || rH == 0 || bgra.empty()) return false;
 
                             QuickView::RawImageFrame frame;
@@ -12388,8 +12410,10 @@ void ProcessEngineEvents(HWND hwnd) {
                             hr = g_renderEngine->UploadRawFrameToGPU(frame, &bmp);
                             if (FAILED(hr) || !bmp)
                                 return false;
-                            auto& mupdfRes = GetPaneContext(PaneSlot::Primary).resource;
+                            // Preserve treeCache across Reset()
+                            auto savedTreeCache = std::move(mupdfRes.treeCache);
                             mupdfRes.Reset();
+                            mupdfRes.treeCache = std::move(savedTreeCache);
                             mupdfRes.bitmap = bmp;
                             mupdfRes.isMupdf = true;
                             mupdfRes.svgW = evt.rawFrame->svg->viewBoxW;
@@ -12397,6 +12421,13 @@ void ProcessEngineEvents(HWND hwnd) {
                             mupdfRes.mupdfSrc = std::make_shared<QuickView::RawImageFrame::SvgData>(*evt.rawFrame->svg);
                             mupdfRes.mupdfRasterW = rW;
                             mupdfRes.mupdfRasterH = rH;
+                            // Build treeCache if not yet built (first render)
+                            if (!mupdfRes.treeCache) {
+                                mupdfRes.treeCache = std::make_shared<QuickView::ResvgTreeCache>();
+                                mupdfRes.treeCache->Parse(
+                                    evt.rawFrame->svg->xmlData.data(),
+                                    evt.rawFrame->svg->xmlData.size(), true);
+                            }
                             return true;
                         };
 
@@ -15148,12 +15179,30 @@ void HandleCdrPageStep(HWND hwnd, uint32_t targetPage) {
     float fitScale = (std::min)(paneW / svgW, paneH / svgH) * kDpiScale;
     if (fitScale < 0.01f) fitScale = 0.01f;
 
-    // [resvg] Render CDR/CMX page via resvg rasterizer
-    std::vector<uint8_t> svgData(pageData.xmlData.begin(), pageData.xmlData.end());
+    // [Display List] Build a cached resvg_render_tree for this page,
+    // then rasterize. The tree is stored in the pane resource and reused
+    // for all subsequent re-rasterizations on zoom (async path).
+    if (!pane.resource.treeCache) {
+        pane.resource.treeCache = std::make_shared<QuickView::ResvgTreeCache>();
+        if (!pane.resource.treeCache->Parse(
+                pageData.xmlData.data(), pageData.xmlData.size(), true)) {
+            pane.resource.treeCache.reset();
+        }
+    }
+
     std::vector<uint8_t> bgra;
     uint32_t rW = 0, rH = 0;
-    HRESULT hr = QuickView::QvRasterizeSvgResvg(svgData, fitScale, bgra, true, true,
+    HRESULT hr;
+    if (pane.resource.treeCache && pane.resource.treeCache->IsValid()) {
+        // Fast path: render from cached tree (no SVG parse)
+        hr = QuickView::QvRasterizeSvgResvgCached(
+            *pane.resource.treeCache, fitScale, bgra, true, &rW, &rH);
+    } else {
+        // Fallback: parse + render in one shot
+        std::vector<uint8_t> svgData(pageData.xmlData.begin(), pageData.xmlData.end());
+        hr = QuickView::QvRasterizeSvgResvg(svgData, fitScale, bgra, true, true,
                                      nullptr, nullptr, &rW, &rH);
+    }
     if (FAILED(hr) || rW == 0 || rH == 0 || bgra.empty()) {
         g_osd.Show(hwnd, L"SVG 页面渲染失败", true);
         return;
@@ -15172,8 +15221,10 @@ void HandleCdrPageStep(HWND hwnd, uint32_t targetPage) {
         return;
     }
 
-    // Update pane resource
+    // Update pane resource (preserve treeCache across Reset)
+    auto savedTreeCache = std::move(pane.resource.treeCache);
     pane.resource.Reset();
+    pane.resource.treeCache = std::move(savedTreeCache);
     pane.resource.bitmap = bmp;
     pane.resource.isMupdf = true;
     pane.resource.svgW = svgW;

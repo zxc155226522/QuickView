@@ -4226,6 +4226,90 @@ HRESULT QvRasterizeSvgResvg(const std::vector<uint8_t> &xml, float zoom,
 }
 
 // ===========================================================================
+// [Display List] ResvgTreeCache — cached resvg_render_tree for fast
+// re-rasterization on zoom changes. Avoids re-parsing SVG XML.
+// ===========================================================================
+
+ResvgTreeCache::~ResvgTreeCache() {
+  if (m_tree) {
+    resvg_tree_destroy(reinterpret_cast<resvg_render_tree*>(m_tree));
+    m_tree = nullptr;
+  }
+}
+
+bool ResvgTreeCache::Parse(const uint8_t* data, size_t size, bool loadFonts) noexcept {
+  if (m_tree) {
+    resvg_tree_destroy(reinterpret_cast<resvg_render_tree*>(m_tree));
+    m_tree = nullptr;
+  }
+  if (!data || size == 0) return false;
+
+  resvg_options* opt = resvg_options_create();
+  if (!opt) return false;
+  if (loadFonts)
+    resvg_options_load_system_fonts(opt);
+
+  resvg_render_tree* tree = nullptr;
+  int32_t err = resvg_parse_tree_from_data(
+      reinterpret_cast<const char*>(data), size, opt, &tree);
+  resvg_options_destroy(opt);
+  if (err != RESVG_OK || !tree) return false;
+
+  resvg_size sz = resvg_get_image_size(tree);
+  m_naturalW = sz.width;
+  m_naturalH = sz.height;
+  m_tree = tree;
+  return true;
+}
+
+HRESULT ResvgTreeCache::Render(float zoom, std::vector<uint8_t>& outBgra,
+                                bool whiteBg, uint32_t* outW,
+                                uint32_t* outH) const noexcept {
+  if (!m_tree || zoom <= 0.0f) return E_INVALIDARG;
+
+  uint32_t rW = (uint32_t)std::lround(m_naturalW * zoom);
+  uint32_t rH = (uint32_t)std::lround(m_naturalH * zoom);
+  if (rW == 0) rW = 1;
+  if (rH == 0) rH = 1;
+
+  const uint32_t kMaxDim = 16384;
+  if (rW > kMaxDim || rH > kMaxDim) {
+    float k = (float)kMaxDim / (float)std::max(rW, rH);
+    rW = (uint32_t)std::lround(rW * k);
+    rH = (uint32_t)std::lround(rH * k);
+  }
+  constexpr size_t kMaxPixmapBytes = 512ULL * 1024 * 1024;
+  if ((size_t)rW * rH * 4 > kMaxPixmapBytes) {
+    size_t maxPixels = kMaxPixmapBytes / 4;
+    float k = (float)sqrt((double)maxPixels / ((size_t)rW * rH));
+    rW = (uint32_t)std::max(1u, (uint32_t)std::lround(rW * k));
+    rH = (uint32_t)std::max(1u, (uint32_t)std::lround(rH * k));
+  }
+  if (outW) *outW = rW;
+  if (outH) *outH = rH;
+
+  std::vector<uint8_t> pixmap((size_t)rW * rH * 4, 0);
+  resvg_transform t = {zoom, 0.0f, 0.0f, zoom, 0.0f, 0.0f};
+  resvg_render(reinterpret_cast<resvg_render_tree*>(m_tree),
+               t, rW, rH, reinterpret_cast<char*>(pixmap.data()));
+
+  const size_t pixelCount = (size_t)rW * rH;
+  outBgra.resize(pixelCount * 4);
+  if (whiteBg) {
+    ImageLoaderSimd::PremulRGBAToWhiteBGRA(pixmap.data(), outBgra.data(), pixelCount);
+  } else {
+    ImageLoaderSimd::PremulRGBAToPremulBGRA(pixmap.data(), outBgra.data(), pixelCount);
+  }
+  return S_OK;
+}
+
+HRESULT QvRasterizeSvgResvgCached(const ResvgTreeCache& cache, float zoom,
+                                 std::vector<uint8_t>& outBgra, bool whiteBg,
+                                 uint32_t* outW, uint32_t* outH) noexcept {
+  return cache.Render(zoom, outBgra, whiteBg, outW, outH);
+}
+
+// ===========================================================================
 // [Export] Decode any supported file to a PNG on disk (headless --export-png).
 // Lets users get a decoded image without the main viewer UI.
 // ===========================================================================
@@ -16986,7 +17070,22 @@ void AsyncRasterizer::WorkerMain() noexcept {
         AsyncRasterizeResult result;
         result.requestId = req.requestId;
 
-        if (!req.svgXml.empty() && req.zoom > 0.0f) {
+        // [Display List] Use cached render tree if available — skips SVG
+        // re-parsing (the main bottleneck for large CDR files on zoom).
+        if (req.treeCache && req.treeCache->IsValid() && req.zoom > 0.0f) {
+            std::vector<uint8_t> bgra;
+            uint32_t rW = 0, rH = 0;
+            HRESULT hr = QvRasterizeSvgResvgCached(
+                *req.treeCache, req.zoom, bgra, req.whiteBg, &rW, &rH);
+            if (SUCCEEDED(hr) && rW > 0 && rH > 0 && !bgra.empty()) {
+                result.status = S_OK;
+                result.bgra = std::move(bgra);
+                result.width = rW;
+                result.height = rH;
+            } else {
+                result.status = FAILED(hr) ? hr : E_FAIL;
+            }
+        } else if (!req.svgXml.empty() && req.zoom > 0.0f) {
             std::vector<uint8_t> bgra;
             uint32_t rW = 0, rH = 0;
             HRESULT hr = QvRasterizeSvgResvg(

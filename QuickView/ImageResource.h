@@ -30,6 +30,9 @@
 
 using Microsoft::WRL::ComPtr;
 
+// [Display List] Forward declaration — defined in ImageLoader.h
+namespace QuickView { class ResvgTreeCache; }
+
 struct ImageResource {
     ComPtr<ID2D1Bitmap> bitmap;
     ComPtr<ID2D1SvgDocument> svgDoc;
@@ -54,6 +57,10 @@ struct ImageResource {
     std::shared_ptr<QuickView::RawImageFrame::SvgData> mupdfSrc;  // SVG XML buffer
     UINT mupdfRasterW = 0;  // current bitmap resolution
     UINT mupdfRasterH = 0;
+
+    // [Display List] Cached resvg render tree — built once from SVG XML,
+    // reused for all re-rasterizations on zoom (skips SVG re-parsing).
+    std::shared_ptr<QuickView::ResvgTreeCache> treeCache;
 
     // [PDFium] PDF/AI rendered via PDFium (vector rasterizer).
     // PDF is inherently vector — PDFium can re-rasterize at any resolution.
@@ -88,6 +95,7 @@ struct ImageResource {
         mupdfSrc.reset();
         mupdfRasterW = 0;
         mupdfRasterH = 0;
+        treeCache.reset();
         isPdfium = false;
         pdfiumPath.clear();
         pdfiumPageIndex = 0;
@@ -119,10 +127,11 @@ struct ImageResource {
         cloned.resvgSrc = resvgSrc;
         cloned.resvgRasterW = resvgRasterW;
         cloned.resvgRasterH = resvgRasterH;
-        cloned.isMupdf = isMupdf;
-        cloned.mupdfSrc = mupdfSrc;
-        cloned.mupdfRasterW = mupdfRasterW;
-        cloned.mupdfRasterH = mupdfRasterH;
+    cloned.isMupdf = isMupdf;
+    cloned.mupdfSrc = mupdfSrc;
+    cloned.mupdfRasterW = mupdfRasterW;
+    cloned.mupdfRasterH = mupdfRasterH;
+    cloned.treeCache = treeCache;
         cloned.isPdfium = isPdfium;
         cloned.pdfiumPath = pdfiumPath;
         cloned.pdfiumPageIndex = pdfiumPageIndex;

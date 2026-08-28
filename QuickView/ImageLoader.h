@@ -36,6 +36,42 @@ HRESULT QvRasterizeSvgResvg(const std::vector<uint8_t> &xml, float zoom,
                             uint32_t *outNaturalH = nullptr,                             uint32_t *outW = nullptr,
                             uint32_t *outH = nullptr);
 
+// [Display List] resvg render tree cache — avoids re-parsing SVG on zoom.
+// The tree is built once from SVG XML and reused for all subsequent
+// rasterizations (only resvg_render is called with a new transform).
+// Thread-safety: resvg_render is const on the tree (read-only traversal),
+// so one cache can be shared between the async rasterizer and main thread.
+class ResvgTreeCache {
+public:
+    ResvgTreeCache() = default;
+    ~ResvgTreeCache();
+    ResvgTreeCache(const ResvgTreeCache&) = delete;
+    ResvgTreeCache& operator=(const ResvgTreeCache&) = delete;
+
+    // Parse SVG XML into a resvg_render_tree. Returns false on parse error.
+    bool Parse(const uint8_t* data, size_t size, bool loadFonts) noexcept;
+    bool IsValid() const noexcept { return m_tree != nullptr; }
+    float NaturalWidth() const noexcept { return m_naturalW; }
+    float NaturalHeight() const noexcept { return m_naturalH; }
+
+    // Rasterize the cached tree at the given zoom. Output is BGRA8888.
+    // whiteBg composites over white; otherwise premultiplied BGRA.
+    HRESULT Render(float zoom, std::vector<uint8_t>& outBgra,
+                   bool whiteBg, uint32_t* outW = nullptr,
+                   uint32_t* outH = nullptr) const noexcept;
+
+private:
+    void* m_tree = nullptr;       // resvg_render_tree* (opaque)
+    float m_naturalW = 0.0f;
+    float m_naturalH = 0.0f;
+};
+
+// [Display List] Convenience: rasterize from a cached tree (no SVG parsing).
+HRESULT QvRasterizeSvgResvgCached(const ResvgTreeCache& cache, float zoom,
+                                 std::vector<uint8_t>& outBgra, bool whiteBg,
+                                 uint32_t* outW = nullptr,
+                                 uint32_t* outH = nullptr) noexcept;
+
 // [Export] Decode any supported file to a PNG on disk.
 // includeOutsidePage expands the SVG viewBox to the full content bbox so
 // elements drawn outside the Corel page rectangle are not clipped.
@@ -77,7 +113,8 @@ HRESULT QvRasterizeSvgFrameToBgra(const RawImageFrame::SvgData &svgData,
 inline constexpr UINT WM_APP_ASYNC_RASTERIZE = WM_APP + 26;
 
 struct AsyncRasterizeRequest {
-    std::vector<uint8_t> svgXml;    // SVG XML data (copied)
+    std::vector<uint8_t> svgXml;    // SVG XML data (copied, used when treeCache is null)
+    std::shared_ptr<ResvgTreeCache> treeCache; // Cached render tree (display list)
     float zoom = 1.0f;             // Zoom factor
     bool whiteBg = true;           // Composite over white background
     uint64_t requestId = 0;        // Unique ID for deduplication
