@@ -12369,7 +12369,10 @@ void ProcessEngineEvents(HWND hwnd) {
                             if (fitScale < 0.01f) fitScale = 0.01f;
 
                             // [resvg] Render CDR/CMX SVG via resvg rasterizer.
-                            float zoom = fitScale;
+                            // [Perf/Quality] 超采样 2 倍：resvg 以 fitScale×2 的分辨率
+                            // 光栅化 SVG，嵌入的位图（300DPI）能以更高分辨率呈现，
+                            // 消除模糊。DComp 缩放显示时画面更清晰。
+                            float zoom = fitScale * 2.0f;
                             std::vector<uint8_t> svgData(evt.rawFrame->svg->xmlData.begin(),
                                                           evt.rawFrame->svg->xmlData.end());
                             std::vector<uint8_t> bgra;
@@ -15149,10 +15152,11 @@ void HandleCdrPageStep(HWND hwnd, uint32_t targetPage) {
     if (fitScale < 0.01f) fitScale = 0.01f;
 
     // [resvg] Render CDR/CMX page via resvg rasterizer
+    // [Perf/Quality] 超采样 2 倍，消除模糊
     std::vector<uint8_t> svgData(pageData.xmlData.begin(), pageData.xmlData.end());
     std::vector<uint8_t> bgra;
     uint32_t rW = 0, rH = 0;
-    HRESULT hr = QuickView::QvRasterizeSvgResvg(svgData, fitScale, bgra, true, true,
+    HRESULT hr = QuickView::QvRasterizeSvgResvg(svgData, fitScale * 2.0f, bgra, true, true,
                                      nullptr, nullptr, &rW, &rH);
     if (FAILED(hr) || rW == 0 || rH == 0 || bgra.empty()) {
         g_osd.Show(hwnd, L"SVG 页面渲染失败", true);
