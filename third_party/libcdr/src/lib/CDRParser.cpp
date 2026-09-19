@@ -2048,6 +2048,71 @@ void libcdr::CDRParser::readBmp(librevenge::RVNGInputStream *input, unsigned len
   unsigned colorModel, width, height, bpp;
   std::vector<unsigned> palette;
   readRImage(colorModel, width, height, bpp, palette, bitmap, input);
+  // [CDR 2021+] Some newer print documents (observed: CDRN/v2300) store
+  // 24bpp rasters under raster colorModel 1 with planar CMYK layout: an
+  // interleaved C,M,Y plane of width*height pixels followed in the container
+  // by a separate K plane of width*height bytes. The legacy table maps raster
+  // model 1 to RGB, so black/white come out inverted and binary label
+  // artwork renders as a solid black block; K-only black (C=M=Y=0 like the
+  // paper) vanishes entirely. Such rasters are strictly two-valued
+  // {000000, ffffff} and black-dominant in raw bytes (white paper = 000000,
+  // K-only ink also reads 000000 here), which genuine RGB photos never are,
+  // and binary RGB lineart is white-dominant (black ink on white). Detect
+  // that layout, pull the trailing K plane, and convert to plain RGB so the
+  // legacy model-1 path consumes normal RGB data.
+  if (colorModel == 1 && bpp == 24 && !bitmap.empty() && width != 0 && height != 0)
+  {
+    const unsigned long lineWidth = bitmap.size() / height;
+    const unsigned long pxPerRow = lineWidth / 3;
+    if (pxPerRow >= (unsigned long)width)
+    {
+      const unsigned long step = pxPerRow * height / 40000 + 1;
+      unsigned long white = 0, black = 0, other = 0;
+      for (unsigned long p = 0; p < pxPerRow * height; p += step)
+      {
+        const unsigned char *px =
+          bitmap.data() + (p / pxPerRow) * lineWidth + (p % pxPerRow) * 3;
+        if (px[0] == 0xff && px[1] == 0xff && px[2] == 0xff)
+          ++white;
+        else if (px[0] == 0x00 && px[1] == 0x00 && px[2] == 0x00)
+          ++black;
+        else
+          ++other;
+      }
+      if (other == 0 && black > white * 2)
+      {
+        std::vector<unsigned char> kplane;
+        {
+          const unsigned long remaining = getRemainingLength(input);
+          const unsigned long need = (unsigned long)width * height;
+          const unsigned long take = remaining < need ? remaining : need;
+          unsigned long got = 0;
+          const unsigned char *kp = take != 0 ? input->read(take, got) : nullptr;
+          if (kp && got == take)
+            kplane.assign(kp, kp + got);
+        }
+        for (unsigned row = 0; row < height; ++row)
+        {
+          unsigned char *rowp = &bitmap[(unsigned long)row * lineWidth];
+          const unsigned char *krow =
+            kplane.empty() ? nullptr : &kplane[(unsigned long)row * width];
+          for (unsigned col = 0; col < width; ++col)
+          {
+            const unsigned k = krow ? krow[col] : 0;
+            const unsigned kr = 255 - k;
+            // plane bytes are C,M,Y; the 24bpp consumer packs byte0=B,
+            // byte1=G, byte2=R
+            const unsigned char b = (unsigned char)(((255 - rowp[col*3+2]) * kr) / 255);
+            const unsigned char g = (unsigned char)(((255 - rowp[col*3+1]) * kr) / 255);
+            const unsigned char r = (unsigned char)(((255 - rowp[col*3+0]) * kr) / 255);
+            rowp[col*3+0] = b;
+            rowp[col*3+1] = g;
+            rowp[col*3+2] = r;
+          }
+        }
+      }
+    }
+  }
   m_collector->collectBmp(imageId, colorModel, width, height, bpp, palette, bitmap);
 }
 
