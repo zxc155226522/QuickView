@@ -4347,55 +4347,58 @@ static bool ParseSvgViewBox(const std::string& svg, double* outX, double* outY,
 
 // Rewrite the root <svg> viewBox / width / height so the visible area covers
 // the given rectangle (used to show content outside the Corel page rect).
+// All surgery stays inside the root <svg ...> tag: libcdr's root svg carries
+// no width/height, so an unbounded find would strip the first <image>'s size
+// instead, and resvg would then render that bitmap at its intrinsic pixel
+// size, flooding the page with it.
 static std::string RewriteSvgRootViewBox(const std::string& svg, double x, double y,
                                          double w, double h) {
-  std::string s = svg;
+  const std::string_view rootTag = GetSvgRootTag(svg);
+  if (rootTag.empty()) return svg;
+  const size_t tagStart = (size_t)(rootTag.data() - svg.data());
+  const size_t tagEnd = tagStart + rootTag.size();
+  // Cut the root tag out, operate on it, then splice it back -- replacements
+  // inside the tag shift offsets, so working on the extracted copy avoids
+  // bookkeeping against the full document.
+  std::string tag(svg, tagStart, rootTag.size());
+  auto eraseAttr = [&tag](const char *attr) {
+    const std::string pat = std::string(" ") + attr + "=\"";
+    const size_t p = tag.find(pat);
+    if (p == std::string::npos) return;
+    const size_t e = tag.find('"', p + pat.size());
+    if (e != std::string::npos) tag.erase(p, e - p + 1);
+  };
+  auto replaceAttrVal = [&tag](const char *attr, const char *val) {
+    const std::string pat = std::string(" ") + attr + "=\"";
+    const size_t p = tag.find(pat);
+    if (p == std::string::npos) return;
+    const size_t e = tag.find('"', p + pat.size());
+    if (e != std::string::npos)
+      tag.replace(p + pat.size(), e - (p + pat.size()), val);
+  };
+
   char buf[160];
-  std::string vb = "viewBox=\"";
-  size_t pos = s.find(vb);
-  if (pos != std::string::npos) {
-    size_t end = s.find('"', pos + vb.size());
-    if (end != std::string::npos) {
-      snprintf(buf, sizeof(buf), "viewBox=\"%.3f %.3f %.3f %.3f\"", x, y, w, h);
-      s.replace(pos, end - pos + 1, buf);
-      // Remove width/height so resvg uses the expanded viewBox as the
-      // authoritative canvas size (width/height may have units like "pt"
-      // that would clip the expanded content).
-      std::string wt = " width=\"";
-      size_t wp = s.find(wt);
-      if (wp != std::string::npos) {
-        size_t we = s.find('"', wp + wt.size());
-        if (we != std::string::npos) s.erase(wp, we - wp + 1);
-      }
-      std::string ht = " height=\"";
-      size_t hp = s.find(ht);
-      if (hp != std::string::npos) {
-        size_t he = s.find('"', hp + ht.size());
-        if (he != std::string::npos) s.erase(hp, he - hp + 1);
-      }
-      return s;
-    }
+  const std::string vb = "viewBox=\"";
+  const size_t pos = tag.find(vb);
+  const size_t vbEnd = (pos == std::string::npos)
+                           ? std::string::npos
+                           : tag.find('"', pos + vb.size());
+  if (pos != std::string::npos && vbEnd != std::string::npos) {
+    snprintf(buf, sizeof(buf), "%.3f %.3f %.3f %.3f", x, y, w, h);
+    tag.replace(pos + vb.size(), vbEnd - (pos + vb.size()), buf);
+    // Remove width/height so resvg uses the expanded viewBox as the
+    // authoritative canvas size (width/height may have units like "pt"
+    // that would clip the expanded content).
+    eraseAttr("width");
+    eraseAttr("height");
+  } else {
+    // Fallback: no viewBox found; replace width/height numerically.
+    snprintf(buf, sizeof(buf), "%.3f", w);
+    replaceAttrVal("width", buf);
+    snprintf(buf, sizeof(buf), "%.3f", h);
+    replaceAttrVal("height", buf);
   }
-  // Fallback: no viewBox found; replace width/height numerically.
-  std::string wt = " width=\"";
-  pos = s.find(wt);
-  if (pos != std::string::npos) {
-    size_t end = s.find('"', pos + wt.size());
-    if (end != std::string::npos) {
-      snprintf(buf, sizeof(buf), " width=\"%.3f\"", w);
-      s.replace(pos, end - pos + 1, buf);
-    }
-  }
-  std::string ht = " height=\"";
-  pos = s.find(ht);
-  if (pos != std::string::npos) {
-    size_t end = s.find('"', pos + ht.size());
-    if (end != std::string::npos) {
-      snprintf(buf, sizeof(buf), " height=\"%.3f\"", h);
-      s.replace(pos, end - pos + 1, buf);
-    }
-  }
-  return s;
+  return svg.substr(0, tagStart) + tag + svg.substr(tagEnd);
 }
 
 static HRESULT SaveBgraAsPng(IWICImagingFactory* wf, LPCWSTR outPath,
