@@ -678,6 +678,15 @@ private:
                                       ThumbData *pData); // WIC decode PNG/BMP/JPG
                                                           // to BGRA (forced opaque)
 
+  // [CDR Fallback] libcdr 解析失败/版本未支持时,提取容器内嵌预览成帧兜底,
+  // 返回 true 表示 outFrame 已填好(调用方返回 S_OK,加载态得以收场)。
+  bool EmitCdrEmbeddedPreviewFrame(const std::vector<uint8_t> &fileData,
+                                   bool isCdr,
+                                   QuickView::RawImageFrame *outFrame,
+                                   std::wstring *pLoaderName,
+                                   ImageMetadata *pMetadata,
+                                   uint32_t pageCount);
+
   // LoadPNG REMOVED - replaced by LoadPngWuffs
   HRESULT LoadWebP(LPCWSTR filePath, IWICBitmap **ppBitmap, ImageMetadata* pMetadata = nullptr); // libwebp
   HRESULT LoadAVIF(LPCWSTR filePath, IWICBitmap **ppBitmap, ImageMetadata* pMetadata = nullptr); // libavif + dav1d

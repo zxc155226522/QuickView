@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <functional>
+#include <memory>
 #include <Shlwapi.h>   // for StrCmpLogicalW
 #include "EditState.h" // for g_runtime
 #include "exif.h"      // for easyexif
@@ -50,6 +51,9 @@ public:
         std::unordered_map<ImageID, PairedRaw> pairedRaws;
         // [渐进扫描] true = 分批枚举的中间快照（前缀稳定），false = 最终完整结果
         bool partial = false;
+        // [可取消扫描] true = 枚举中途被更新的导航/停监视请求打断，结果不完整，
+        // 调用方必须丢弃而不是换入
+        bool aborted = false;
     };
 
     FileNavigator() = default;
@@ -146,9 +150,24 @@ public:
         std::filesystem::file_time_type m;
         std::wstring t; // type (extension)
         std::string exifDate; // EXIF DateTaken
+        // Path hash, filled by the scanner so the comparator and the id list
+        // never re-normalize/re-hash a path per comparison.
+        ImageID id = 0;
     };
 
-    static void SortEntries(std::vector<SortEntry>& entries, int sortOrder, bool sortDesc, const std::wstring& dirPath = L"");
+    // [Explorer 顺序缓存] Explorer 窗口里的显示顺序（ImageID -> 视图序号）
+    using ExplorerOrder = std::unordered_map<ImageID, size_t>;
+
+    // 同一个目录 + 同一个文件数时复用上次查询结果。每文件一次的
+    // IFolderView::Item(i) 是跨进程调用，几千文件的目录实测 3.5 秒/次。
+    static std::shared_ptr<const ExplorerOrder>
+    ExplorerOrderForDir(const std::wstring& dir, size_t fileCount);
+
+    // explorerOrder 由调用方在一次扫描开始时取一份并传给所有渐进快照与最终
+    // 排序（传 nullptr = 自己按 dirPath 查缓存）
+    static void SortEntries(std::vector<SortEntry>& entries, int sortOrder, bool sortDesc,
+                            const std::wstring& dirPath = L"",
+                            std::shared_ptr<const ExplorerOrder> explorerOrder = nullptr);
     static std::unordered_map<ImageID, size_t> GetExplorerWindowFileOrder(const std::wstring& targetDir);
 
     // [RAW+JPEG Pairing] Fold same-name RAW + rendered pairs: strict 1:1 per
@@ -186,11 +205,16 @@ private:
     std::wstring FindAdjacentFolderImage(bool next);
 
     // [Directory Watcher] Background directory monitoring
-    DirectoryScanResult PerformDirectoryScan(const std::wstring& dir);
+    // isCancelled 每 256 个目录项检查一次；返回 true 时提前结束并把 aborted 置位，
+    // 避免过期扫描把网络盘枚举跑到完（几千文件可达数秒）而拖住下一次导航。
+    DirectoryScanResult PerformDirectoryScan(const std::wstring& dir,
+                                             const std::function<bool()>& isCancelled = nullptr);
     // [渐进扫描] 把已枚举部分排序成部分快照投递给 UI（WM_NAVIGATOR_DIR_CHANGED
-    // 的 wParam=1），让当前文件 ±20 邻居在枚举完成前就能显示
+    // 的 wParam=1），让当前文件 ±20 邻居在枚举完成前就能显示。entries 就地排序
+    // （调用方每次都整体重排，拷贝一份 wstring 列表没有意义）
     void PostPartialScanResult(const std::wstring& dir,
-                               const std::vector<SortEntry>& entries);
+                               std::vector<SortEntry>& entries,
+                               std::shared_ptr<const ExplorerOrder> explorerOrder);
     void WatcherThreadProc();
     void StartDirectoryWatcher(const std::wstring& dirPath);
     void StopDirectoryWatcher();

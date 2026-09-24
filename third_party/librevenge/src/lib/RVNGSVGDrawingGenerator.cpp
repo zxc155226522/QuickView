@@ -550,7 +550,11 @@ void RVNGSVGDrawingGeneratorPrivate::setStyle(const RVNGPropertyList &propList)
 			m_outputSink << "height=\"100\" ";
 
 		m_outputSink << "xlink:href=\"data:" << m_style["librevenge:mime-type"]->getStr().cstr() << ";base64,";
-		m_outputSink << m_style["draw:fill-image"]->getStr().cstr();
+		{
+			// [QuickView perf] 用 write 明确长度，省掉 ostream 对整段 base64 的 strlen 扫描
+			const RVNGString b64 = m_style["draw:fill-image"]->getStr();
+			m_outputSink.write(b64.cstr(), (std::streamsize)b64.size());
+		}
 		m_outputSink << "\" />\n";
 		m_outputSink << "  </" << getNamespaceAndDelim() << "pattern>\n";
 		m_outputSink << "</" << getNamespaceAndDelim() << "defs>\n";
@@ -731,7 +735,7 @@ void RVNGSVGDrawingGenerator::startPage(const RVNGPropertyList &propList)
 void RVNGSVGDrawingGenerator::endPage()
 {
 	m_pImpl->m_outputSink << "</" << m_pImpl->getNamespaceAndDelim() << "svg>\n";
-	m_pImpl->m_vec.append(m_pImpl->m_outputSink.str().c_str());
+	m_pImpl->m_vec.append(m_pImpl->m_outputSink.str());
 	m_pImpl->m_outputSink.str("");
 }
 
@@ -963,7 +967,11 @@ void RVNGSVGDrawingGenerator::drawGraphicObject(const RVNGPropertyList &propList
 		}
 	}
 	m_pImpl->m_outputSink << "xlink:href=\"data:" << propList["librevenge:mime-type"]->getStr().cstr() << ";base64,";
-	m_pImpl->m_outputSink << propList["office:binary-data"]->getStr().cstr();
+	{
+		// [QuickView perf] 同上：base64 图数据可达数百 MB，write 明确长度
+		const RVNGString b64 = propList["office:binary-data"]->getStr();
+		m_pImpl->m_outputSink.write(b64.cstr(), (std::streamsize)b64.size());
+	}
 	m_pImpl->m_outputSink << "\" />\n";
 }
 

@@ -14,6 +14,7 @@
 #include <librevenge/librevenge.h>
 #include <libcdr/libcdr.h>
 #include "CDROutputElementList.h"
+#include "CDRPngEncoder.h"
 #include "libcdr_utils.h"
 
 #ifndef DUMP_PATTERN
@@ -412,7 +413,9 @@ void libcdr::CDRContentCollector::_flushCurrentPath()
     if (!CDR_ALMOST_ZERO(rotate))
       propList.insert("librevenge:rotate", rotate * 180 / M_PI, librevenge::RVNG_GENERIC);
 
-    propList.insert("librevenge:mime-type", "image/bmp");
+    // [QuickView perf] rasters are now serialised as PNG by the collector; label
+    // by the actual signature so already-encoded blobs are not re-decoded.
+    propList.insert("librevenge:mime-type", libcdr::MimeTypeForBinaryData(m_currentImage.getImage()));
     propList.insert("office:binary-data", m_currentImage.getImage());
     outputElement.addGraphicObject(propList);
   }
@@ -812,7 +815,7 @@ void libcdr::CDRContentCollector::_fillProperties(librevenge::RVNGPropertyList &
           }
 #endif
           propList.insert("draw:fill-image", image);
-          propList.insert("librevenge:mime-type", "image/bmp");
+          propList.insert("librevenge:mime-type", libcdr::MimeTypeForBinaryData(image));
           propList.insert("style:repeat", "repeat");
           if (m_currentFillStyle.imageFill.isRelative)
           {
@@ -870,7 +873,7 @@ void libcdr::CDRContentCollector::_fillProperties(librevenge::RVNGPropertyList &
         auto iterBmp = m_ps.m_bmps.find(m_currentFillStyle.imageFill.id);
         if (iterBmp != m_ps.m_bmps.end())
         {
-          propList.insert("librevenge:mime-type", "image/bmp");
+          propList.insert("librevenge:mime-type", libcdr::MimeTypeForBinaryData(iterBmp->second));
           propList.insert("draw:fill", "bitmap");
           propList.insert("draw:fill-image", iterBmp->second);
           propList.insert("style:repeat", "repeat");

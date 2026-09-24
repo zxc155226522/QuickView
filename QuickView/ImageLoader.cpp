@@ -40,6 +40,32 @@ extern struct AppConfig g_config;
 #include <webp/demux.h> // [Phase 18] Required for Native WebP ICC extraction
 
 #include <cstdio>
+#include <cstdlib>
+#include <chrono>
+
+// [CDR-PERF] 环境变量门控的分段计时（QV_TIME_CDR=1 时输出到 stderr）。
+// 只读计时，不改变任何渲染/加载行为，用来在真实大 CDR 上定位耗时阶段。
+inline bool QvTimeCdrEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("QV_TIME_CDR");
+    return v && v[0] != '\0' && v[0] != '0';
+  }();
+  return on;
+}
+struct QvCdrTimer {
+  std::chrono::steady_clock::time_point t0 =
+      std::chrono::steady_clock::now();
+  double ms() const {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0)
+        .count();
+  }
+};
+#define QV_CDR_TIME(...)                                                     \
+  do {                                                                       \
+    if (QvTimeCdrEnabled()) fprintf(stderr, "[CDR-TIME] " __VA_ARGS__);      \
+    fflush(stderr);                                                          \
+  } while (0)
 
 // libcdr: CorelDRAW (.cdr) and Corel Exchange (.cmx) vector format support
 #include <libcdr/libcdr.h>
@@ -12226,6 +12252,18 @@ static bool ConvertImageBlobToPngUri(IWICImagingFactory *wicFactory,
     }
   }
 
+  bool isPngBlob = false;
+  uint32_t pngColorType = 0;
+  if (imgData.size() >= 29 && imgData[0] == 0x89 && imgData[1] == 'P' &&
+      imgData[2] == 'N' && imgData[3] == 'G') {
+    // [CDR perf] libcdr 现在直接把位图编成 PNG（省掉 32bpp DIB 的 8 倍文本膨胀）。
+    // color type 6 的第 4 通道仍是 DIB 时代的填充字节（全 0），语义与旧 BMP
+    // 输入完全一致，所以下面的 alpha 判定要走 BMP 那套白底启发式，不能当作真实
+    // alpha（否则整张图透明消失）。
+    isPngBlob = true;
+    pngColorType = imgData[25];
+  }
+
   bool rawAllZeroAlpha = true;
   if (is32bppBmp) {
     int32_t absH = bmpH < 0 ? -bmpH : bmpH;
@@ -12274,8 +12312,41 @@ static bool ConvertImageBlobToPngUri(IWICImagingFactory *wicFactory,
         }
       }
     }
+  } else if (isPngBlob && pngColorType == 6) {
+    // libcdr 直出的 PNG：它的 alpha 就是旧 DIB 的第 4 字节（原样搬过来），所以
+    // "解出来全 0" 等价于 BMP 路径的 rawAllZeroAlpha，必须走同一套白底启发式；
+    // 全 255 或混合值视为真实 alpha，保持不动（与 BMP 路径的合并分支同义）。
+    bool decodedAllZeroAlpha = true;
+    for (size_t p = 3; p < bgra.size(); p += 4) {
+      if (bgra[p] != 0) {
+        decodedAllZeroAlpha = false;
+        break;
+      }
+    }
+    if (!decodedAllZeroAlpha) {
+      // 真实 alpha 通道（新版 CorelDRAW 的透明位图）：原样保留。
+    } else {
+      size_t pxCount = (size_t)w * h;
+      size_t whiteish = 0;
+      for (size_t p = 0; p + 4 <= bgra.size(); p += 4) {
+        if (bgra[p] >= 245 && bgra[p + 1] >= 245 && bgra[p + 2] >= 245)
+          ++whiteish;
+      }
+      if (whiteish * 20 >= pxCount * 19) {
+        // ≥95% 白：纹理类位图，全部不透明
+        for (size_t p = 3; p < bgra.size(); p += 4)
+          bgra[p] = 255;
+      } else {
+        // 白底内容图（线稿等）：白→透明，其余→不透明
+        for (size_t p = 0; p + 4 <= bgra.size(); p += 4) {
+          bool whitePx = bgra[p] >= 245 && bgra[p + 1] >= 245 &&
+                         bgra[p + 2] >= 245;
+          bgra[p + 3] = whitePx ? 0 : 255;
+        }
+      }
+    }
   } else {
-    // 非 BMP（TIFF 等）：libcdr 同样可能写入全 0 alpha 的 DIB。保留旧版
+    // 非 BMP 非 PNG（TIFF 等）：libcdr 同样可能写入全 0 alpha 的 DIB。保留旧版
     // 兜底——WIC 解出的 alpha 全 0 时强制不透明，否则 resvg 里整张消失。
     bool allZeroAlpha = true;
     for (size_t p = 3; p < bgra.size(); p += 4) {
@@ -12417,10 +12488,14 @@ static std::string ConvertImageDataUrisToPng(std::string_view svg) {
     "data:image/x-ms-bmp;base64,",
     "data:image/tiff;base64,",
     "data:image/x-tiff;base64,",
+    // [CDR perf] libcdr 直出的 PNG 也要走一遍：去重表、单边上限、白底 alpha
+    // 修复都在这条路上，跳过它会让大位图绕开降采样。
+    "data:image/png;base64,",
   };
+  static constexpr size_t kNumPrefixes = sizeof(kPrefixes) / sizeof(kPrefixes[0]);
   static const size_t kPrefixLens[] = {
     strlen(kPrefixes[0]), strlen(kPrefixes[1]),
-    strlen(kPrefixes[2]), strlen(kPrefixes[3]),
+    strlen(kPrefixes[2]), strlen(kPrefixes[3]), strlen(kPrefixes[4]),
   };
 
   std::string out;
@@ -12461,8 +12536,8 @@ static std::string ConvertImageDataUrisToPng(std::string_view svg) {
     if (hit == std::string_view::npos)
       break;
 
-    int hitIdx = -1;
-    for (int i = 0; i < 4; ++i) {
+    size_t hitIdx = -1;
+    for (size_t i = 0; i < kNumPrefixes; ++i) {
       size_t suffixLen = kPrefixLens[i] - kUriHeadLen;
       if (svg.compare(hit + kUriHeadLen, suffixLen,
                       kPrefixes[i] + kUriHeadLen) == 0) {
@@ -12544,7 +12619,22 @@ std::vector<CdrPageData> ProcessCdrSvgPages(
     // 拷贝——旧实现 find+replace 对 1.4GB 级 SVG 是 O(n²)，加载直接卡死。
     // 关键防线：转换器内置 libcdr 32bpp DIB 全 0 alpha 修正为 255（不透明），
     // 规避位图背景全黑或透明丢失问题。
+    QvCdrTimer tConvert;
     std::string svgContent = ConvertImageDataUrisToPng(rawSvgPages[i]);
+    // [DIAG] QV_DUMP_CDR_RAW=<path> 落盘转换前的 libcdr 原始 SVG（仅首页）
+    {
+      wchar_t rawDumpPath[MAX_PATH];
+      if (i == 0 && GetEnvironmentVariableW(L"QV_DUMP_CDR_RAW", rawDumpPath, MAX_PATH) > 0) {
+        FILE *rf = _wfopen(rawDumpPath, L"wb");
+        if (rf) {
+          fwrite(rawSvgPages[0].data(), 1, rawSvgPages[0].size(), rf);
+          fclose(rf);
+          fprintf(stderr, "[CDR-DUMP] wrote raw %ls\n", rawDumpPath);
+        }
+      }
+    }
+    QV_CDR_TIME("page%zu convertBmpPng=%.0fms (rawSvg=%zuB -> %zuB)\n", i,
+                tConvert.ms(), rawSvgPages[i].size(), svgContent.size());
 
     // [Image preserveAspectRatio] CorelDRAW 的渐变填充常被存成微小位图条带（如 170x1 像素），
     // 并在 SVG 中作为非等比拉伸的 <image> 渲染。SVG 默认 preserveAspectRatio="xMidYMid meet"
@@ -12597,8 +12687,11 @@ float svgW = 0.0f, svgH = 0.0f;
           resvg_options* opt = resvg_options_create();
           if (opt) {
             resvg_render_tree* tree = nullptr;
+            QvCdrTimer tParse;
             if (resvg_parse_tree_from_data(svgContent.c_str(), svgContent.size(),
                                            opt, &tree) == RESVG_OK && tree) {
+              QV_CDR_TIME("page%zu processSvgResvgParse=%.0fms\n", i,
+                          tParse.ms());
               resvg_rect cb = {};
               if (resvg_get_image_bbox(tree, &cb)) {
                 double nx = std::min(pageX, (double)cb.x);
@@ -12773,8 +12866,255 @@ float svgW = 0.0f, svgH = 0.0f;
 }
 
 // ----------------------------------------------------------------------------
+// [X7 Bitmaps-Only View] libcdr 的 v1700（X7+ ZIP 容器）变换链解析不出可用矢量：
+// 路径炸成覆盖整页的乱线、文字 tspan 被裁切，但 <image> 的 x/y/width/height 是
+// 可信的。塌缩页面按原坐标把位图重组成一页（画布收缩到位图外接框）交回 resvg，
+// 比退回容器内嵌预览（CorelDRAW 只存了 256x181 级）可用得多。
+// 两道取舍（JXG71649 实测：70 个摆放点 → 14 个）：
+//   1) 纯色遮罩层不画。烫画文件把白墨层/色版存成整张纯色位图，CorelDRAW 靠裁剪
+//      曲线把它们裁成形；libcdr 丢了裁剪，整块画出来就是糊住画面的矩形色块。
+//      判据用"载荷字节/固有像素"：纯色层 ≤0.023，真图 ≥0.13。
+//   2) 同一张位图的重复摆放点只画一个（按尺寸 ±10% 聚类，留最大、无 transform 的）。
+//      同一张照片被摆 14 次、彼此错开 20~70 单位还带 51° 旋转，是 v1700 变换解析
+//      不出来的重影，画全就是一堆错位副本。
+// 返回 false = 这页没有可用位图/外接框异常/过滤后什么都不剩，调用方保留内嵌预览出路。
+// 前提：位图所在的 <g> 均无 transform（v1700 生成器实测只有 <g id="LayerNNNN">），故可安全提到根。
+// ----------------------------------------------------------------------------
+static bool QvSvgAttrNumber(std::string_view s, std::string_view key,
+                            double *out) {
+  size_t k = s.find(key);
+  if (k == std::string_view::npos) return false;
+  size_t v = k + key.size();
+  size_t e = s.find('"', v);
+  if (e == std::string_view::npos) return false;
+  const char *p = s.data() + v;
+  char *endp = nullptr;
+  double val = std::strtod(p, &endp);
+  if (endp == p) return false;
+  *out = val;
+  return true;
+}
+
+// 位图载荷指纹：长度 + 首尾若干字符的 FNV-1a。libcdr 把同一张位图在多个摆放点上
+// 重复内联，靠指纹认出"这是同一张图"。
+static size_t QvPayloadFingerprint(std::string_view p) {
+  size_t head = (std::min)(p.size(), size_t(64));
+  size_t tail = p.size() > head ? p.size() - 32 : head;
+  size_t h = 1469598103934665603ull;
+  auto mix = [&h](const char *s, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+      h ^= (unsigned char)s[i];
+      h *= 1099511628211ull;
+    }
+  };
+  mix(p.data(), head);
+  mix(p.data() + tail, p.size() - tail);
+  size_t len = p.size();
+  mix(reinterpret_cast<const char *>(&len), sizeof(len));
+  return h;
+}
+
+// 只解 data URI 的 base64 头部拿 PNG 固有尺寸（前 33 字节 = IHDR 结束），不整张解码。
+static bool QvPngSizeFromBase64(std::string_view b64, unsigned *w, unsigned *h) {
+  static const auto decode6 = [](char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+  };
+  if (b64.size() < 44) return false;
+  unsigned char raw[33] = {};
+  for (size_t i = 0; i < 11; ++i) {
+    unsigned q = 0;
+    for (size_t j = 0; j < 4; ++j) {
+      int v = decode6(b64[i * 4 + j]);
+      if (v < 0) return false;
+      q = (q << 6) | (unsigned)v;
+    }
+    for (size_t j = 0; j < 3; ++j) raw[i * 3 + j] = (unsigned char)(q >> (16 - 8 * j));
+  }
+  static const unsigned char kPngSig[] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+  if (memcmp(raw, kPngSig, 8) != 0 || memcmp(raw + 12, "IHDR", 4) != 0) return false;
+  *w = (unsigned)raw[16] << 24 | (unsigned)raw[17] << 16 | (unsigned)raw[18] << 8 |
+       raw[19];
+  *h = (unsigned)raw[20] << 24 | (unsigned)raw[21] << 16 | (unsigned)raw[22] << 8 |
+       raw[23];
+  return *w > 0 && *h > 0;
+}
+
+static bool SynthCdrBitmapsOnlyPage(CdrPageData &page) {
+  if (page.xmlData.empty()) return false;
+  std::string_view xml(reinterpret_cast<const char *>(page.xmlData.data()),
+                       page.xmlData.size());
+
+  struct Place {
+    size_t off;
+    size_t len;
+    double x, y, w, h;
+    size_t fp;
+    bool transformed;
+    double bpp;  // 载荷字节/固有像素：纯色遮罩压得极小，真图压不小
+  };
+  std::vector<Place> all, keep;
+  all.reserve(64);
+
+  for (size_t at = xml.find("<image"); at != std::string_view::npos;
+       at = xml.find("<image", at + 6)) {
+    // base64 载荷不含 '>' 与 '"'，所以首个 '>' 即标签结尾，属性都在 href 之前
+    size_t end = xml.find('>', at);
+    if (end == std::string_view::npos) break;
+    size_t href = xml.find("href=\"", at);
+    std::string_view attrs =
+        xml.substr(at, (href != std::string_view::npos && href < end) ? (href - at)
+                                                                     : (end - at));
+    double x, y, w, h;
+    if (!QvSvgAttrNumber(attrs, "x=\"", &x) ||
+        !QvSvgAttrNumber(attrs, "y=\"", &y) ||
+        !QvSvgAttrNumber(attrs, "width=\"", &w) ||
+        !QvSvgAttrNumber(attrs, "height=\"", &h) || !(w > 0.0) || !(h > 0.0))
+      continue;
+    Place pl{at, end + 1 - at, x, y, w, h, 0, false, 0.0};
+    std::string_view payload;
+    size_t b64 = xml.find("base64,", at);
+    if (b64 != std::string_view::npos && b64 < end) {
+      b64 += 7;
+      size_t q = xml.find('"', b64);
+      if (q != std::string_view::npos && q <= end) payload = xml.substr(b64, q - b64);
+    }
+    pl.fp = QvPayloadFingerprint(payload);
+    unsigned pw = 0, ph = 0;
+    if (QvPngSizeFromBase64(payload, &pw, &ph))
+      pl.bpp = (double)payload.size() * 0.75 / ((double)pw * (double)ph);
+    else
+      pl.bpp = 1e9;  // 认不出的载荷一律当真图，宁可多画不可漏画
+    pl.transformed = attrs.find("transform=\"") != std::string_view::npos;
+    all.push_back(pl);
+  }
+  if (all.empty()) return false;
+
+  // 同一张位图的多个摆放点只画一个：CorelDRAW 用裁剪曲线把它们切成不同碎片，
+  // libcdr 丢了裁剪，整张画 14 遍就是一堆互相错开的重影。按尺寸聚类（±10%），
+  // 每簇留最大的一张，无 transform 的优先（v1700 的旋转解析本来就不可信）。
+  std::sort(all.begin(), all.end(), [](const Place &a, const Place &b) {
+    if (a.transformed != b.transformed) return !a.transformed;
+    return a.w * a.h > b.w * b.h;
+  });
+  for (const Place &pl : all) {
+    if (pl.bpp < 0.05) continue;  // 白墨层/色版：整块纯色，画出来就是糊住画面的色块
+    bool dup = false;
+    for (const Place &q : keep) {
+      if (q.fp != pl.fp) continue;
+      double dw = q.w > pl.w ? q.w - pl.w : pl.w - q.w;
+      double dh = q.h > pl.h ? q.h - pl.h : pl.h - q.h;
+      if (dw <= 0.10 * (std::max)(q.w, pl.w) && dh <= 0.10 * (std::max)(q.h, pl.h)) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) keep.push_back(pl);
+  }
+  if (keep.empty()) return false;
+  std::sort(keep.begin(), keep.end(),
+            [](const Place &a, const Place &b) { return a.off < b.off; });
+
+  double minX = keep[0].x, minY = keep[0].y, maxX = keep[0].x + keep[0].w,
+         maxY = keep[0].y + keep[0].h, maxDim = (std::max)(keep[0].w, keep[0].h);
+  for (const Place &pl : keep) {
+    minX = (std::min)(minX, pl.x);
+    minY = (std::min)(minY, pl.y);
+    maxX = (std::max)(maxX, pl.x + pl.w);
+    maxY = (std::max)(maxY, pl.y + pl.h);
+    maxDim = (std::max)({maxDim, pl.w, pl.h});
+  }
+  double unionW = maxX - minX, unionH = maxY - minY;
+  if (!(unionW > 0.0) || !(unionH > 0.0)) return false;
+  // 单个游离位图会把画布拉到几百倍、图案缩成噪点：这种不合成
+  if (unionW > maxDim * 50.0 || unionH > maxDim * 50.0) return false;
+
+  char head[320];
+  int headLen = snprintf(
+      head, sizeof(head),
+      "<svg version=\"1.1\" xmlns=\"http://www.w3.org/2000/svg\" "
+      "xmlns:xlink=\"http://www.w3.org/1999/xlink\" "
+      "viewBox=\"%.4f %.4f %.4f %.4f\">"
+      "<rect x=\"%.4f\" y=\"%.4f\" width=\"%.4f\" height=\"%.4f\" "
+      "fill=\"white\"/>",
+      minX, minY, unionW, unionH, minX, minY, unionW, unionH);
+  if (headLen <= 0 || headLen >= (int)sizeof(head)) return false;
+
+  size_t bodyLen = 0;
+  for (const Place &pl : keep) bodyLen += pl.len;
+  std::vector<uint8_t> out;
+  out.reserve((size_t)headLen + bodyLen + 8);
+  out.insert(out.end(), head, head + headLen);
+  for (const Place &pl : keep)
+    out.insert(out.end(), xml.data() + pl.off, xml.data() + pl.off + pl.len);
+  static const char kSvgClose[] = "</svg>";
+  out.insert(out.end(), kSvgClose, kSvgClose + (sizeof(kSvgClose) - 1));
+
+  page.xmlData = std::move(out);
+  page.viewBoxX = (float)minX;
+  page.viewBoxY = (float)minY;
+  page.viewBoxW = (float)unionW;
+  page.viewBoxH = (float)unionH;
+  QV_CDR_TIME("bitmapsOnly: kept=%zu of %zu placements, canvas=%.0fx%.0f\n",
+              keep.size(), all.size(), unionW, unionH);
+  return true;
+}
+
+// ----------------------------------------------------------------------------
 // libcdr Decoder (CDR/CMX → SVG → D2D Native SVG Pipeline)
 // ----------------------------------------------------------------------------
+// [CDR Fallback] 提取容器内嵌预览(CorelDRAW 自己渲染的页面图)成帧返回。
+// libcdr 无法给出矢量数据时(解析失败/版本未支持/样式表截断),这是唯一能让
+// 加载态收场的出路：返回 true 表示 outFrame 已填好,调用方直接 S_OK。
+bool CImageLoader::EmitCdrEmbeddedPreviewFrame(
+    const std::vector<uint8_t> &fileData, bool isCdr,
+    QuickView::RawImageFrame *outFrame, std::wstring *pLoaderName,
+    CImageLoader::ImageMetadata *pMetadata, uint32_t pageCount) {
+  PreviewExtractor::ExtractedData exData;
+  if (!PreviewExtractor::ExtractFromCDR(fileData.data(), fileData.size(),
+                                        exData) ||
+      !exData.IsValid())
+    return false;
+  ThumbData td;
+  if (FAILED(LoadThumbImageFromMemoryWIC(exData.pData, exData.size,
+                                         4096, &td)) ||
+      !td.isValid || td.pixels.empty() || td.width <= 0 || td.height <= 0)
+    return false;
+  uint8_t *heap = new (std::nothrow) uint8_t[td.pixels.size()];
+  if (!heap)
+    return false;
+  memcpy(heap, td.pixels.data(), td.pixels.size());
+  outFrame->pixels = heap;
+  outFrame->width = td.width;
+  outFrame->height = td.height;
+  outFrame->stride = (td.stride > 0) ? td.stride : td.width * 4;
+  outFrame->format = PixelFormat::BGRA8888;
+  outFrame->svg.reset();
+  outFrame->formatDetails = isCdr ? L"CDR (embedded preview)"
+                                  : L"CMX (embedded preview)";
+  outFrame->quality = QuickView::DecodeQuality::Full;
+  const wchar_t *loader = isCdr ? L"embedded preview (CDR)"
+                                : L"embedded preview (CMX)";
+  if (pLoaderName)
+    *pLoaderName = loader;
+  if (pMetadata) {
+    pMetadata->LoaderName = loader;
+    pMetadata->Format = isCdr ? L"CDR" : L"CMX";
+    pMetadata->FormatDetails = L"Embedded preview (CorelDRAW)";
+    pMetadata->Width = (UINT)td.width;
+    pMetadata->Height = (UINT)td.height;
+    pMetadata->pageCount = pageCount;
+    outFrame->pageCount = pageCount;
+  }
+  fprintf(stderr, "[CDR-FALLBACK] emitted embedded preview %dx%d\n", td.width,
+          td.height);
+  return true;
+}
+
 HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
                                QuickView::RawImageFrame *outFrame,
                                std::wstring *pLoaderName,
@@ -12805,6 +13145,13 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
   if (!isCdr) {
     isCmx = libcdr::CMXDocument::isSupported(&input);
     if (!isCmx) {
+      // [Fix] 与解析失败分支一致：容器里若还有 CorelDRAW 内嵌预览就直接
+      // 成帧返回，让加载态总能收场（损坏 root.dat/未支持版本都走这里）。
+      if (m_bPopulateCdrCache)
+        g_cdrPageCache.clear();
+      if (EmitCdrEmbeddedPreviewFrame(fileData, isCdr, outFrame, pLoaderName,
+                                      pMetadata, 1))
+        return S_OK;
       if (pMetadata)
         pMetadata->Format = L"CDR (Unsupported/Encrypted)";
       return E_FAIL;
@@ -12822,12 +13169,31 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
   librevenge::RVNGSVGDrawingGenerator painter(svgPages, "");
 
   bool parsed = false;
+  QvCdrTimer tLibcdr;
   if (isCdr)
     parsed = libcdr::CDRDocument::parse(&input, &painter);
   else
     parsed = libcdr::CMXDocument::parse(&input, &painter);
+  {
+    size_t totalSvg = 0;
+    for (size_t i = 0; i < svgPages.size(); ++i)
+      totalSvg += svgPages[i].size();
+    QV_CDR_TIME("libcdrParse=%.0fms pages=%zu rawSvgTotal=%zuB\n",
+                tLibcdr.ms(), (size_t)svgPages.size(), totalSvg);
+  }
 
   if (!parsed || svgPages.empty()) {
+    // [Fix] libcdr 解析失败(损坏/截断的样式表、未支持的版本)时不能直接
+    // E_FAIL 了事：FastLane 已先画出内嵌预览，重载车道再报错会让 UI 永远
+    // 停在 "Loading..." 转圈（FullReady 永远不来，LoadError 不复位标题）。
+    // 容器里若有 CorelDRAW 自己渲染的内嵌预览，直接成帧返回，让加载态
+    // 总能收场；真没有预览才报错。
+    // 同时清掉可能残留的上一文件页缓存，防止翻页串页。
+    if (m_bPopulateCdrCache)
+      g_cdrPageCache.clear();
+    if (EmitCdrEmbeddedPreviewFrame(fileData, isCdr, outFrame, pLoaderName,
+                                    pMetadata, 1))
+      return S_OK;
     if (pMetadata)
       pMetadata->Format = L"CDR (Parse Failed)";
     return E_FAIL;
@@ -12871,11 +13237,14 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
   // Use first page for the output frame
   const CdrPageData& firstPage =
       (m_bPopulateCdrCache ? g_cdrPageCache[0] : firstPageDataLocal);
-  const float svgW = firstPage.viewBoxW;
-  const float svgH = firstPage.viewBoxH;
-  const float svgVbX = firstPage.viewBoxX;
-  const float svgVbY = firstPage.viewBoxY;
+  float svgW = firstPage.viewBoxW;
+  float svgH = firstPage.viewBoxH;
+  float svgVbX = firstPage.viewBoxX;
+  float svgVbY = firstPage.viewBoxY;
 
+  // [X7 Bitmaps-Only View] 塌缩页优先用位图重组成一页（矢量乱线丢弃），
+  // 合成不出来的文件才继续走内嵌预览出路。
+  bool bitmapsOnly = false;
   // [X7 Collapse Guard] libcdr's v1700 (X7 "CDRH") support is incomplete:
   // object transforms parse as pure translations and the page/geometry pairing
   // still collapses artwork to <1% of the page or pushes it off-page, so the
@@ -12890,6 +13259,7 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
     // rewritten) viewBox would miss it: the rewritten view frames the stray
     // fragment, which then fills the probe box and hides the collapse.
     bool collapsed = firstPage.collapsed;
+    bool isV1700 = false;
     fprintf(stderr, "[X7-GUARD] collapsed=%d\n", collapsed ? 1 : 0);
     if (collapsed) {
       // [Version gate v2] getSubStreamByName on the ZIP container returned a
@@ -12903,7 +13273,6 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
       // Simplest reliable signal: the ZIP container MUST contain
       // previews/page1.png (X7+ layout) -- combined with the collapse verdict
       // this is a sufficient X7 marker for the fallback decision.
-      bool isV1700 = false;
       {
         librevenge::RVNGInputStream *sub =
             input.getSubStreamByName("previews/page1.png");
@@ -12917,7 +13286,26 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
       fprintf(stderr, "[X7-GUARD] isV1700=%d collapsed=%d\n",
               isV1700 ? 1 : 0, collapsed ? 1 : 0);
     }
-    if (collapsed) {
+    if (collapsed && isV1700) {
+      if (m_bPopulateCdrCache) {
+        bitmapsOnly = !g_cdrPageCache.empty() &&
+                      SynthCdrBitmapsOnlyPage(g_cdrPageCache[0]);
+        for (size_t k = 1; k < g_cdrPageCache.size(); ++k)
+          if (g_cdrPageCache[k].collapsed)
+            SynthCdrBitmapsOnlyPage(g_cdrPageCache[k]);
+      } else {
+        bitmapsOnly = SynthCdrBitmapsOnlyPage(firstPageDataLocal);
+      }
+      if (bitmapsOnly) {
+        svgW = firstPage.viewBoxW;
+        svgH = firstPage.viewBoxH;
+        svgVbX = firstPage.viewBoxX;
+        svgVbY = firstPage.viewBoxY;
+      }
+      QV_CDR_TIME("bitmapsOnly=%d canvas=%.0fx%.0f\n", bitmapsOnly ? 1 : 0,
+                  (double)svgW, (double)svgH);
+    }
+    if (collapsed && !bitmapsOnly) {
         PreviewExtractor::ExtractedData exData;
         bool exOk = PreviewExtractor::ExtractFromCDR(fileData.data(),
                                                      fileData.size(), exData) &&
@@ -13011,12 +13399,21 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
     OutputDebugStringA(diag);
   }
 
+  const wchar_t *svgLoader = nullptr;
+  const wchar_t *svgDetails = nullptr;
+  if (bitmapsOnly) {
+    svgLoader = isCdr ? L"libcdr+bitmaps-only (CDR)" : L"libcdr+bitmaps-only (CMX)";
+    svgDetails = L"Bitmaps only (X7 vector collapse)";
+  } else {
+    svgLoader = isCdr ? L"libcdr+SVG (CDR)" : L"libcdr+SVG (CMX)";
+    svgDetails = L"Vector (CorelDRAW → SVG)";
+  }
   if (pLoaderName)
-    *pLoaderName = isCdr ? L"libcdr+SVG (CDR)" : L"libcdr+SVG (CMX)";
+    *pLoaderName = svgLoader;
   if (pMetadata) {
-    pMetadata->LoaderName = isCdr ? L"libcdr+SVG (CDR)" : L"libcdr+SVG (CMX)";
+    pMetadata->LoaderName = svgLoader;
     pMetadata->Format = isCdr ? L"CDR" : L"CMX";
-    pMetadata->FormatDetails = L"Vector (CorelDRAW → SVG)";
+    pMetadata->FormatDetails = svgDetails;
     pMetadata->Width = (UINT)svgW;
     pMetadata->Height = (UINT)svgH;
     pMetadata->pageCount = static_cast<uint32_t>(
@@ -17827,6 +18224,7 @@ void AsyncRasterizer::WorkerMain() noexcept {
             // tree is cached per source buffer: re-parsing a >100MB CDR SVG
             // on every pan/zoom step costs seconds, rendering costs little.
             if (m_cachedTreeToken != req.svgSrc.get() || !m_cachedTree) {
+                QvCdrTimer tTreeParse;
                 resvg_options *opt = resvg_options_create();
                 resvg_render_tree *tree = nullptr;
                 int32_t err = -1; // 非 RESVG_OK(0) 即失败
@@ -17838,6 +18236,8 @@ void AsyncRasterizer::WorkerMain() noexcept {
                         req.svgSrc->xmlData.size(), opt, &tree);
                     resvg_options_destroy(opt);
                 }
+                QV_CDR_TIME("viewport resvgTreeParse(cold)=%.0fms svgSize=%zuB\n",
+                            tTreeParse.ms(), req.svgSrc->xmlData.size());
                 if (err == RESVG_OK && tree) {
                     if (m_cachedTree) resvg_tree_destroy(m_cachedTree);
                     m_cachedTree = tree;
@@ -17875,12 +18275,16 @@ void AsyncRasterizer::WorkerMain() noexcept {
                 }
                 std::vector<uint8_t> bgra;
                 uint32_t rW = 0, rH = 0;
+                QvCdrTimer tCrop;
                 // [Origin Fix] pass the source viewBox origin: the tree has it
                 // baked in and the crop rect must stay in the same space.
                 HRESULT hr = QvRenderResvgTreeViewport(
                     m_cachedTree, req.viewX, req.viewY, req.viewW, req.viewH,
                     req.targetW, req.targetH, bgra, req.whiteBg, &rW, &rH,
                     req.svgSrc->viewBoxX, req.svgSrc->viewBoxY);
+                QV_CDR_TIME("viewport cropRender=%.0fms crop=%.0fx%.0fu target=%dx%d out=%ux%u\n",
+                            tCrop.ms(), req.viewW, req.viewH, req.targetW,
+                            req.targetH, rW, rH);
                 if (SUCCEEDED(hr) && rW > 0 && rH > 0 && !bgra.empty()) {
                     result.status = S_OK;
                     result.bgra = std::move(bgra);

@@ -42,6 +42,9 @@ public:
 	bool empty() const;
 	const RVNGString &operator[](unsigned idx) const;
 	void append(const RVNGString &str);
+	// [QuickView perf] 直接接管整页生成的 std::string（同上：省 strlen +
+	// UTF-8 逐字节校验 + 两段深拷贝）。
+	void append(std::string &&buf);
 	void clear();
 
 private:

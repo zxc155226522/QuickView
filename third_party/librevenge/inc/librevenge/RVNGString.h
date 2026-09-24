@@ -23,6 +23,8 @@
 
 #include "librevenge-api.h"
 
+#include <string>
+
 namespace librevenge
 {
 
@@ -37,6 +39,20 @@ public:
 	RVNGString(const RVNGString &other);
 	RVNGString(const char *str);
 	~RVNGString();
+
+	// [QuickView perf] 接管一段"已确认合法"的 std::string：普通构造/append 会
+	// 先 strlen、再逐字节走 UTF-8 合法性校验、最后整段拷进缓冲区。CDR 页面里
+	// base64 位图和整页 SVG 可达数百 MB，这三趟就是打开耗时的主体。用这个构造
+	// 直接 move 接管，输出内容与老路径逐字节一致（前提：内容本身合法，base64
+	// 与生成的 SVG 标签都是纯 ASCII）。
+	struct ValidUtf8Tag {};
+	RVNGString(ValidUtf8Tag, std::string &&buf);
+
+	// [QuickView perf] 补上移动语义：一旦声明了拷贝构造/析构，编译器就不会再生成
+	// 移动构造，于是 std::vector<RVNGString> 扩容、函数返回等场合全部退化成整段
+	// 深拷贝（多页 CDR 每页几百 MB）。指针交换即可，语义与拷贝完全等价。
+	RVNGString(RVNGString &&other);
+	RVNGString &operator=(RVNGString &&other);
 
 	/** Create a new string from \a s as escaped XML.
 	  *

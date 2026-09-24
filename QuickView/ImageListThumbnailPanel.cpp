@@ -55,22 +55,71 @@ void ImageListThumbnailPanel::ShowImageThumbnails(FileNavigator* nav, int curren
     m_totalPages = totalFiles;
     m_currentPage = (uint32_t)std::max(0, currentIndex);
 
-    // Cache file paths for rendering
-    m_imagePaths.clear();
-    m_imagePaths.resize(totalFiles);
+    // [防反复重载] 先取新路径列表;与现有列表完全一致时(渐进扫描重复快照、
+    // 主图加载完成回调等)只更新定位,缓存与队列原样保留,避免整条重载
+    std::vector<std::wstring> newPaths(totalFiles);
     for (uint32_t i = 0; i < totalFiles; ++i) {
-        m_imagePaths[i] = nav->GetFile((int)i);
+        newPaths[i] = nav->GetFile((int)i);
+    }
+    if (newPaths.size() == m_imagePaths.size() &&
+        std::equal(newPaths.begin(), newPaths.end(), m_imagePaths.begin())) {
+        ScrollToCurrentPage(true);
+        ReorderThumbQueueByDistance();
+        return;
     }
 
-    // Clear cache
-    for (auto& pair : m_imageThumbCache) { if (pair.second) pair.second->Release(); }
+    // 列表变化:按路径搬运已缓存的位图,重排/追加只补缺失项,不再整条重新解码
+    std::unordered_map<std::wstring, std::pair<ID2D1Bitmap*, ThumbBgInfo>> reuse;
+    reuse.reserve(m_imageThumbCache.size());
+    for (const auto& kv : m_imageThumbCache) {
+        if (kv.first < m_imagePaths.size()) {
+            ThumbBgInfo bg;
+            auto bgIt = m_imageThumbBg.find(kv.first);
+            if (bgIt != m_imageThumbBg.end()) bg = bgIt->second;
+            reuse.emplace(m_imagePaths[kv.first], std::make_pair(kv.second, bg));
+        }
+    }
     m_imageThumbCache.clear();
     m_imageThumbBg.clear();
-    // Clear async queue
+
+    m_imagePaths = std::move(newPaths);
+    m_pathToIndex.clear();
+    m_pathToIndex.reserve(m_imagePaths.size() * 2);
+    for (uint32_t i = 0; i < m_imagePaths.size(); ++i) {
+        m_pathToIndex.emplace(m_imagePaths[i], i);
+    }
+
+    for (uint32_t i = 0; i < m_imagePaths.size(); ++i) {
+        auto it = reuse.find(m_imagePaths[i]);
+        if (it != reuse.end()) {
+            m_imageThumbCache[i] = it->second.first;
+            m_imageThumbBg[i] = it->second.second;
+            reuse.erase(it);
+        }
+    }
+    // 不在新列表中的缓存位图释放
+    for (auto& kv : reuse) {
+        if (kv.second.first) kv.second.first->Release();
+    }
+
+    // 在途任务按路径重定向到新索引,已消失的文件连同排队项一并丢弃
     {
         std::lock_guard<std::mutex> lock(m_thumbQueueMutex);
-        m_thumbQueue = {};
-        m_thumbPending.clear();
+        std::queue<ThumbJob> requeued;
+        while (!m_thumbQueue.empty()) {
+            ThumbJob job = std::move(m_thumbQueue.front());
+            m_thumbQueue.pop();
+            auto pathIt = m_pathToIndex.find(job.path);
+            if (pathIt != m_pathToIndex.end()) {
+                job.idx = pathIt->second;
+                requeued.push(std::move(job));
+            }
+        }
+        m_thumbQueue = std::move(requeued);
+        for (auto it = m_thumbPending.begin(); it != m_thumbPending.end(); ) {
+            if (!m_pathToIndex.count(*it)) it = m_thumbPending.erase(it);
+            else ++it;
+        }
     }
 
     if (!wasVisible) {
@@ -79,6 +128,7 @@ void ImageListThumbnailPanel::ShowImageThumbnails(FileNavigator* nav, int curren
         m_scrollX = 0.0f;
         m_targetScrollX = 0.0f;
     }
+    ReorderThumbQueueByDistance();
     // Always re-center on the newly opened file, even if the panel was already
     // visible (opening another image in the same/another folder).
     ScrollToCurrentPage(true);
@@ -93,6 +143,7 @@ void ImageListThumbnailPanel::OnDocumentClosed() {
     m_currentImageIndex = -1;
     m_totalImages = 0;
     m_imagePaths.clear();
+    m_pathToIndex.clear();
     for (auto& pair : m_imageThumbCache) { if (pair.second) pair.second->Release(); }
     m_imageThumbCache.clear();
     m_imageThumbBg.clear();
@@ -113,6 +164,7 @@ void ImageListThumbnailPanel::SetCurrentImageIndex(int index) {
     if (m_currentImageIndex != index) {
         m_currentImageIndex = index;
         m_currentPage = (uint32_t)index;
+        ReorderThumbQueueByDistance();
         ScrollToCurrentPage(false); // keep the selected thumbnail centered
     }
 }
@@ -159,6 +211,15 @@ std::wstring ImageListThumbnailPanel::GetItemFullPath(uint32_t index) const {
 }
 
 bool ImageListThumbnailPanel::OnIsLoading() const {
+    // [防忙循环] 只有"既无缓存又未排队/在途"的可见槽位才算加载中。
+    // 已入队的项由 WM_IMAGE_THUMB_READY 的合并定时器驱动刷新,若把在途项
+    // 也算作加载中,主线程会以满帧率重绘等待,造成卡顿。
+    std::lock_guard<std::mutex> lock(m_thumbQueueMutex);
+    auto slotLoading = [&](uint32_t idx) {
+        if (m_imageThumbCache.find(idx) != m_imageThumbCache.end()) return false;
+        if (idx < m_imagePaths.size() && m_thumbPending.count(m_imagePaths[idx])) return false;
+        return true;
+    };
     if (m_panelSide == 3) {
         const float itemWidth = BottomItemStride();
         const int visibleStart = std::max(0, static_cast<int>(m_scrollX / itemWidth)) - 2;
@@ -166,8 +227,7 @@ bool ImageListThumbnailPanel::OnIsLoading() const {
             static_cast<int>((m_scrollX + m_panelWidth) / itemWidth) + 3);
         for (int i = visibleStart; i < visibleEnd; ++i) {
             if (i < 0 || i >= (int)m_totalImages) continue;
-            uint32_t idx = (uint32_t)i;
-            if (m_imageThumbCache.find(idx) == m_imageThumbCache.end()) return true;
+            if (slotLoading((uint32_t)i)) return true;
         }
         return false;
     }
@@ -177,8 +237,7 @@ bool ImageListThumbnailPanel::OnIsLoading() const {
         static_cast<int>((m_scrollY + m_panelHeight) / itemHeight) + 3);
     for (int i = visibleStart; i < visibleEnd; ++i) {
         if (i < 0 || i >= (int)m_totalImages) continue;
-        uint32_t idx = (uint32_t)i;
-        if (m_imageThumbCache.find(idx) == m_imageThumbCache.end()) return true;
+        if (slotLoading((uint32_t)i)) return true;
     }
     return false;
 }
@@ -344,6 +403,8 @@ void ImageListThumbnailPanel::OnUpdateThumbnailRequests() {
                 }
             }
         }
+        // 本帧新入队的邻居任务插队到旧的远端积压之前
+        ReorderThumbQueueByDistance();
         return;
     }
 
@@ -373,6 +434,7 @@ void ImageListThumbnailPanel::OnUpdateThumbnailRequests() {
             }
         }
     }
+    ReorderThumbQueueByDistance();
 }
 
 void ImageListThumbnailPanel::ProcessAsyncResults(ID2D1RenderTarget* pRT) {
@@ -384,8 +446,17 @@ void ImageListThumbnailPanel::ProcessAsyncResults(ID2D1RenderTarget* pRT) {
         results.swap(m_thumbResults);
     }
     for (auto& r : results) {
+        // [防错位] 旧索引可能因列表重建而指向别的文件:索引对得上就直接用,
+        // 对不上则按路径查当前位置;文件已不在列表中则丢弃
+        uint32_t slot = r.pageIndex;
+        if (slot >= m_imagePaths.size() || m_imagePaths[slot] != r.path) {
+            auto pathIt = m_pathToIndex.find(r.path);
+            if (pathIt == m_pathToIndex.end()) continue;
+            slot = pathIt->second;
+        }
         if (!r.valid || r.width <= 0 || r.height <= 0 || r.pixels.empty()) {
-            m_imageThumbCache[r.pageIndex] = nullptr;
+            m_imageThumbCache[slot] = nullptr;
+            m_imageThumbBg.erase(slot);
             continue;
         }
         D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
@@ -394,16 +465,16 @@ void ImageListThumbnailPanel::ProcessAsyncResults(ID2D1RenderTarget* pRT) {
         ComPtr<ID2D1Bitmap> bmp;
         HRESULT hr = pRT->CreateBitmap(size, r.pixels.data(), r.stride, &props, &bmp);
         if (SUCCEEDED(hr)) {
-            auto it = m_imageThumbCache.find(r.pageIndex);
+            auto it = m_imageThumbCache.find(slot);
             if (it != m_imageThumbCache.end() && it->second) {
                 it->second->Release();
             }
-            m_imageThumbCache[r.pageIndex] = bmp.Detach();
-            m_imageThumbBg[r.pageIndex] = { r.hasTransparency, r.adaptiveBgColor };
+            m_imageThumbCache[slot] = bmp.Detach();
+            m_imageThumbBg[slot] = { r.hasTransparency, r.adaptiveBgColor };
             m_needsRepaint = true;
         } else {
-            m_imageThumbCache[r.pageIndex] = nullptr;
-            m_imageThumbBg.erase(r.pageIndex);
+            m_imageThumbCache[slot] = nullptr;
+            m_imageThumbBg.erase(slot);
         }
     }
 }
@@ -417,13 +488,46 @@ void ImageListThumbnailPanel::ProcessAsyncResults() {
 // Async thumbnail loading — runs on background thread
 // ============================================================================
 
+void ImageListThumbnailPanel::ReorderThumbQueueByDistance() {
+    if (m_currentImageIndex < 0) return;
+    std::lock_guard<std::mutex> lock(m_thumbQueueMutex);
+    if (m_thumbQueue.size() < 2) return;
+    // std::queue 不可遍历:整体倒出重排再装回。在途任务已被 worker 取走，不受影响
+    std::vector<ThumbJob> jobs;
+    jobs.reserve(m_thumbQueue.size());
+    while (!m_thumbQueue.empty()) {
+        jobs.push_back(std::move(m_thumbQueue.front()));
+        m_thumbQueue.pop();
+    }
+    const int center = m_currentImageIndex;
+    std::stable_sort(jobs.begin(), jobs.end(), [center](const ThumbJob& a, const ThumbJob& b) {
+        const long long da = std::abs((long long)a.idx - center);
+        const long long db = std::abs((long long)b.idx - center);
+        if (da != db) return da < db;
+        return a.idx > b.idx; // 同距离时先看下一张
+    });
+    for (auto& j : jobs) m_thumbQueue.push(std::move(j));
+}
+
 void ImageListThumbnailPanel::EnqueueThumb(uint32_t idx) {
     if (idx >= m_imagePaths.size()) return;
+    // [防数据竞争] 主线程此刻快照路径与背景偏好,worker 只用快照不再读列表
+    ThumbJob job;
+    job.idx = idx;
+    job.path = m_imagePaths[idx];
+    job.wantTrans = QuickView::WantsTransparentBackground(job.path);
     std::lock_guard<std::mutex> lock(m_thumbQueueMutex);
-    if (m_thumbPending.count(idx)) return;
-    m_thumbQueue.push(idx);
-    m_thumbPending[idx] = true;
+    if (m_thumbPending.count(job.path)) return;
+    m_thumbQueue.push(std::move(job));
+    m_thumbPending.insert(job.path);
     m_thumbCV.notify_one();
+}
+
+void ImageListThumbnailPanel::SetSuspended(bool suspended) {
+    if (m_thumbSuspended.exchange(suspended) == suspended) return;
+    std::lock_guard<std::mutex> lock(m_thumbQueueMutex);
+    ++m_suspendEpoch;
+    m_thumbCV.notify_all();
 }
 
 void ImageListThumbnailPanel::ThumbWorkerLoop() {
@@ -441,33 +545,39 @@ void ImageListThumbnailPanel::ThumbWorkerLoop() {
     }
 
     while (m_thumbRunning) {
-        uint32_t idx;
+        ThumbJob job;
         {
             std::unique_lock<std::mutex> lock(m_thumbQueueMutex);
-            m_thumbCV.wait(lock, [this] { return !m_thumbQueue.empty() || !m_thumbRunning; });
+            // 挂起时休眠(即使队列非空);解除挂起/关机/新任务都会唤醒。
+            // m_suspendEpoch 区分"解除挂起"与"仍在挂起",避免空转
+            const uint64_t observedEpoch = m_suspendEpoch;
+            m_thumbCV.wait(lock, [&] {
+                if (!m_thumbRunning) return true;
+                if (m_suspendEpoch != observedEpoch) return true;
+                return !m_thumbSuspended.load(std::memory_order_relaxed) && !m_thumbQueue.empty();
+            });
             if (!m_thumbRunning) break;
+            if (m_thumbSuspended.load(std::memory_order_relaxed)) continue;
             if (m_thumbQueue.empty()) continue;
-            idx = m_thumbQueue.front();
+            job = std::move(m_thumbQueue.front());
             m_thumbQueue.pop();
         }
 
         AsyncThumbResult result;
-        result.pageIndex = idx;
+        result.pageIndex = job.idx;
+        result.path = std::move(job.path);
 
-        if (idx < m_imagePaths.size()) {
-            const bool wantTrans = QuickView::WantsTransparentBackground(m_imagePaths[idx]);
-            CImageLoader::ThumbData thumbData;
-            HRESULT hr = loader.LoadThumbnail(
-                m_imagePaths[idx].c_str(), kThumbnailTargetWidth, &thumbData, true, wantTrans);
-            if (SUCCEEDED(hr) && thumbData.isValid && !thumbData.pixels.empty()) {
-                result.pixels = std::move(thumbData.pixels);
-                result.width = thumbData.width;
-                result.height = thumbData.height;
-                result.stride = thumbData.stride;
-                result.valid = true;
-                result.hasTransparency = thumbData.hasTransparency;
-                result.adaptiveBgColor = thumbData.adaptiveBgColor;
-            }
+        CImageLoader::ThumbData thumbData;
+        HRESULT hr = loader.LoadThumbnail(
+            result.path.c_str(), kThumbnailTargetWidth, &thumbData, true, job.wantTrans);
+        if (SUCCEEDED(hr) && thumbData.isValid && !thumbData.pixels.empty()) {
+            result.pixels = std::move(thumbData.pixels);
+            result.width = thumbData.width;
+            result.height = thumbData.height;
+            result.stride = thumbData.stride;
+            result.valid = true;
+            result.hasTransparency = thumbData.hasTransparency;
+            result.adaptiveBgColor = thumbData.adaptiveBgColor;
         }
 
         {
@@ -481,7 +591,7 @@ void ImageListThumbnailPanel::ThumbWorkerLoop() {
 
         {
             std::lock_guard<std::mutex> lock(m_thumbQueueMutex);
-            m_thumbPending.erase(idx);
+            m_thumbPending.erase(result.path);
         }
     }
 

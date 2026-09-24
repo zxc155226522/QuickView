@@ -235,7 +235,8 @@ void normalizeAngle(double &angle)
 
 libcdr::CDRParser::CDRParser(const std::vector<std::unique_ptr<librevenge::RVNGInputStream>> &externalStreams, libcdr::CDRCollector *collector)
   : CommonParser(collector), m_externalStreams(externalStreams),
-    m_fonts(), m_fillStyles(), m_lineStyles(), m_arrows(), m_version(0), m_waldoOutlId(0), m_waldoFillId(0) {}
+    m_fonts(), m_fillStyles(), m_lineStyles(), m_arrows(), m_version(0), m_waldoOutlId(0), m_waldoFillId(0),
+    m_recordWalkCount(0) {}
 
 libcdr::CDRParser::~CDRParser()
 {
@@ -596,6 +597,12 @@ bool libcdr::CDRParser::parseRecord(librevenge::RVNGInputStream *input, const st
   unsigned long dbgPos = 0;
   try
   {
+    // [QuickView Fix] 腐蚀数据兜圈防护(见 CDRParser.h m_recordWalkCount 注释)
+    if (++m_recordWalkCount > 2000000ul)
+    {
+      CDR_DEBUG_MSG(("parseRecord: walk budget exhausted (%lu records) -- corrupt data\n", m_recordWalkCount));
+      return false;
+    }
     m_collector->collectLevel(level);
     while (!input->isEnd() && readU8(input) == 0)
     {
@@ -2018,9 +2025,12 @@ void libcdr::CDRParser::readWaldoBmp(librevenge::RVNGInputStream *input, unsigne
 
 void libcdr::CDRParser::readBmp(librevenge::RVNGInputStream *input, unsigned length)
 {
+  CDR_DEBUG_MSG(("readBmp: enter (len=%u)\n", length));
   if (!_redirectX6Chunk(&input, length))
     throw GenericException();
+  CDR_DEBUG_MSG(("readBmp: redirected, len=%u\n", length));
   unsigned imageId = readUnsigned(input);
+  CDR_DEBUG_MSG(("readBmp: imageId=%u\n", imageId));
   std::vector<unsigned char> bitmap;
   if (m_version < 500)
   {
@@ -2237,6 +2247,7 @@ bool libcdr::CDRParser::_redirectX6Chunk(librevenge::RVNGInputStream **input, un
   {
     unsigned streamNumber = readU32(*input);
     length = readU32(*input);
+    CDR_DEBUG_MSG(("_redirectX6Chunk: sn=%u realLen=%u\n", streamNumber, length));
     if (streamNumber < m_externalStreams.size())
     {
       unsigned streamOffset = readU32(*input);
@@ -2622,6 +2633,16 @@ void libcdr::CDRParser::readStlt(librevenge::RVNGInputStream *input, unsigned le
         input->seek(startPosition, librevenge::RVNG_SEEK_SET);
         readStlt(input, length);
         return;
+      }
+      else if (m_version >= 1600)
+      {
+        // [QuickView Fix] X6+ 的样式表记录布局 libcdr 只实现到 X4/X6 前期：
+        // 实测 X7 (v1700) 的 bullet 记录是 112 字节定长（libcdr 按 44+4+flag→
+        // 68/12 字节行走），numDropcaps 之前就已错位读堆指针，必然 EOS。
+        // 此时 fill/outl/font 计数段已正确读过，几何与位图内容不受影响，只缺
+        // 字符样式（文字按默认样式绘制）。吞掉异常继续解析，避免整个文档
+        // 解析失败（app 侧表现为打开永远转圈）。
+        CDR_DEBUG_MSG(("readStlt: EOS in X6+ style array -- continuing without char styles\n"));
       }
       else
       {

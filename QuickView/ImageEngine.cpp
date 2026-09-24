@@ -12,6 +12,8 @@ static constexpr const char* CURRENT_MODULE = "ImageEngine";
 #pragma comment(lib, "psapi.lib")
 #include <cctype>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <new>
 
 namespace {
@@ -22,6 +24,15 @@ namespace {
         PaneSlot targetSlot;
         uint64_t generationId;
     };
+
+    // [CDR-TIME] 临时诊断开关（QV_TIME_CDR=1 才输出），与 ImageLoader 同名开关
+    bool QvCdrTimeOn() {
+        static const bool on = [] {
+            const char* v = std::getenv("QV_TIME_CDR");
+            return v && v[0] != '\0' && v[0] != '0';
+        }();
+        return on;
+    }
 }
 
 extern HWND g_mainHwnd;
@@ -1228,9 +1239,22 @@ void ImageEngine::FastLane::QueueWorker() {
                          ::towlower);
           bool isCdr = lowPath.ends_with(L".cdr") || lowPath.ends_with(L".cmx");
           if (isCdr) {
+            const auto tPrev0 = std::chrono::steady_clock::now();
             QuickView::RawImageFrame previewFrame;
-            if (SUCCEEDED(m_loader->LoadCdrEmbeddedPreviewFrame(
-                    cmd.path.c_str(), &previewFrame)) &&
+            HRESULT prevHR = m_loader->LoadCdrEmbeddedPreviewFrame(
+                cmd.path.c_str(), &previewFrame);
+            const double prevMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tPrev0).count();
+            if (QvCdrTimeOn()) {
+                fprintf(stderr,
+                        "[CDR-TIME] embedPreview hr=0x%08X valid=%d %dx%d "
+                        "%.0fms\n",
+                        (unsigned)prevHR,
+                        previewFrame.IsValid() ? 1 : 0, previewFrame.width,
+                        previewFrame.height, prevMs);
+                fflush(stderr);
+            }
+            if (SUCCEEDED(prevHR) &&
                 previewFrame.IsValid() && !previewFrame.IsSvg()) {
               EngineEvent pe;
               pe.type = EventType::PreviewReady;  // [CDR Fix] Use PreviewReady so
@@ -1262,6 +1286,11 @@ void ImageEngine::FastLane::QueueWorker() {
               {
                 std::lock_guard lock(m_queueMutex);
                 m_results.push_back(std::move(pe));
+              }
+              if (QvCdrTimeOn()) {
+                fprintf(stderr, "[CDR-TIME] PreviewReady pushed %dx%d\n",
+                        previewFrame.width, previewFrame.height);
+                fflush(stderr);
               }
               m_parent->QueueEvent(EngineEvent{});
             }

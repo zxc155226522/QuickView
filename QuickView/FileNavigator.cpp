@@ -7,6 +7,22 @@
 
 extern AppConfig g_config;
 
+namespace {
+// [Explorer 顺序缓存] 目录规范化：lexically_normal + 去尾分隔符 + 小写。
+// 缓存键和 GetExplorerWindowFileOrder 的窗口路径比对必须用同一套规则。
+std::wstring NormalizeDirKey(const std::wstring& dir) {
+    std::wstring key = std::filesystem::path(dir).lexically_normal().wstring();
+    while (!key.empty() && (key.back() == L'\\' || key.back() == L'/')) key.pop_back();
+    std::transform(key.begin(), key.end(), key.begin(), ::towlower);
+    return key;
+}
+
+std::mutex g_orderCacheMutex;
+std::wstring g_orderCacheDir;      // 已缓存的目录（NormalizeDirKey 后）
+size_t g_orderCacheCount = 0;      // 缓存时列表里的文件数
+std::shared_ptr<const FileNavigator::ExplorerOrder> g_orderCache;
+} // namespace
+
 // [Directory Watcher] Custom window message posted when background scan completes
 // defined in header: constexpr UINT WM_NAVIGATOR_DIR_CHANGED = WM_APP + 50;
 
@@ -494,8 +510,10 @@ void FileNavigator::StartPairVerification() {
         // Split the mismatched pairs back up: rescan with the blacklist in
         // effect and hand the result to the main thread through the exact
         // channel the directory watcher already uses (one atomic list swap).
-        DirectoryScanResult result = PerformDirectoryScan(m_watchedDir);
-        if (m_verifyGeneration.load() != gen) return;
+        DirectoryScanResult result = PerformDirectoryScan(m_watchedDir, [gen, this] {
+            return m_verifyGeneration.load() != gen;
+        });
+        if (result.aborted || m_verifyGeneration.load() != gen) return;
         {
             std::lock_guard<std::mutex> lock(m_scanResultMutex);
             m_pendingScanResult = std::move(result);
@@ -588,12 +606,7 @@ std::unordered_map<ImageID, size_t> FileNavigator::GetExplorerWindowFileOrder(co
     std::unordered_map<ImageID, size_t> orderMap;
     if (targetDir.empty()) return orderMap;
 
-    namespace fs = std::filesystem;
-    std::wstring canonicalTarget = fs::path(targetDir).lexically_normal().wstring();
-    while (!canonicalTarget.empty() && (canonicalTarget.back() == L'\\' || canonicalTarget.back() == L'/')) {
-        canonicalTarget.pop_back();
-    }
-    std::transform(canonicalTarget.begin(), canonicalTarget.end(), canonicalTarget.begin(), ::towlower);
+    const std::wstring canonicalTarget = NormalizeDirKey(targetDir);
 
     Microsoft::WRL::ComPtr<IShellWindows> pShellWindows;
     HRESULT hr = CoCreateInstance(CLSID_ShellWindows, NULL, CLSCTX_ALL, IID_IShellWindows, (void**)&pShellWindows);
@@ -639,11 +652,7 @@ std::unordered_map<ImageID, size_t> FileNavigator::GetExplorerWindowFileOrder(co
             continue;
         }
 
-        std::wstring currentFolder = fs::path(folderPathBuf).lexically_normal().wstring();
-        while (!currentFolder.empty() && (currentFolder.back() == L'\\' || currentFolder.back() == L'/')) {
-            currentFolder.pop_back();
-        }
-        std::transform(currentFolder.begin(), currentFolder.end(), currentFolder.begin(), ::towlower);
+        const std::wstring currentFolder = NormalizeDirKey(folderPathBuf);
 
         if (currentFolder == canonicalTarget) {
             int itemCount = 0;
@@ -694,7 +703,29 @@ std::unordered_map<ImageID, size_t> FileNavigator::GetExplorerWindowFileOrder(co
     return orderMap;
 }
 
-void FileNavigator::SortEntries(std::vector<SortEntry>& entries, int sortOrder, bool sortDesc, const std::wstring& dirPath) {
+// [Explorer 顺序缓存] 同一目录 + 同一文件数时复用上次结果：几千文件的目录里
+// 逐条 IFolderView::Item(i) 的跨进程查询要秒级，而它只被用来还原资源管理器的
+// 显示顺序，目录内容没变时重复查询纯属浪费。查不到（没开对应窗口）不缓存，
+// 下次扫描再试。
+std::shared_ptr<const FileNavigator::ExplorerOrder>
+FileNavigator::ExplorerOrderForDir(const std::wstring& dir, size_t fileCount) {
+    const std::wstring key = NormalizeDirKey(dir);
+    std::lock_guard<std::mutex> lock(g_orderCacheMutex);
+    if (g_orderCache && g_orderCacheDir == key && g_orderCacheCount == fileCount)
+        return g_orderCache;
+
+    auto fresh = std::make_shared<ExplorerOrder>(GetExplorerWindowFileOrder(dir));
+    if (!fresh->empty()) {
+        g_orderCache = fresh;
+        g_orderCacheDir = key;
+        g_orderCacheCount = fileCount;
+    }
+    return fresh;
+}
+
+void FileNavigator::SortEntries(std::vector<SortEntry>& entries, int sortOrder, bool sortDesc,
+                                const std::wstring& dirPath,
+                                std::shared_ptr<const ExplorerOrder> explorerOrder) {
     // Helper to get pointer to null-terminated file/entry name substring to avoid dynamic allocations
     auto getSortNamePtr = [](const std::wstring& path) -> LPCWSTR {
         size_t lastPipe = path.find_last_of(L'|');
@@ -708,9 +739,14 @@ void FileNavigator::SortEntries(std::vector<SortEntry>& entries, int sortOrder, 
         return path.c_str();
     };
 
-    std::unordered_map<ImageID, size_t> explorerOrder;
-    if (sortOrder == 0 && !dirPath.empty()) {
-        explorerOrder = GetExplorerWindowFileOrder(dirPath);
+    if (sortOrder == 0 && !explorerOrder && !dirPath.empty()) {
+        explorerOrder = ExplorerOrderForDir(dirPath, entries.size());
+    }
+    if (explorerOrder && !explorerOrder->empty()) {
+        // 比较器要用到哈希，而外部构造的 entries（测试/其它路径）可能没填
+        for (auto& e : entries) {
+            if (e.id == 0) e.id = ComputePathHash(e.p);
+        }
     }
 
     std::sort(entries.begin(), entries.end(), [sortOrder, sortDesc, &getSortNamePtr, &explorerOrder](const SortEntry& a, const SortEntry& b){
@@ -719,17 +755,15 @@ void FileNavigator::SortEntries(std::vector<SortEntry>& entries, int sortOrder, 
         LPCWSTR nameB = getSortNamePtr(b.p);
         switch (sortOrder) {
             case 0: // Auto (Explorer Order)
-                if (!explorerOrder.empty()) {
-                    ImageID idA = ComputePathHash(a.p);
-                    ImageID idB = ComputePathHash(b.p);
-                    auto itA = explorerOrder.find(idA);
-                    auto itB = explorerOrder.find(idB);
-                    if (itA != explorerOrder.end() && itB != explorerOrder.end()) {
+                if (explorerOrder && !explorerOrder->empty()) {
+                    auto itA = explorerOrder->find(a.id);
+                    auto itB = explorerOrder->find(b.id);
+                    if (itA != explorerOrder->end() && itB != explorerOrder->end()) {
                         if (itA->second < itB->second) cmp = -1;
                         else if (itA->second > itB->second) cmp = 1;
-                    } else if (itA != explorerOrder.end()) {
+                    } else if (itA != explorerOrder->end()) {
                         cmp = -1;
-                    } else if (itB != explorerOrder.end()) {
+                    } else if (itB != explorerOrder->end()) {
                         cmp = 1;
                     } else {
                         cmp = StrCmpLogicalW(nameA, nameB);
@@ -853,13 +887,27 @@ std::wstring FileNavigator::FindAdjacentFolderImage(bool next) {
     return L"";
 }
 
-FileNavigator::DirectoryScanResult FileNavigator::PerformDirectoryScan(const std::wstring& dir) {
+FileNavigator::DirectoryScanResult FileNavigator::PerformDirectoryScan(
+        const std::wstring& dir, const std::function<bool()>& isCancelled) {
     DirectoryScanResult result;
     result.dir = dir;
     namespace fs = std::filesystem;
     std::error_code ec;
 
     const int scanSortOrder = g_runtime.SortOrder;
+
+    // [Explorer 顺序缓存] 一次扫描（含全部渐进快照 + 最终排序）只查一次资源
+    // 管理器视图顺序：懒加载，第一次需要排序时才查，之后所有快照共用。
+    std::shared_ptr<const ExplorerOrder> explorerOrder;
+    bool explorerOrderFetched = false;
+    auto orderFor = [&](size_t fileCount) {
+        if (scanSortOrder != 0 || dir.empty()) return std::shared_ptr<const ExplorerOrder>();
+        if (!explorerOrderFetched) {
+            explorerOrder = ExplorerOrderForDir(dir, fileCount);
+            explorerOrderFetched = true;
+        }
+        return explorerOrder;
+    };
 
     // [扫描提速] 枚举与 SortEntry 构建合并为一次遍历：directory_entry 自带
     // 枚举时缓存的文件大小/修改时间，避免逐文件按路径 last_write_time 重查
@@ -872,7 +920,14 @@ FileNavigator::DirectoryScanResult FileNavigator::PerformDirectoryScan(const std
     std::vector<SortEntry> entries;
     size_t lastPostedSize = 0;
     uint64_t lastPostTick = GetTickCount64();
+    size_t probed = 0;
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        // [可取消扫描] 每 256 个目录项问一次：已被新导航取代 / 监视线程要被
+        // 停掉时立刻收手，不再把剩下的网络枚举跑完
+        if ((++probed & 0xFF) == 0 && isCancelled && isCancelled()) {
+            result.aborted = true;
+            return result;
+        }
         if (!entry.is_regular_file(ec)) continue;
         std::wstring ext = entry.path().extension().wstring();
         std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t c){ return std::towlower(c); });
@@ -892,6 +947,7 @@ FileNavigator::DirectoryScanResult FileNavigator::PerformDirectoryScan(const std
         std::error_code tmEc;
         e.m = entry.last_write_time(tmEc);
         e.t = std::move(ext);
+        e.id = ComputePathHash(e.p);   // 排序比较器和 ids 列表共用，避免逐次重算
 
         if (scanSortOrder == 3) {
             FILE* fp = nullptr;
@@ -916,15 +972,20 @@ FileNavigator::DirectoryScanResult FileNavigator::PerformDirectoryScan(const std
         const bool firstPost = (lastPostedSize == 0);
         if (entries.size() - lastPostedSize >= kScanProgressiveBatchFiles &&
             (firstPost || GetTickCount64() - lastPostTick >= kScanProgressiveMinMs)) {
-            PostPartialScanResult(dir, entries);
+            PostPartialScanResult(dir, entries, orderFor(entries.size()));
             lastPostedSize = entries.size();
             lastPostTick = GetTickCount64();
         }
     }
 
+    if (isCancelled && isCancelled()) {
+        result.aborted = true;
+        return result;
+    }
+
     int sortOrder = scanSortOrder;
     bool sortDesc = g_runtime.SortDescending;
-    SortEntries(entries, sortOrder, sortDesc, dir);
+    SortEntries(entries, sortOrder, sortDesc, dir, orderFor(entries.size()));
 
     // [RAW+JPEG Pairing] Same fold as Initialize (watcher rescan path)
     if (g_config.PairRawJpeg) {
@@ -938,14 +999,11 @@ FileNavigator::DirectoryScanResult FileNavigator::PerformDirectoryScan(const std
 
     result.files.clear();
     result.sizes.clear();
+    result.ids.reserve(entries.size());
     for (const auto& e : entries) {
         result.files.push_back(e.p);
         result.sizes.push_back(e.s);
-    }
-
-    result.ids.reserve(result.files.size());
-    for (const auto& f : result.files) {
-        result.ids.push_back(ComputePathHash(f));
+        result.ids.push_back(e.id);
     }
 
     return result;
@@ -954,22 +1012,22 @@ FileNavigator::DirectoryScanResult FileNavigator::PerformDirectoryScan(const std
 // [渐进扫描] 已枚举部分排序成部分快照投递给 UI。快照前缀稳定（NTFS/SMB
 // 枚举按名称序返回），UI 换入后当前文件 ±20 邻居即可显示，不等全部枚举完。
 void FileNavigator::PostPartialScanResult(const std::wstring& dir,
-                                          const std::vector<SortEntry>& entries) {
+                                          std::vector<SortEntry>& entries,
+                                          std::shared_ptr<const ExplorerOrder> explorerOrder) {
     DirectoryScanResult partial;
     partial.dir = dir;
     partial.partial = true;
 
-    std::vector<SortEntry> sorted = entries;
-    SortEntries(sorted, g_runtime.SortOrder, g_runtime.SortDescending, dir);
-    partial.files.reserve(sorted.size());
-    partial.sizes.reserve(sorted.size());
-    for (const auto& e : sorted) {
+    // 直接在累积列表上排序：每次快照都会把已枚举部分整体重排，拷一份出来排
+    // 几千条 wstring 是纯浪费（且每个快照都要拷一遍）
+    SortEntries(entries, g_runtime.SortOrder, g_runtime.SortDescending, dir, std::move(explorerOrder));
+    partial.files.reserve(entries.size());
+    partial.sizes.reserve(entries.size());
+    partial.ids.reserve(entries.size());
+    for (const auto& e : entries) {
         partial.files.push_back(e.p);
         partial.sizes.push_back(e.s);
-    }
-    partial.ids.reserve(partial.files.size());
-    for (const auto& f : partial.files) {
-        partial.ids.push_back(ComputePathHash(f));
+        partial.ids.push_back(e.id);
     }
 
     const size_t partialCount = partial.files.size();
@@ -1019,7 +1077,16 @@ void FileNavigator::WatcherThreadProc() {
         if (cancelled) break;
 
         // === Background Scan (on this thread, zero UI impact) ===
-        auto scanResult = PerformDirectoryScan(m_watchedDir);
+        // [可取消扫描] 取消事件一到就收手：StopDirectoryWatcher 在主线程 join
+        // 本线程，几千文件网络的枚举要数秒，不中断的话切换目录会卡住窗口
+        auto scanResult = PerformDirectoryScan(m_watchedDir, [this] {
+            return m_hCancelEvent && WaitForSingleObject(m_hCancelEvent, 0) == WAIT_OBJECT_0;
+        });
+        if (scanResult.aborted) {
+            // 本次结果作废；下一轮 wait 会看到取消事件并退出
+            if (!FindNextChangeNotification(hNotify)) break;
+            continue;
+        }
 
         {
             std::lock_guard<std::mutex> lock(m_scanResultMutex);
@@ -1070,18 +1137,24 @@ void FileNavigator::ScanWorkerLoop() {
         }
 
         const uint64_t scanStart = GetTickCount64();
-        DirectoryScanResult result = PerformDirectoryScan(dir);
+        // [可取消扫描] 已经被新导航取代时立刻中断在途枚举：否则几千文件的网络
+        // 目录要先把上一个（结果已作废）的扫描跑完才轮到当前目录
+        DirectoryScanResult result = PerformDirectoryScan(dir, [this, genAtPick] {
+            return m_scanGeneration.load() != genAtPick;
+        });
         const uint64_t scanMs = GetTickCount64() - scanStart;
         // [扫描提速验证] 记录全量目录扫描耗时（与缩略图性能日志同文件）
         if (FILE* fp = _wfopen(L"E:\\qv_thumb_perf.log", L"a")) {
             SYSTEMTIME st; GetLocalTime(&st);
-            fwprintf(fp, L"[%02u:%02u:%02u.%03u] [SCAN] %ls -> %zu files, %llu ms\n",
+            fwprintf(fp, L"[%02u:%02u:%02u.%03u] [SCAN] %ls -> %zu files, %llu ms%s\n",
                      st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
                      dir.c_str(), result.files.size(),
-                     (unsigned long long)scanMs);
+                     (unsigned long long)scanMs,
+                     result.aborted ? " (aborted)" : "");
             fclose(fp);
         }
 
+        if (result.aborted) continue; // 已被新导航取代
         if (m_scanGeneration.load() != genAtPick) continue; // 已被新导航取代
 
         {

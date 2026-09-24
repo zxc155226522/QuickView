@@ -108,6 +108,12 @@ private:
   unsigned m_waldoOutlId;
   unsigned m_waldoFillId;
 
+  // [QuickView Fix] 腐蚀数据防护:单遍解析累计走过的记录数上限。损坏文件的
+  // 垃圾 RIFF 数据会让 parseRecord 在小范围里反复兜圈(实测一个 200 字节
+  // 区域走了几十万次),表现为打开文件永远转圈。合法 CDR 的记录数远低于
+  // 此预算(几万量级);超限直接判解析失败,上层走内嵌预览回退。
+  unsigned long m_recordWalkCount;
+
 };
 
 } // namespace libcdr

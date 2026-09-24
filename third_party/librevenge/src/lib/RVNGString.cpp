@@ -200,6 +200,29 @@ RVNGString::RVNGString(const char *str) :
 		m_stringImpl->append(str);
 }
 
+RVNGString::RVNGString(ValidUtf8Tag, std::string &&buf) :
+	m_stringImpl(new RVNGStringImpl)
+{
+	m_stringImpl->m_buf = std::move(buf);
+}
+
+RVNGString::RVNGString(RVNGString &&other) :
+	m_stringImpl(other.m_stringImpl)
+{
+	other.m_stringImpl = nullptr;
+}
+
+RVNGString &RVNGString::operator=(RVNGString &&other)
+{
+	if (this != &other)
+	{
+		delete m_stringImpl;
+		m_stringImpl = other.m_stringImpl;
+		other.m_stringImpl = nullptr;
+	}
+	return *this;
+}
+
 RVNGString RVNGString::escapeXML(const RVNGString &s)
 {
 	RVNGString escaped;

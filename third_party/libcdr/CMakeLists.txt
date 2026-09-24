@@ -12,6 +12,7 @@ set(LIBCDR_SOURCES
     src/lib/CDROutputElementList.cpp
     src/lib/CDRParser.cpp
     src/lib/CDRPath.cpp
+    src/lib/CDRPngEncoder.cpp
     src/lib/CDRStylesCollector.cpp
     src/lib/CDRTransforms.cpp
     src/lib/CDRTypes.cpp

@@ -765,6 +765,7 @@ static constexpr UINT_PTR IDT_SMOOTH_WINDOW_ZOOM = 1002;
 static constexpr UINT_PTR IDT_SMOOTH_ZOOM = 1003; // Drive transform-only smooth zoom animation
 static constexpr UINT_PTR IDT_CURSOR_BLINK = 1004; // [PDF] Cursor blink timer for page input
 static constexpr UINT_PTR IDT_NAV_THROTTLE = 1005;  // [Scroll Fix] Navigation throttle timer (50ms debounce)
+static constexpr UINT_PTR IDT_IMG_THUMB_BATCH = 990; // [Image Panel] Coalesce WM_IMAGE_THUMB_READY into one repaint (8ms)
 
 
 // Phase 2: Queue Drop Debounce (single-slot sliding window)
@@ -7944,6 +7945,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             RequestRepaint(PaintLayer::Static);
             return 0;
         }
+        if (wParam == IDT_IMG_THUMB_BATCH) {
+            // [Image Panel] Several WM_IMAGE_THUMB_READY merged into one repaint
+            KillTimer(hwnd, IDT_IMG_THUMB_BATCH);
+            if (g_imageThumbPanel.IsVisible()) {
+                RequestRepaint(PaintLayer::Static);
+            }
+            return 0;
+        }
         if (wParam == IDT_SLIDESHOW) {
             if (g_slideshowState.IsActive && g_slideshowState.IsPlaying) {
                 if (CheckUnsavedChanges(hwnd)) {
@@ -9643,9 +9652,12 @@ RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);  // OSD and Border ind
         return 0;
 
     case WM_IMAGE_THUMB_READY:
-        // [Image Panel] Async image thumbnail ready — process and repaint
+        // [Image Panel] Batch repaint: instead of repainting for every single
+        // thumbnail ready message, coalesce them via a short 8ms timer (same
+        // pattern as WM_THUMB_KEY_READY above) to avoid repaint storms when
+        // the 4 worker threads rapidly finish many thumbnails.
         if (g_imageThumbPanel.IsVisible()) {
-            RequestRepaint(PaintLayer::Gallery);
+            SetTimer(hwnd, IDT_IMG_THUMB_BATCH, 8, nullptr);
         }
         return 0;
 
@@ -12889,10 +12901,20 @@ void ProcessEngineEvents(HWND hwnd) {
             
             // === PRIMARY PANE: Full handler (existing logic) ===
             // [ImageID] Validate using stable path hash
+            static const bool cdrGateTrace = [] {
+                const char* v = std::getenv("QV_TIME_CDR");
+                return v && v[0] != '\0' && v[0] != '0';
+            }();
             ImageID currentId = g_currentImageId.load();
             if (evt.imageId != currentId) {
                 wchar_t idLog[128];
                 swprintf_s(idLog, L"[Main] ID Mismatch: Evt=%llu Cur=%llu\n", evt.imageId, currentId);
+                if (cdrGateTrace) {
+                    fprintf(stderr, "[CDR-TIME] gate drop: id-mismatch evt=%llu cur=%llu preview=%d\n",
+                            (unsigned long long)evt.imageId, (unsigned long long)currentId,
+                            evt.type == EventType::PreviewReady ? 1 : 0);
+                    fflush(stderr);
+                }
                 break;
             }
 
@@ -12900,7 +12922,14 @@ void ProcessEngineEvents(HWND hwnd) {
 
             // [Texture Promotion]
             // - If we are at Level 2 (Full), ignore Level 1 (Preview).
-            if (g_imageQualityLevel >= 2 && isPreview) break;
+            if (g_imageQualityLevel >= 2 && isPreview) {
+                if (cdrGateTrace) {
+                    fprintf(stderr, "[CDR-TIME] gate drop: preview-after-full lvl=%d\n",
+                            g_imageQualityLevel);
+                    fflush(stderr);
+                }
+                break;
+            }
 
             // [Fix] A genuine RAW full decode may replace a resident frame
             // that is not one (e.g. an embedded preview applied as final
@@ -13004,8 +13033,20 @@ void ProcessEngineEvents(HWND hwnd) {
                                                           evt.rawFrame->svg->xmlData.end());
                             std::vector<uint8_t> bgra;
                             uint32_t rW = 0, rH = 0;
+                            static const bool cdrTimeOn = [] {
+                              const char* v = std::getenv("QV_TIME_CDR");
+                              return v && v[0] != '\0' && v[0] != '0';
+                            }();
+                            const auto cdrFirstFrameT0 = std::chrono::steady_clock::now();
                             HRESULT hr = QuickView::QvRasterizeSvgResvg(svgData, zoom, bgra, true, true,
                                                              nullptr, nullptr, &rW, &rH);
+                            if (cdrTimeOn) {
+                              double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - cdrFirstFrameT0).count();
+                              fprintf(stderr, "[CDR-TIME] firstFrameWholeCanvas resvg(parse+raster)=%.0fms out=%ux%u zoom=%.4f svgSize=%zuB\n",
+                                      ms, rW, rH, zoom, svgData.size());
+                              fflush(stderr);
+                            }
                             if (FAILED(hr) || rW == 0 || rH == 0 || bgra.empty()) return false;
 
                             QuickView::RawImageFrame frame;
@@ -13191,6 +13232,11 @@ void ProcessEngineEvents(HWND hwnd) {
                 g_isBlurry = isPreview;
                 g_imageQualityLevel = isPreview ? 1 : 2;
                 GetPaneContext(PaneSlot::Primary).path = evt.filePath;
+                if (cdrGateTrace) {
+                    fprintf(stderr, "[CDR-TIME] frame ACCEPTED %s lvl=%d\n",
+                            isPreview ? "preview" : "full", g_imageQualityLevel);
+                    fflush(stderr);
+                }
 
                 
                 // Metadata
@@ -13494,6 +13540,7 @@ void ProcessEngineEvents(HWND hwnd) {
                 // Cleanup
                 g_isLoading = false;
                 g_thumbMgr.SetSuspended(false); // [防冲突] 加载结束，恢复缩略图生成
+                g_imageThumbPanel.SetSuspended(false); // [防冲突] 恢复文件夹缩略图 worker
                 ResetLoadProgress(); // [加载环] 隐藏转圈环
 
                 // [PDF/AI/CDR] Activate multi-page mode for documents with >1 pages
@@ -13659,6 +13706,7 @@ if (g_imageThumbPanel.IsVisible()) {
             if (evt.imageId != g_currentImageId.load()) break;
             g_isLoading = false;
             g_thumbMgr.SetSuspended(false); // [防冲突] 加载结束，恢复缩略图生成
+            g_imageThumbPanel.SetSuspended(false); // [防冲突] 恢复文件夹缩略图 worker
             ResetLoadProgress(); // [加载环] 隐藏转圈环
             needsRepaint = true;
             break;
@@ -13819,6 +13867,7 @@ if (g_imageThumbPanel.IsVisible()) {
         if (g_isLoading) {  // Was loading, now finished
             g_isLoading = false;
             g_thumbMgr.SetSuspended(false); // [防冲突] 加载结束，恢复缩略图生成
+            g_imageThumbPanel.SetSuspended(false); // [防冲突] 恢复文件夹缩略图 worker
             // Force cursor update immediately
             POINT pt;
             if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt)) {
@@ -14308,6 +14357,7 @@ void StartNavigation(HWND hwnd, std::wstring path, [[maybe_unused]] bool showOSD
     if (!g_imageEngine || path.empty()) return;
     g_isLoading = true; // [Fix] Start loading state machine
     g_thumbMgr.SetSuspended(true); // [防冲突] 加载期间暂停缩略图生成，把磁盘 I/O 让给主图解码
+    g_imageThumbPanel.SetSuspended(true); // [防冲突] 文件夹缩略图 worker 同样让路给主图解码
     SetTimer(hwnd, 995, 16, nullptr); // [Fix] ~60 FPS UI Heartbeat for progress bar (runs for ALL loads to avoid WM_PAINT starvation)
 
     // [PDF/AI/CDR] Reset paged document state for new file
@@ -14482,6 +14532,7 @@ static void CancelCurrentLoad(HWND hwnd) {
     if (g_imageEngine) g_imageEngine->CancelHeavy(); // 取消 HeavyLane 中的慢解码
     g_isLoading = false;
     g_thumbMgr.SetSuspended(false); // [防冲突] 加载取消，恢复缩略图生成
+    g_imageThumbPanel.SetSuspended(false); // [防冲突] 恢复文件夹缩略图 worker
     KillTimer(hwnd, 995);
     RequestRepaint(PaintLayer::All);
 }

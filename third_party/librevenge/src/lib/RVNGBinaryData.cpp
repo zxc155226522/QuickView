@@ -62,17 +62,57 @@ void convertFromBase64(std::vector<unsigned char> &result, const std::string &so
 
 void convertToBase64(std::string &result, const std::vector<unsigned char> &source)
 {
-	auto numPadding = unsigned((3- (source.size()%3)) %3);
+	// [QuickView perf] 表驱动实现，替代 boost 的 transform_width +
+	// base64_from_binary 迭代器（每个输入字节都要过一层迭代器抽象）。
+	// 输出与 boost 版逐字节一致：标准表 "A-Z a-z 0-9 +/"，最后一组用
+	// '=' 补足 4 字符。CDR 页面里内嵌位图动辄几百 MB 全走这里，boost 版
+	// 实测占 libcdr 展开耗时的绝大部分。
+	static const char tbl[64] =
+	{
+		'A','B','C','D','E','F','G','H','I','J','K','L','M','N','O','P',
+		'Q','R','S','T','U','V','W','X','Y','Z','a','b','c','d','e','f',
+		'g','h','i','j','k','l','m','n','o','p','q','r','s','t','u','v',
+		'w','x','y','z','0','1','2','3','4','5','6','7','8','9','+','/'
+	};
 
-	typedef boost::archive::iterators::base64_from_binary<
-	boost::archive::iterators::transform_width<std::vector<unsigned char>::const_iterator, 6, 8 > > base64_encoder;
+	const size_t n = source.size();
+	const size_t base = result.size();
+	const size_t outLen = ((n + 2) / 3) * 4;
+	if (outLen == 0)
+		return;
+	result.resize(base + outLen);
 
-	// Encode the buffer and create a string
-	std::copy(
-	    base64_encoder(source.begin()),
-	    base64_encoder(source.end()), std::back_inserter(result));
+	const unsigned char *p = source.data();
+	char *o = &result[base];
+	const size_t n3 = (n / 3) * 3;
+	size_t i = 0;
+	for (; i != n3; i += 3)
+	{
+		const unsigned v = (unsigned(p[i]) << 16) | (unsigned(p[i + 1]) << 8) | unsigned(p[i + 2]);
+		o[0] = tbl[(v >> 18) & 63];
+		o[1] = tbl[(v >> 12) & 63];
+		o[2] = tbl[(v >> 6) & 63];
+		o[3] = tbl[v & 63];
+		o += 4;
+	}
 
-	result.append(numPadding, '=');  // add '=' for each padded character
+	const size_t rem = n - i;
+	if (rem == 1)
+	{
+		const unsigned v = unsigned(p[i]) << 16;
+		o[0] = tbl[(v >> 18) & 63];
+		o[1] = tbl[(v >> 12) & 63];
+		o[2] = '=';
+		o[3] = '=';
+	}
+	else if (rem == 2)
+	{
+		const unsigned v = (unsigned(p[i]) << 16) | (unsigned(p[i + 1]) << 8);
+		o[0] = tbl[(v >> 18) & 63];
+		o[1] = tbl[(v >> 12) & 63];
+		o[2] = tbl[(v >> 6) & 63];
+		o[3] = '=';
+	}
 }
 
 } // anonymous namespace
@@ -235,7 +275,9 @@ const RVNGString RVNGBinaryData::getBase64Data() const
 {
 	std::string base64;
 	convertToBase64(base64, m_binaryDataImpl->m_ptr->m_buf);
-	return RVNGString(base64.c_str());
+	// [QuickView perf] base64 结果必定是合法 ASCII，直接接管缓冲区：
+	// 老写法 RVNGString(base64.c_str()) 要再 strlen + 逐字节 UTF-8 校验 + 深拷贝。
+	return RVNGString(RVNGString::ValidUtf8Tag{}, std::move(base64));
 }
 
 RVNGInputStream *RVNGBinaryData::getDataStream() const

@@ -78,6 +78,11 @@ void RVNGStringVector::append(const RVNGString &str)
 	m_pImpl->m_strings.push_back(str);
 }
 
+void RVNGStringVector::append(std::string &&buf)
+{
+	m_pImpl->m_strings.emplace_back(RVNGString::ValidUtf8Tag{}, std::move(buf));
+}
+
 void RVNGStringVector::clear()
 {
 	m_pImpl->m_strings.clear();
