@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "QuickViewETW.h"
+#include "QvDiagLog.h"
 static constexpr const char* CURRENT_MODULE = "TileManager";
 #include "DebugMetrics.h"
 #include "TileManager.h"
@@ -120,6 +121,7 @@ namespace QuickView {
         }
 
         std::lock_guard lock(m_mutex);
+        QvDiagLogf("TileMgr::Update zoom=%.5f baseRatio=%.5f", zoom, basePreviewRatio);
 
         // [Titan] Adaptive Tiling Trigger
         // [Fix5] Direct threshold: trigger tiles as soon as zoom exceeds the base preview's
@@ -141,6 +143,7 @@ namespace QuickView {
             // Not in tile mode: clear viewport progress source so UI doesn't show stale progress.
             m_viewportTilesActive = false;
             m_lastViewport = {};
+            QvDiagLogf("TileMgr::Update SKIP zoom=%.5f<=baseRatio", zoom);
             return {};
         }
         m_viewportTilesActive = true;
@@ -278,6 +281,7 @@ namespace QuickView {
 
         EnforceBudget();
         m_lastViewport = viewport;
+        QvDiagLogf("TileMgr::Update lod=%d missing=%zu", lod, missing.size());
         return missing;
     }
 
@@ -515,6 +519,39 @@ namespace QuickView {
         }
 
         return progress;
+    }
+
+    bool TileManager::ViewportFullyCovered() {
+        std::lock_guard lock(m_mutex);
+        if (!m_viewportTilesActive || !m_initialized) return false;
+        if (m_lastViewport.w <= 0 || m_lastViewport.h <= 0) return false;
+        if (m_currentLOD < 0 || m_currentLOD >= (int)m_layers.size()) return false;
+
+        ITileStateLayer* layer = m_layers[m_currentLOD].get();
+        if (!layer) return false;
+
+        int tileSize = TILE_SIZE << m_currentLOD;
+        int startX = m_lastViewport.x / tileSize;
+        int startY = m_lastViewport.y / tileSize;
+        int endX = (m_lastViewport.x + m_lastViewport.w + tileSize - 1) / tileSize;
+        int endY = (m_lastViewport.y + m_lastViewport.h + tileSize - 1) / tileSize;
+
+        if (startX < 0) startX = 0;
+        if (startY < 0) startY = 0;
+        int maxCols = layer->GetWidth();
+        int maxRows = layer->GetHeight();
+        if (endX > maxCols) endX = maxCols;
+        if (endY > maxRows) endY = maxRows;
+        if (endX <= startX || endY <= startY) return false;
+
+        for (int y = startY; y < endY; ++y) {
+            for (int x = startX; x < endX; ++x) {
+                TileEntry* entry = layer->GetEntry(x, y);
+                if (!entry || entry->state.load(std::memory_order_relaxed) != TileStateCode::Ready)
+                    return false;
+            }
+        }
+        return true;
     }
 
 } // namespace QuickView

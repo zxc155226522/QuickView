@@ -41,6 +41,13 @@ void ResizeBilinear(const uint8_t* src, int srcW, int srcH, int srcStride,
 void ResizeAreaAverage(const uint8_t* src, int srcW, int srcH, int srcStride,
                       uint8_t* dst, int dstW, int dstH, int dstStride);
 
+/// Same filter as ResizeAreaAverage but streams the source in output-row bands,
+/// so scratch memory is O(dstW) instead of O(dstW*srcH). Use for full-resolution
+/// masters (Titan base layer / LOD downscales) where the two-pass buffer is huge.
+/// Falls back to bilinear when the request is not a downscale.
+void ResizeAreaAverageStreaming(const uint8_t* src, int srcW, int srcH, int srcStride,
+                                uint8_t* dst, int dstW, int dstH, int dstStride);
+
 /// Lightweight thumbnail unsharp masking for enhanced clarity on high-DPI icons/galleries.
 /// amount typically 0.2f ~ 0.35f
 void SharpenThumbnail(uint8_t* data, int width, int height, int stride, float amount = 0.25f);

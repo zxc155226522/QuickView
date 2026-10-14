@@ -552,6 +552,11 @@ int QuickView::RunThumbnailWorker(int argc, LPWSTR* argv) {
     const bool transparentBg = WantsTransparentBackground(inputPath);
     HRESULT hr =
         loader.LoadThumbnail(inputPath.c_str(), size, &thumb, true, transparentBg);
+    if (GetEnvironmentVariableW(L"QV_PSD_DEBUG", nullptr, 0) > 0) {
+      fwprintf(stderr, L"[thumb] hr=0x%08X %dx%d loader=%s\n",
+               static_cast<unsigned>(hr), thumb.width, thumb.height,
+               thumb.loaderName.c_str());
+    }
 
     // Write BMP data to stdout (pipe) instead of a temp file.
     // Format: 4-byte status (0=OK, 1=FAIL) + 4-byte bmpLen + bmp data.

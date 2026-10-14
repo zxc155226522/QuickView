@@ -1,4 +1,6 @@
 #include "pch.h"
+#include "QvDiagLog.h"
+#include "QvNavDiag.h" // [NAV-DIAG] QV_NAV_DEBUG=1 的 UI 线程卡顿探针
 #include "LoadProgress.h" // [加载环] 中央转圈加载环进度实体
 
 // [加载环] 全局进度状态与转圈环几何（供 UIRenderer 写入、鼠标命中测试读取）
@@ -7449,7 +7451,7 @@ static bool IsMouseOverUI(HWND hwnd, int x, int y) {
     return false;
 }
 
-LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+static LRESULT CALLBACK WndProcInner(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     // [Loupe] While the loupe is active, intercept and ignore all mouse click and double-click events to prevent accidental zoom, navigation, or split-pane control during this time
     if (AppContext::GetInstance().Loupe.active) {
         if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_LBUTTONDBLCLK ||
@@ -12720,6 +12722,21 @@ const std::wstring& contextPath = contextLeft ? GetPaneContext(PaneSlot::Left).p
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
+// [NAV-DIAG] 外面包一层计时：QV_NAV_DEBUG=1 时记录任何处理耗时 >=40ms 的消息，
+// 用来定位"整个窗口冻住"发生在哪条消息里（未设环境变量时只有一次布尔读取）。
+LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (!QvNavDiag::On()) return WndProcInner(hwnd, message, wParam, lParam);
+    const double t0 = QvNavDiag::Ms();
+    LRESULT result = WndProcInner(hwnd, message, wParam, lParam);
+    const double ms = QvNavDiag::Ms() - t0;
+    if (ms >= 40.0) {
+        QvNavDiag::LogW(L"HANG %.1fms %hs(0x%04X) wParam=0x%llX", ms,
+                        QvNavDiag::MsgName(message), (unsigned)message,
+                        (unsigned long long)wParam);
+    }
+    return result;
+}
+
 
 
 void OnResize(HWND hwnd, UINT width, UINT height) {
@@ -13543,6 +13560,13 @@ void ProcessEngineEvents(HWND hwnd) {
                 g_imageThumbPanel.SetSuspended(false); // [防冲突] 恢复文件夹缩略图 worker
                 ResetLoadProgress(); // [加载环] 隐藏转圈环
 
+                // [Fix] Titan 图像可以仅靠 DComp 提交完整上屏(底图渲染/窗口同步都不经过
+                // WM_PAINT),而瓦片调度(TileManager)只在 OnPaint 里评估。若加载完成后的
+                // 最终缩放(保留缩放重入/软刷新/窗口未变的同步)没有伴随一次 Image 层绘制,
+                // 瓦片管线永远不会按当前缩放调度 -> 放大后一直停留在被拉伸的底图上(发虚)。
+                // SVG 等矢量路径在其上方已强制一次;此处对位图路径补上同等的强制重绘。
+                RequestRepaint(PaintLayer::Image);
+
                 // [PDF/AI/CDR] Activate multi-page mode for documents with >1 pages
                 if (!isPreview) {
                     const uint32_t pages = evt.metadata.pageCount;
@@ -14355,6 +14379,16 @@ static void EnqueuePhase2NavigationTask(
 void StartNavigation(HWND hwnd, std::wstring path, [[maybe_unused]] bool showOSD, QuickView::BrowseDirection dir) {
 
     if (!g_imageEngine || path.empty()) return;
+    // [NAV-DIAG] 分段计时：定位翻页时 UI 线程被哪一段占住（QV_NAV_DEBUG=1）
+    const double dbgT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
+    double dbgLast = dbgT0;
+    auto stage = [&](const wchar_t* name) {
+        if (!QvNavDiag::On()) return;
+        const double nowMs = QvNavDiag::Ms();
+        QvNavDiag::LogW(L"NAV %ls +%.1fms (累计 %.1fms) -> %ls",
+                        name, nowMs - dbgLast, nowMs - dbgT0, path.c_str());
+        dbgLast = nowMs;
+    };
     g_isLoading = true; // [Fix] Start loading state machine
     g_thumbMgr.SetSuspended(true); // [防冲突] 加载期间暂停缩略图生成，把磁盘 I/O 让给主图解码
     g_imageThumbPanel.SetSuspended(true); // [防冲突] 文件夹缩略图 worker 同样让路给主图解码
@@ -14392,6 +14426,7 @@ void StartNavigation(HWND hwnd, std::wstring path, [[maybe_unused]] bool showOSD
         g_docRenderCtrl->Cancel();
     }
     ClearCdrPageCache();
+    stage(L"1.挂起缩略图+工具栏+面板同步+CDR页缓存");
 
     // [Phase 3] Increment token FIRST (deprecated, kept for backward compatibility)
     uint64_t myToken = ++g_currentNavToken;
@@ -14464,6 +14499,7 @@ void StartNavigation(HWND hwnd, std::wstring path, [[maybe_unused]] bool showOSD
 
     // [加载环] 初始化加载进度状态（用于中央转圈环的百分比/速度）
     InitLoadProgress(path.c_str(), (uint64_t)fileSize);
+    stage(L"2.FindIndex+文件大小+Titan判定(解码头探测)");
 
     g_isCrossFading = false;
     g_ghostBitmap = nullptr; // Clear previous ghost
@@ -14495,6 +14531,7 @@ void StartNavigation(HWND hwnd, std::wstring path, [[maybe_unused]] bool showOSD
     // 2) Immediate transparent 4x4 skeleton (never block UI)
     // 3) Async WIC embedded thumbnail upgrade (<= budget)
     PrimePhase1Placeholder(hwnd, path, myImageId);
+    stage(L"3.Phase1占位图(含 Shell 缓存缩略图查询)");
     
     // Update Toolbar State for RAW
     // [Fix] Ensure RAW button visibility is updated immediately on navigation
@@ -14514,12 +14551,14 @@ void StartNavigation(HWND hwnd, std::wstring path, [[maybe_unused]] bool showOSD
     
 // Phase 2 Kick: queue-drop debounce (Titan only)
     // (Moved fileSize lookup to top of StartNavigation)
+    stage(L"4.RAW按钮/对比/光标");
 
     if (g_isNavigatingToTitan) {
         EnqueuePhase2NavigationTask(hwnd, path, fileSize, idx, myToken, myImageId, dir);
     } else {
         DispatchNavigationToEngine(path, fileSize, myToken, idx, dir);
     }
+    stage(L"5.派发解码请求");
 }
 
 // [加载环] 取消当前正在进行的加载（点击转圈环 / 加载中按 Esc）
@@ -14645,11 +14684,17 @@ FireAndForget UpdateCompareLeftHistogramAsync(HWND hwnd, std::wstring path) {
 
 FireAndForget LoadImageAsync(HWND hwnd, std::wstring path, bool showOSD, QuickView::BrowseDirection dir) {
     if (path.empty()) co_return;
+    const double loadAsyncT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
 
     // [关联自愈] 用户正在看这张图 → 顺手把该格式的默认应用抢回来
     // （「照片」AppX / Edge 在后台运行时会重新抢占 UserChoice；此调用是一次
     // 注册表读，命中才写，零开销路径占绝大多数）。
     SettingsOverlay::ReassertTakeoverForExt(QuickView::ExtensionOf(path));
+    if (QvNavDiag::On()) {
+        QvNavDiag::LogW(L"NAV 0.关联自愈注册表 %.1fms ext=%ls",
+                        QvNavDiag::Ms() - loadAsyncT0,
+                        std::wstring(QuickView::ExtensionOf(path)).c_str());
+    }
 
     // Switch to UI thread if needed (though usually called from UI)
     // auto scheduler = co_await winrt::apartment_context(); // [Fix] winrt namespace not found, assume UI thread
@@ -14950,9 +14995,17 @@ void Navigate(HWND hwnd, int direction) {
         return;
     }
 
+    const double navPickT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
     std::wstring path = (direction > 0)
         ? GetPaneContext(PaneSlot::Primary).navigator.Next()
         : GetPaneContext(PaneSlot::Primary).navigator.Previous();
+    if (QvNavDiag::On()) {
+        auto& navDbg = GetPaneContext(PaneSlot::Primary).navigator;
+        QvNavDiag::LogW(L"NAV %hs %.1fms count=%zu idx=%d traverse=%d -> %ls",
+                        direction > 0 ? "Next" : "Previous",
+                        QvNavDiag::Ms() - navPickT0, navDbg.Count(), navDbg.Index(),
+                        g_runtime.NavTraverse ? 1 : 0, path.c_str());
+    }
 
     if (IsCompareModeActive()) {
         if (!path.empty()) {
@@ -15001,7 +15054,10 @@ void Navigate(HWND hwnd, int direction) {
         
         std::wstring crossMsg = GetPaneContext(PaneSlot::Primary).navigator.GetCrossFolderMessage();
         if (!crossMsg.empty()) {
+            const double initT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
             GetPaneContext(PaneSlot::Primary).navigator.Initialize(path, hwnd); // Update playlist to new folder
+            if (QvNavDiag::On()) QvNavDiag::LogW(L"NAV cross-folder Initialize %.1fms -> %ls",
+                                                  QvNavDiag::Ms() - initT0, path.c_str());
             g_osd.Show(hwnd, crossMsg.c_str());
         } else if (GetPaneContext(PaneSlot::Primary).navigator.HitEnd() && g_runtime.NavLoop) {
             wchar_t buf[256];
@@ -15009,7 +15065,9 @@ void Navigate(HWND hwnd, int direction) {
             g_osd.Show(hwnd, buf, false);
         }
 
+        const double loadT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
         LoadImageAsync(hwnd, path, true, browseDir);
+        if (QvNavDiag::On()) QvNavDiag::LogW(L"NAV LoadImageAsync %.1fms", QvNavDiag::Ms() - loadT0);
     } else if (GetPaneContext(PaneSlot::Primary).navigator.HitEnd()) {
         // Show OSD when reaching end without looping
         if (direction > 0) {
@@ -15205,6 +15263,13 @@ TryUpgradeBitmapSurface(hwnd);
                      // InvalidateRect might be cleared by ValidateRect if OnPaint hasn't returned.
                      // Force a new message into the queue to guarantee the loop continues.
                      PostMessageW(hwnd, WM_APP + 4, 0, 0); // WM_DEFERRED_REPAINT
+                 }
+                 // [Fix 发光] 当前 LOD 瓦片已铺满视口时隐藏被拉伸的底图。透明底
+                 // 工艺图里底图的模糊笔画会从瓦片透明处透出，表现为笔画周围发光。
+                 {
+                     auto* tm = g_imageEngine->GetTileManager().get();
+                     bool covered = (hrTile != S_FALSE) && tm && tm->ViewportFullyCovered();
+                     g_compEngine->SetBaseVisible(!covered);
                  }
             }
         }

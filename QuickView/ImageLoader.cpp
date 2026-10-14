@@ -38,6 +38,7 @@ extern struct AppConfig g_config;
 #include <jxl/thread_parallel_runner.h>
 #include <turbojpeg.h>  // [v5.0] Required for JPEGLoader fallback logic
 #include <webp/demux.h> // [Phase 18] Required for Native WebP ICC extraction
+#include <zlib.h>       // [PSD-ZIP] inflate for PSD/PSB compression 2/3 composite
 
 #include <cstdio>
 #include <cstdlib>
@@ -657,6 +658,14 @@ struct IStream;
 struct IWICBitmap;
 namespace QuickView {
 namespace Codec {
+// Distinct failure returned by PsdComposite::Load when it refuses a scaled
+// (thumbnail) request purely because the canvas exceeds kZipScaledPixelBudget.
+// Declared up here because LoadBufferUnified needs it and sits far above the
+// PsdComposite section: the unified PSD dispatch uses it to skip the Stb
+// fallback, which has no scaled path and would inflate the same huge canvas
+// just to reach the embedded preview we then load directly.
+inline constexpr HRESULT kPsdScaledOverBudget =
+    MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x0421);
 namespace PsdComposite {
 static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
                     DecodeResult &result);
@@ -684,6 +693,7 @@ static std::wstring DetectFormatFromContent(const uint8_t *magic, size_t size) {
   static const uint8_t sig_dds[] = {'D', 'D', 'S', ' '};
   static const uint8_t sig_bmp[] = {'B', 'M'};
   static const uint8_t sig_psd[] = {'8', 'B', 'P', 'S'};
+  static const uint8_t sig_psb[] = {'8', 'B', 'P', 'B'}; // PSB = large-document PSD
   static const uint8_t sig_hdr[] = {'#', '?'};
   static const uint8_t sig_exr[] = {0x76, 0x2F, 0x31, 0x01};
   static const uint8_t sig_pic[] = {0x53, 0x80, 0xF6, 0x34};
@@ -703,6 +713,7 @@ static std::wstring DetectFormatFromContent(const uint8_t *magic, size_t size) {
       {L"DDS", 0, sig_dds, sizeof(sig_dds)},
       {L"BMP", 0, sig_bmp, sizeof(sig_bmp)},
       {L"PSD", 0, sig_psd, sizeof(sig_psd)},
+      {L"PSD", 0, sig_psb, sizeof(sig_psb)},
       {L"HDR", 0, sig_hdr, sizeof(sig_hdr)},
       {L"EXR", 0, sig_exr, sizeof(sig_exr)},
       {L"PIC", 0, sig_pic, sizeof(sig_pic)},
@@ -1061,22 +1072,38 @@ HRESULT LoadBufferUnified(const uint8_t *mappedData, size_t mappedSize,
       return S_OK;
     }
   } else if (fmt == L"PSD") {
-    // Prefer native PsdComposite::Load (handles 8-bit & 16-bit RGB/Gray PSD/PSB cleanly)
+    // Prefer native PsdComposite::Load (Raw/RLE/ZIP/ZIP+prediction, 8/16-bit RGB/Gray)
     HRESULT hr = PsdComposite::Load(mappedData, mappedSize, ctx, result);
     if (hr == E_ABORT || hr == E_OUTOFMEMORY)
       return hr;
     if (SUCCEEDED(hr))
       return S_OK;
 
-    // Fallback to Stb::Load if native composite fails
-    hr = Stb::Load(mappedData, mappedSize, ctx, result);
-    if (SUCCEEDED(hr)) {
-      return S_OK;
+    // Fallback to Stb::Load if native composite fails.
+    //
+    // Exception: kPsdScaledOverBudget means the composite was only out of reach
+    // because the canvas exceeds the thumbnail budget. Stb has no scaled path at
+    // all, so running it there inflates the same huge canvas (an 8000x8000 ZIP
+    // PSD costs ~0.6s and 168MB for one 300px tile) and then still loses to the
+    // embedded preview we load a few lines below.
+    const bool overScaledBudget =
+        (hr == QuickView::Codec::kPsdScaledOverBudget);
+    if (!overScaledBudget) {
+      hr = Stb::Load(mappedData, mappedSize, ctx, result);
+      if (SUCCEEDED(hr)) {
+        return S_OK;
+      }
     }
 
     PreviewExtractor::ExtractedData exData;
+    // [Last-resort preview] This branch only runs after the native composite and
+    // Stb both failed (unsupported mode, or a canvas over kZipScaledPixelBudget),
+    // so a blank tile is the alternative. ExtractedData::IsValid() demands >512
+    // bytes, which throws away the tiny previews Photoshop writes for very large
+    // documents (a 64x48 thumbnail is ~370 bytes). Take any non-empty JPEG here
+    // and let JPEG::Load decide if the stream is real.
     if (PreviewExtractor::ExtractFromPSD(mappedData, mappedSize, exData) &&
-        exData.IsValid()) {
+        exData.pData && exData.size > 0) {
       HRESULT previewHr = JPEG::Load(exData.pData, exData.size, ctx, result);
       if (SUCCEEDED(previewHr)) {
         result.metadata.Format = L"PSD";
@@ -1615,7 +1642,9 @@ PopulateHdrInfoFromPsdHeader(const uint8_t *data, size_t size,
                              CImageLoader::ImageMetadata *metadata) {
   if (!data || size < 26 || !metadata)
     return;
-  if (memcmp(data, "8BPS", 4) != 0)
+  // "8BPB" is the PSB (large document) signature; both are handled below.
+  if (data[0] != '8' || data[1] != 'B' || data[2] != 'P' ||
+      (data[3] != 'S' && data[3] != 'B'))
     return;
 
   const uint16_t version = static_cast<uint16_t>((data[4] << 8) | data[5]);
@@ -3486,10 +3515,16 @@ HRESULT CImageLoader::LoadThumbJPEGFromMemory(const uint8_t *pBuf, size_t size,
     }
   }
 
-  // If no factor gives >= targetSize, use smallest (1/8) to minimize decode
-  // time
+  // The source is smaller than the slot even at 2/1: no factor can reach
+  // targetSize. Decode at 1/1 (native) and let the renderer upscale.
+  //
+  // [Fix] This used to force 1/8 "to minimize decode time", which collapsed
+  // small embedded previews into a few pixels: a 128px PSD preview shown in a
+  // 300px cell decoded to 16x16, and a 64px preview to 8x8 -- visibly mush.
+  // Native size is already tiny (previews are <= ~256px by definition), so the
+  // full decode costs microseconds more and is strictly sharper.
   if (bestSize == 0) {
-    chosenFactor = {1, 8};
+    chosenFactor = {1, 1};
   }
 
   if (tj3SetScalingFactor(tj, chosenFactor) < 0) {
@@ -5182,8 +5217,16 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
       tryEmbeddedPreview(L"HEIC Preview", PreviewExtractor::ExtractFromHEIC)) {
     return finishSuccess();
   }
+  // [Fix] PSD/PSB previews are capped by Photoshop's own thumbnail setting and
+  // can be as small as 48~128px, so let the min-size floor reject them and fall
+  // through to the unified dispatch below: PsdComposite decodes the real
+  // composite straight down to targetSize (sharp, Raw/RLE/ZIP/ZIP+prediction),
+  // and only when that is unavailable (CMYK, 32-bit, or a canvas over
+  // kZipScaledPixelBudget) does the unified branch retry the embedded preview
+  // at its native size.
   if ((format == L"PSD" || pathLower.ends_with(L".psb")) &&
-      tryEmbeddedPreview(L"PSD Preview", PreviewExtractor::ExtractFromPSD)) {
+      tryEmbeddedPreview(L"PSD Preview", PreviewExtractor::ExtractFromPSD,
+                         /*enforceMinSize=*/true)) {
     return finishSuccess();
   }
 
@@ -6743,7 +6786,7 @@ HRESULT CImageLoader::LoadToMemory(LPCWSTR filePath, IWICBitmap **ppBitmap,
       return S_OK;
     }
 
-    // PSB path: try native composite decoder (Raw/RLE).
+    // PSB path: try native composite decoder (Raw/RLE/ZIP).
     std::vector<uint8_t> psdBuf;
     if (ReadFileToVector(filePath, psdBuf)) {
       DecodeContext decodeCtx;
@@ -6752,6 +6795,13 @@ HRESULT CImageLoader::LoadToMemory(LPCWSTR filePath, IWICBitmap **ppBitmap,
       };
       decodeCtx.freeFunc.pfn = [](void *, uint8_t *p) { delete[] p; };
       decodeCtx.checkCancel = checkCancel;
+      // [Fix] Honour the caller's requested size here too. This block used to
+      // leave targetWidth/targetHeight at 0, so a thumbnail-sized request that
+      // reached it decoded the WHOLE canvas into a WIC bitmap (an 8000x8000 ZIP
+      // PSD cost 256MB). The mapped-file attempt above already propagates the
+      // target; the cap in PsdComposite::Load only behaves if this does too.
+      decodeCtx.targetWidth = targetWidth;
+      decodeCtx.targetHeight = targetHeight;
 
       DecodeResult decodeRes;
       hr = QuickView::Codec::PsdComposite::Load(psdBuf.data(), psdBuf.size(),
@@ -9216,7 +9266,7 @@ struct HeaderInfo {
   uint32_t height = 0;
   uint16_t depth = 0;       // 8/16 supported
   uint16_t colorMode = 0;   // 1=Gray, 3=RGB supported
-  uint16_t compression = 0; // 0=Raw, 1=RLE
+  uint16_t compression = 0; // 0=Raw, 1=RLE, 2=ZIP, 3=ZIP+prediction
   size_t imageDataOffset = 0;
 };
 
@@ -9244,10 +9294,17 @@ static inline bool FitsRange(size_t offset, size_t need, size_t size) {
   return offset <= size && need <= (size - offset);
 }
 
+// PSD/PSB signature: "8BPS" (v1) or "8BPB" (v2, the >30000px / >2GB format).
+// Both are followed by a 2-byte version field, which the callers check too.
+static inline bool IsPsdSignature(const uint8_t *data) {
+  return data[0] == '8' && data[1] == 'B' && data[2] == 'P' &&
+         (data[3] == 'S' || data[3] == 'B');
+}
+
 static bool ParseHeader(const uint8_t *data, size_t size, HeaderInfo &out) {
   if (!data || size < 26)
     return false;
-  if (std::memcmp(data, "8BPS", 4) != 0)
+  if (!IsPsdSignature(data))
     return false;
 
   out.version = ReadBE16(data + 4);
@@ -9400,19 +9457,206 @@ static void WriteChannelToBgraRow(uint8_t *dstRow,
   }
 }
 
+// Canvas limit (in pixels) above which a scaled request on a ZIP-compressed PSD
+// falls back to the embedded preview instead of inflating every scanline.
+//
+// Measured on synthetic ZIP PSDs (tools/psd_thumb_time.py): the inflate costs
+// ~4ms per megapixel of canvas, on top of a ~28ms process/loader baseline --
+// 17MP = 99ms, 36MP = 181ms. 60MP therefore keeps a worst-case thumbnail near
+// 0.25s while covering real 300dpi artwork (an A3 sheet is ~17MP).
+static const uint64_t kZipScaledPixelBudget = 60000000ull;
+
+// [PSD-ZIP] Row-at-a-time inflate for the image-data section.
+//
+// Photoshop writes compression 2 (ZIP) and 3 (ZIP+prediction) in either of two
+// framings, and both are legal in the wild:
+//   a) one independent deflate stream per scanline (the row-length table is
+//      then the only way to walk it), or
+//   b) a single continuous stream covering every scanline.
+// This reader is deliberately "greedy": it inflates straight from the mapped
+// view without trusting the row-length table, and whenever a stream reports
+// Z_STREAM_END while bytes remain it calls inflateReset() and keeps going from
+// exactly where the previous stream stopped. Framing (b) simply never hits
+// Z_STREAM_END before the last row, so one code path covers both.
+class ZipRowReader {
+public:
+  ZipRowReader(const uint8_t *src, size_t avail)
+      : begin_(src), cursor_(src), end_(src + avail) {
+    std::memset(&zs_, 0, sizeof(zs_));
+    // 15 = zlib-wrapped deflate, the framing Photoshop writes. Some third-party
+    // writers emit raw deflate; ReadRow() retries once with -15 in that case.
+    inited_ = (inflateInit2(&zs_, 15) == Z_OK);
+  }
+
+  ~ZipRowReader() {
+    if (inited_)
+      inflateEnd(&zs_);
+  }
+
+  bool IsValid() const { return inited_; }
+
+  bool ReadRow(uint8_t *dst, size_t dstSize) {
+    if (!inited_ || dstSize == 0 || dstSize > 0x7fffffffu)
+      return false;
+
+    zs_.next_out = dst;
+    zs_.avail_out = (uInt)dstSize;
+
+    while (zs_.avail_out > 0) {
+      if (zs_.avail_in == 0) {
+        if (cursor_ >= end_)
+          return false; // truncated payload
+        size_t chunk = static_cast<size_t>(end_ - cursor_);
+        if (chunk > kChunkBytes)
+          chunk = kChunkBytes;
+        zs_.next_in = const_cast<Bytef *>(cursor_);
+        zs_.avail_in = (uInt)chunk;
+        cursor_ += chunk;
+      }
+
+      const int ret = inflate(&zs_, Z_NO_FLUSH);
+      if (ret == Z_OK)
+        continue;
+
+      if (ret == Z_STREAM_END) {
+        producedAny_ = true;
+        if (zs_.avail_out == 0)
+          break; // row complete; the next call resumes from the leftover bytes
+        // A stream ended mid-row -> per-row framing. Re-arm and keep feeding
+        // from whatever the previous stream left unconsumed.
+        if (zs_.avail_in == 0 && cursor_ >= end_)
+          return false;
+        if (inflateReset(&zs_) != Z_OK)
+          return false;
+        continue;
+      }
+
+      // Z_DATA_ERROR on the very first row with an all-new stream is the
+      // signature of raw-deflate data: rewind and retry without the zlib
+      // header wrapper.
+      if (!producedAny_ && !rawRetried_ && (ret == Z_DATA_ERROR ||
+                                            ret == Z_NEED_DICT)) {
+        rawRetried_ = true;
+        inflateEnd(&zs_);
+        inited_ = false;
+        std::memset(&zs_, 0, sizeof(zs_));
+        if (inflateInit2(&zs_, -15) != Z_OK)
+          return false;
+        inited_ = true;
+        cursor_ = begin_;
+        zs_.next_out = dst;
+        zs_.avail_out = (uInt)dstSize;
+        continue;
+      }
+      return false;
+    }
+
+    return zs_.avail_out == 0;
+  }
+
+private:
+  static const size_t kChunkBytes = 1u << 20; // keep avail_in inside uInt range
+
+  z_stream zs_;
+  const uint8_t *begin_;
+  const uint8_t *cursor_;
+  const uint8_t *end_;
+  bool inited_ = false;
+  bool producedAny_ = false;
+  bool rawRetried_ = false;
+};
+
+// Undo the PNG-style row filters PSD uses with compression == 3. Each scanline
+// of each channel is filtered on its own, so `prevRow` is the previous
+// reconstructed row of the same channel and bpp == 1 (8-bit planes only).
+static bool UnfilterPredictionRow(uint8_t *row, const uint8_t *prevRow,
+                                  size_t rowBytes, uint8_t filterType) {
+  switch (filterType) {
+  case 0: // None
+    return true;
+  case 1: // Horizontal differencing
+    for (size_t i = 1; i < rowBytes; ++i)
+      row[i] = static_cast<uint8_t>(row[i] + row[i - 1]);
+    return true;
+  case 2: // Up
+    for (size_t i = 0; i < rowBytes; ++i)
+      row[i] = static_cast<uint8_t>(row[i] + prevRow[i]);
+    return true;
+  case 3: { // Average of the reconstructed left neighbour and the row above
+    for (size_t i = 0; i < rowBytes; ++i) {
+      const uint32_t left = (i > 0) ? row[i - 1] : 0u;
+      row[i] = static_cast<uint8_t>(row[i] + ((left + prevRow[i]) >> 1));
+    }
+    return true;
+  }
+  case 4: { // Paeth predictor
+    for (size_t i = 0; i < rowBytes; ++i) {
+      const int a = (i > 0) ? static_cast<int>(row[i - 1]) : 0;
+      const int b = static_cast<int>(prevRow[i]);
+      const int c = (i > 0) ? static_cast<int>(prevRow[i - 1]) : 0;
+      const int p = a + b - c;
+      const int pa = (p > a) ? (p - a) : (a - p);
+      const int pb = (p > b) ? (p - b) : (b - p);
+      const int pc = (p > c) ? (p - c) : (c - p);
+      int pred = a;
+      if (pb <= pa && pb <= pc)
+        pred = b;
+      else if (pc <= pa)
+        pred = c;
+      row[i] = static_cast<uint8_t>(row[i] + pred);
+    }
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
 static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
                     DecodeResult &result) {
   HeaderInfo header;
   if (!ParseHeader(data, size, header))
     return E_FAIL;
 
+  // [Diag] QV_PSD_DEBUG=1 -> stderr, same env-gated style as QV_TIME_CDR.
+  // One line per attempt: what the composite looks like, what size was asked
+  // for, and (for ZIP) whether the canvas blew the scaled-request budget.
+  static const bool qvPsdDebug =
+      GetEnvironmentVariableW(L"QV_PSD_DEBUG", nullptr, 0) > 0;
+  if (qvPsdDebug)
+    fwprintf(stderr,
+             L"[psd] comp=%u canvas=%ux%u depth=%u mode=%u target=%dx%d\n",
+             header.compression, header.width, header.height, header.depth,
+             header.colorMode, ctx.targetWidth, ctx.targetHeight);
+
   const bool supportedColorMode =
       (header.colorMode == 3 || header.colorMode == 1);
   const bool supportedDepth = (header.depth == 8 || header.depth == 16);
   const bool supportedCompression =
-      (header.compression == 0 || header.compression == 1);
+      (header.compression == 0 || header.compression == 1 ||
+       header.compression == 2 ||
+       (header.compression == 3 && header.depth == 8));
   if (!supportedColorMode || !supportedDepth || !supportedCompression)
     return E_NOTIMPL;
+
+  // ZIP has no random access: unlike Raw/RLE we cannot skip the rows that fall
+  // outside the requested thumbnail, so every scanline of every channel gets
+  // inflated. Cap the canvas for scaled requests so a huge ZIP PSD keeps using
+  // the old embedded-preview path instead of spending seconds on a 300px tile;
+  // the full-resolution path (main view) is deliberately uncapped, because
+  // there the alternative is showing a 256px preview blown up to the screen.
+  const bool scaledRequest = (ctx.targetWidth > 0 || ctx.targetHeight > 0);
+  if ((header.compression == 2 || header.compression == 3) && scaledRequest) {
+    const uint64_t canvasPixels =
+        static_cast<uint64_t>(header.width) * static_cast<uint64_t>(header.height);
+    if (canvasPixels > kZipScaledPixelBudget) {
+      if (qvPsdDebug)
+        fwprintf(stderr, L"[psd] over budget (%llu > %llu) -> preview fallback\n",
+                 static_cast<unsigned long long>(canvasPixels),
+                 static_cast<unsigned long long>(kZipScaledPixelBudget));
+      return kPsdScaledOverBudget;
+    }
+  }
 
   if (header.colorMode == 3 && header.channels < 3)
     return E_FAIL;
@@ -9508,7 +9752,7 @@ static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
         ptr += rowBytes;
       }
     }
-  } else {
+  } else if (header.compression == 1) {
     const uint64_t numRows = static_cast<uint64_t>(header.channels) *
                              static_cast<uint64_t>(header.height);
     const size_t rleLenField = (header.version == 2) ? 4u : 2u;
@@ -9548,6 +9792,59 @@ static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
         }
 
         compPtr += packedLen;
+      }
+    }
+  } else {
+    // compression == 2 (ZIP) / 3 (ZIP with prediction). The row-length table
+    // only locates where the deflate payload starts; the scanlines themselves
+    // are recovered by the greedy reader, which copes with per-row and
+    // continuous stream framing alike.
+    const uint64_t numRows = static_cast<uint64_t>(header.channels) *
+                             static_cast<uint64_t>(header.height);
+    const size_t lenField = (header.version == 2) ? 4u : 2u;
+    if (numRows > (std::numeric_limits<size_t>::max() / lenField))
+      return E_FAIL;
+    const size_t tableBytes = static_cast<size_t>(numRows) * lenField;
+    if (!FitsRange(compressionOffset, tableBytes, size))
+      return E_FAIL;
+
+    const uint8_t *payloadStart = data + compressionOffset + tableBytes;
+    const size_t payloadAvail = static_cast<size_t>((data + size) - payloadStart);
+    ZipRowReader reader(payloadStart, payloadAvail);
+    if (!reader.IsValid())
+      return E_FAIL;
+
+    const bool predicted = (header.compression == 3);
+    const size_t rowPayloadBytes = rowBytes + (predicted ? 1u : 0u);
+    std::vector<uint8_t> row(rowPayloadBytes);
+    std::vector<uint8_t> prevRow(rowBytes, 0);
+
+    for (uint16_t c = 0; c < header.channels; ++c) {
+      if (predicted)
+        std::memset(prevRow.data(), 0, rowBytes);
+
+      for (uint32_t sy = 0; sy < header.height; ++sy) {
+        if (ctx.checkCancel && (sy % 128 == 0) && ctx.checkCancel())
+          return E_ABORT;
+
+        if (!reader.ReadRow(row.data(), rowPayloadBytes))
+          return E_FAIL;
+
+        uint8_t *srcRow = predicted ? row.data() + 1 : row.data();
+        if (predicted) {
+          // Every row must be reconstructed even when the scaled target skips
+          // it: filters 1..4 reference the left/above reconstructed samples.
+          if (!UnfilterPredictionRow(srcRow, prevRow.data(), rowBytes, row[0]))
+            return E_FAIL;
+          std::memcpy(prevRow.data(), srcRow, rowBytes);
+        }
+
+        const int32_t oy = srcYToOut[sy];
+        if (oy >= 0 && isRelevantChannel(c)) {
+          uint8_t *dstRow = pixels + static_cast<size_t>(oy) * stride;
+          WriteChannelToBgraRow(dstRow, srcXForOut, srcRow, header.depth,
+                                header.colorMode, c);
+        }
       }
     }
   }
@@ -9617,7 +9914,22 @@ static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
 
   std::wstring details =
       (header.version == 2) ? L"PSB v2 Composite" : L"PSD Composite";
-  details += (header.compression == 0) ? L" Raw" : L" RLE";
+  switch (header.compression) {
+  case 0:
+    details += L" Raw";
+    break;
+  case 1:
+    details += L" RLE";
+    break;
+  case 2:
+    details += L" ZIP";
+    break;
+  case 3:
+    details += L" ZIP+Pred";
+    break;
+  default:
+    break;
+  }
   if (header.depth == 16)
     details += L" 16bpc";
   else if (header.depth == 32)
@@ -10822,9 +11134,9 @@ HRESULT CImageLoader::GetImageInfoFast(LPCWSTR filePath, ImageInfo *pInfo) {
   }
 
   // --- [v9.9] PSD/PSB (Photoshop) ---
-  // Signature: "8BPS", Version: 1=PSD, 2=PSB
+  // Signature: "8BPS" (PSD) / "8BPB" (PSB), Version: 1=PSD, 2=PSB
   if (size >= 26 && data[0] == '8' && data[1] == 'B' && data[2] == 'P' &&
-      data[3] == 'S') {
+      (data[3] == 'S' || data[3] == 'B')) {
     const uint16_t version = (static_cast<uint16_t>(data[4]) << 8) | data[5];
     if (version == 1 || version == 2) {
       // Keep format as PSD for existing dispatch thresholds.
@@ -16844,9 +17156,9 @@ HRESULT CImageLoader::LoadToFrame(
 
       if (resizedPixels) {
         // Perform Resize
-        ImageLoaderSimd::ResizeBilinear(res.pixels, res.width, res.height,
-                                        res.stride, resizedPixels, finalW,
-                                        finalH, finalStride);
+        ImageLoaderSimd::ResizeAreaAverageStreaming(
+            res.pixels, res.width, res.height, res.stride, resizedPixels, finalW,
+            finalH, finalStride);
 
         // Free the original huge buffer
         if (arena && arena->Owns(res.pixels)) {
@@ -17560,8 +17872,9 @@ HRESULT CImageLoader::LoadToFrame(
         }
       }
     } else {
-      ImageLoaderSimd::ResizeBilinear(wicData, wicWidth, wicHeight, wicStride,
-                                      pixels, finalW, finalH, outStride);
+      ImageLoaderSimd::ResizeAreaAverageStreaming(
+          wicData, wicWidth, wicHeight, wicStride, pixels, finalW, finalH,
+          outStride);
     }
   } else {
     // Copy row by row (handles stride mismatch)

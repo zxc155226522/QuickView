@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "ThumbnailManager.h"
+#include "QvNavDiag.h"
 #include <algorithm>
 #include <cwctype>
 #include "FileNavigator.h"
@@ -198,7 +199,16 @@ void ThumbnailManager::WorkerLoopFast() {
         int targetSize = 300; 
         CImageLoader::ThumbData data;
         const bool wantTrans = QuickView::WantsTransparentBackground(task.path);
+        const double dbgThumbT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
         HRESULT hr = m_pLoader->LoadThumbnail(task.path.c_str(), targetSize, &data, true, wantTrans);
+        if (QvNavDiag::On()) {
+            const double dbgThumbMs = QvNavDiag::Ms() - dbgThumbT0;
+            if (dbgThumbMs >= 200.0) {
+                QvNavDiag::LogW(L"THUMB %.1fms lane=%hs hr=0x%08X valid=%d %ls",
+                                dbgThumbMs, task.isFastLane ? "fast" : "slow",
+                                (unsigned)hr, data.isValid ? 1 : 0, task.path.c_str());
+            }
+        }
         if (FAILED(hr) || !data.isValid) {
             data.isValid = true; 
             data.isFailed = true;
@@ -268,7 +278,16 @@ void ThumbnailManager::WorkerLoopSlow() {
         int targetSize = 300; 
         CImageLoader::ThumbData data;
         const bool wantTrans = QuickView::WantsTransparentBackground(task.path);
+        const double dbgThumbT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
         HRESULT hr = m_pLoader->LoadThumbnail(task.path.c_str(), targetSize, &data, true, wantTrans);
+        if (QvNavDiag::On()) {
+            const double dbgThumbMs = QvNavDiag::Ms() - dbgThumbT0;
+            if (dbgThumbMs >= 200.0) {
+                QvNavDiag::LogW(L"THUMB %.1fms lane=%hs hr=0x%08X valid=%d %ls",
+                                dbgThumbMs, task.isFastLane ? "fast" : "slow",
+                                (unsigned)hr, data.isValid ? 1 : 0, task.path.c_str());
+            }
+        }
         if (FAILED(hr) || !data.isValid) {
             data.isValid = true; 
             data.isFailed = true;

@@ -42,6 +42,7 @@ struct __clangd_preamble_stop_struct {};
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <thread>
 #include <DirectXPackedVector.h>
 
 // Locally enable peak optimization and Fast Math
@@ -1718,6 +1719,99 @@ void ResizeAreaAverage(const uint8_t* src, int srcW, int srcH, int srcStride,
             dstRow[x * 4 + 3] = static_cast<uint8_t>(std::clamp((sumA + half) / invSum, 0, 255));
         }
     }
+}
+
+// Same filter as ResizeAreaAverage, but split by output rows so the extra
+// memory is O(dstW) instead of dstW*srcH*sizeof(int32_t) — the latter needs
+// ~4.8 GB for a 30000x20000 source at LOD1 and simply fails to allocate.
+// Each output band is read once, so the source is streamed exactly once too.
+void ResizeAreaAverageStreaming(const uint8_t* src, int srcW, int srcH, int srcStride,
+                                uint8_t* dst, int dstW, int dstH, int dstStride) {
+    if (!src || !dst || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) return;
+    if (srcStride == 0) srcStride = srcW * 4;
+    if (dstStride == 0) dstStride = dstW * 4;
+
+    // Area averaging an upscale gives a soft, undersampled result; bilinear is
+    // the better filter there.
+    if (dstW >= srcW && dstH >= srcH) {
+        ResizeBilinear(src, srcW, srcH, srcStride, dst, dstW, dstH, dstStride);
+        return;
+    }
+
+    std::vector<AreaFilterSpan> xSpans, ySpans;
+    BuildAreaAverageWeights(srcW, dstW, xSpans);
+    BuildAreaAverageWeights(srcH, dstH, ySpans);
+
+    const int64_t srcPixels = static_cast<int64_t>(srcW) * srcH;
+
+    auto ProcessRows = [&](int yBegin, int yEnd) {
+        // int64: raw weighted sums reach 255*4096*spanCount per channel, which
+        // overflows int32 once a single output pixel covers >2000 source px.
+        std::vector<int64_t> vAcc(static_cast<size_t>(dstW) * 4);
+
+        for (int y = yBegin; y < yEnd; ++y) {
+            const AreaFilterSpan& ySpan = ySpans[y];
+            std::memset(vAcc.data(), 0, vAcc.size() * sizeof(int64_t));
+
+            for (int k = 0; k < ySpan.srcCount; ++k) {
+                const int srcY = ySpan.srcStart + k;
+                const uint8_t* srcRow = src + static_cast<size_t>(srcY) * srcStride;
+                const int64_t rowW = ySpan.weights[k];
+
+                for (int x = 0; x < dstW; ++x) {
+                    const AreaFilterSpan& xSpan = xSpans[x];
+                    const uint8_t* p = srcRow + static_cast<size_t>(xSpan.srcStart) * 4;
+                    int64_t sumB = 0, sumG = 0, sumR = 0, sumA = 0;
+                    for (int i = 0; i < xSpan.srcCount; ++i) {
+                        const int64_t w = xSpan.weights[i];
+                        sumB += p[i * 4 + 0] * w;
+                        sumG += p[i * 4 + 1] * w;
+                        sumR += p[i * 4 + 2] * w;
+                        sumA += p[i * 4 + 3] * w;
+                    }
+                    vAcc[x * 4 + 0] += sumB * rowW;
+                    vAcc[x * 4 + 1] += sumG * rowW;
+                    vAcc[x * 4 + 2] += sumR * rowW;
+                    vAcc[x * 4 + 3] += sumA * rowW;
+                }
+            }
+
+            uint8_t* dstRow = dst + static_cast<size_t>(y) * dstStride;
+            for (int x = 0; x < dstW; ++x) {
+                const int64_t denom = static_cast<int64_t>(xSpans[x].weightSum) * ySpan.weightSum;
+                const int64_t half = denom / 2;
+                for (int c = 0; c < 4; ++c) {
+                    const int64_t v = (vAcc[x * 4 + c] + half) / denom;
+                    dstRow[x * 4 + c] = static_cast<uint8_t>(std::clamp<int64_t>(v, 0, 255));
+                }
+            }
+        }
+    };
+
+    // This target is built without -fopenmp, so an omp pragma here would run
+    // serially; the whole-source read is bandwidth-bound and worth sharding.
+    int bands = 1;
+    if (srcPixels >= (4 << 20)) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        bands = static_cast<int>((hw + 1) / 2);
+        if (bands < 2)
+            bands = 2;
+        if (bands > 8)
+            bands = 8;
+        if (bands > dstH)
+            bands = dstH;
+    }
+
+    const int perBand = (bands > 0) ? dstH / bands : dstH;
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(bands) - 1);
+    for (int b = 0; b + 1 < bands; ++b) {
+        const int yBegin = b * perBand;
+        workers.emplace_back(ProcessRows, yBegin, yBegin + perBand);
+    }
+    ProcessRows((bands - 1) * perBand, dstH);
+    for (auto& t : workers)
+        t.join();
 }
 
 void SharpenThumbnail(uint8_t* data, int width, int height, int stride, float amount) {

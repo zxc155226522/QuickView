@@ -1,5 +1,146 @@
 # Changelog
 
+## [6.30.24] - 修胶卷缩略图去重失效：每帧重复排队同一张图，翻页像整窗冻住
+**Release Date**: 2026-10-14
+
+### 🔧 Fix
+- **`ImageListThumbnailPanel::EnqueueThumb` 的去重集合从来没生效过**。原顺序是
+  `m_thumbQueue.push(std::move(job));` 再 `m_thumbPending.insert(job.path);` —— `job` 已被 move 走，
+  `job.path` 是空串，于是 pending 集合里永远只有 `L""` 这一个键，真实路径一个都没登记。
+  `count(job.path)` 恒为 0 ⇒ 只要某个格子还没出图，**每个重绘帧都把它重新塞回队列一次**。
+  - 后果：队列被同一批图的重复解码任务占满（实测单张图排队 **5150 次**、队列深度 **54429**），
+    4 个 worker 全在重复解码；后面的格子要等前面几百个重复任务跑完才轮得到 ——
+    一个 300px 的格子实测等 **28 秒**才出图，期间底部胶卷整排空白（用户截图里 IMG_0008 之后全白）。
+  - 同时 `OnIsLoading()` 因"可见格既无缓存又未排队"长期为真，主线程满帧率重绘 +
+    `WM_IMAGE_THUMB_READY` 洪泛（实测 15 秒内 **13657** 批 `ProcessAsyncResults`），
+    表现为"整个窗口冻住、好像一直等画廊加载缩略图"。
+  - 修复：先用路径登记再移动入队（两行调换）。
+- **pending 的释放时机从 worker 挪到 UI 消费点**。原来 worker 解码完立刻
+  `m_thumbPending.erase(result.path)`，而结果此刻还没写进缓存，"已解码待消费"这段窗口照样会被
+  重复排队。现在改为 `ProcessAsyncResults` 取到结果时（含丢弃/建图失败的分支）才放开该路径，
+  每个路径在"排队 + 在途 + 待消费"全程只占一个队列名额。
+
+### 📊 实测（`E:\qv_nav_repro`，150 个本地 jpg/png，混合 0.09–5.5MB；`QV_NAV_DEBUG=1` → `E:\qv_nav_diag.log`）
+| 指标（打开文件夹后静置 15 秒） | 修复前 | 修复后 |
+| --- | --- | --- |
+| 探针日志行数 | 2289 | 28 |
+| 单格排队次数 | 5150（队列深度 54429） | ≤1 |
+| 单格重复解码 ≥200ms 的张数 | 846（全是同一个 `IMG_0004.png`） | 0 |
+| `ProcessAsyncResults` 批次 | 13657 | 5 |
+| 可见格缓存填充 | 28 秒后才填到第 6 格 | 约 1 秒填到 11/12 格 |
+- 连按 12 次右方向键（700ms 间隔，`SendInput` 真实按键）：`NAV Next` 选文件 **0.0ms**，
+  `LoadImageAsync` 全程 **8.8–14.2ms**（含 Phase1 占位图的 Shell 缓存查询 5–11ms），
+  整段翻页期间 UI 线程最重的两条 HANG 只有 **45.1ms / 59.5ms**（`WM_ENGINE_EVENT`），
+  未再出现修复前那种一次按键 **2725–3064ms** 的整窗卡死。
+- 探针本身按环境变量门控（与 `QV_TIME_CDR`、`QV_PSD_DEBUG` 同风格），不设 `QV_NAV_DEBUG` 时零输出。
+
+### 🧪 新增探针与工具
+- `QuickView/QvNavDiag.h`：环境变量门控的文件日志 + QPC 计时 + `WndProc` 包装层
+  （`main.cpp` 原 `WndProc` 改名 `WndProcInner`，包装层单条消息 ≥40ms 打 `HANG <ms> <消息名>`），
+  消息号→名字表覆盖 `WM_ENGINE_EVENT`/`WM_IMAGE_THUMB_READY`/`WM_NAVIGATOR_DIR_CHANGED` 等自定义消息。
+- `StartNavigation` 五段计时（挂起缩略图 / Titan 判定 / Phase1 占位图 / 光标 / 派发解码）、
+  `Navigate()` 选文件与跨夹 `Initialize` 计时、胶卷面板列表重建/重排定位/结果消费计时、
+  两条缩略图 lane（filmstrip、gallery fast/slow）单张 ≥200ms 记录。
+- `tools/nav_ui_probe.ps1`（外部观察：标题切换 + `SendMessageTimeout` 延迟 + 每线程 CPU）、
+  `tools/qv_press_right.ps1`（`SendInput` 扩展方向键驱动翻页；`PostMessage WM_KEYDOWN` 在本机不触发翻页，
+  `keybd_event` 带 scan=0x4D 会被派生成 `'O'` 而弹出"打开"模态框，测出过 7.7 秒假 HANG）、
+  `tools/run_qv_nav_probe.ps1`（带 `QV_NAV_DEBUG=1` 启动）、`tools/enum_qv_windows.ps1`。
+
+### ⚠️ 诚实说明
+- 复现夹是我用本机 `Pictures` 里的图复制成的 150 张本地 jpg/png，**不是你实际卡住的那个夹子**；
+  重复排队这个缺陷与目录内容无关（任何 >1 张图的胶卷都会中招），但"卡多久"取决于单张解码耗时，
+  你机器上若更慢，收益只会更大。
+- 顺带量到但**本次没改**：启动后 1 秒的一次性注册表自愈定时器（`TIMER_ID_REGISTRY_CHECK`=993）
+  实测在 UI 线程上跑 **2803ms**，表现为"刚打开窗口时先顿一下"，与翻页无关。
+- 胶卷面板 `GetItemBitmap()` 会从缓存里把位图指针摘走（`it->second = nullptr`），目前全项目无人调用，
+  属于死代码；将来若有人接上，格子会永久空白且不再重试，需要留意。
+
+## [6.30.23] - PSD/PSB 缩略图补齐 ZIP 合成解码，并放行 8BPB（PSB）签名
+**Release Date**: 2026-10-09
+
+### 🔧 Fix
+- **ZIP / ZIP+prediction 压缩的 PSD 合成图不再只能拿内嵌预览**。6.30.22 的 `PsdComposite` 只支持 compression 0(Raw)/1(RLE)，ZIP 系（2/3）直接 `E_NOTIMPL` 落回那张 64~128px 的预览，所以看着糊。
+  - 新增 `ZipRowReader`：按行 inflate，≤1MB 分块从内存映射视图喂 `next_in`；`Z_STREAM_END` 且还有行没解时调 `inflateReset()`（保留 `next_in/avail_in`），所以"每行一条独立 zlib 流"和"整段一条连续流靠行长度表切片"两种成帧走同一份代码；首次失败一次性回退到 raw deflate（`inflateInit2(&zs,-15)`）重试。
+  - 新增 `UnfilterPredictionRow`：compression 3 的 PNG 预测 filter 0/1/2/3/4（None/Sub/Up/Average/Paeth，8bit 下 bpp=1）。
+  - 解码仍在 `PsdComposite::Load` 里按 `targetWidth/Height` 做跳行缩放，只写目标行，不解整画布。
+  - 预算闸 `kZipScaledPixelBudget = 60MP`：ZIP 没有随机访问，缩放请求也得把每一行 inflate 完，实测约 **4ms/百万像素**，超过 60MP 的缩略图请求改走内嵌预览；主画面（`target=0`）不设闸。
+- **`.psb` 大文档格式此前根本没被认出来**（顺带发现的真 bug）。`PsdComposite::ParseHeader`、`PopulateHdrInfoFromPsdHeader`、`GetImageInfoFast`、`DetectFormatFromContent`、`PreviewExtractor::ExtractFromPSD` 五处签名判断都只比 `"8BPS"`，而 PSB 的文件签名是 **`8BPB`**（version 字段才是 2）。也就是说代码里写好的 v2 分支（层与蒙版段 8 字节长度、行长度表 4 字节）对真实 PSB 永远进不去。
+  - 修复：统一放行 `8BP`+(`S`|`B`)，格式表补 `sig_psb` 一条，仍映射为 `L"PSD"` 派发。
+  - A/B 实测（同一份代码只把签名改回"只认 8BPS"再编一版）：六个 `.psb` 样本 300/128 档全部 **NOOUT（一张缩略图都出不来）**；放行后 300/256/128 = **300×225 / 256×192 / 128×96**，与同名 `.psd` 样本逐指标一致。
+- **`LoadToMemory` 里第二次 `PsdComposite` 调用没传 target**（PSB/后备分支），缩略图请求会解整张画布进 WIC 位图：42MP ZIP PSD 出一张 300px 的格子要 **168MB**、64MP 要 256MB。补 `decodeCtx.targetWidth/targetHeight`，三处调用点现在都带 `target=300x300`（`QV_PSD_DEBUG=1` 可看）。
+- **超预算的大 PSD 不再"干脆没缩略图"**：`kPsdScaledOverBudget`（`FACILITY_ITF 0x421`）派发层据此跳过 Stb 全画布回退（Stb 没有缩放路径，inflate 完还是拿不到）；最后一级预览放宽为"非空 JPEG 即可"，因为 `ExtractedData::IsValid()` 的 `size > 512` 会把 Photoshop 给超大文档写的那张 64×48（约 370 字节）预览丢掉。
+
+### 📊 实测（`QuickView.exe --thumbnail --input … --size …`，同一构建）
+- 清晰度（`tools/psd_thumb_metric.py`，8px 周期条纹块的 Michelsen 对比度；PIL BOX 参考 300 档=1.000、128 档=0.333）：`raw / rle / ziprows / zipcont / predrows / predcont` 六个 PSD 与六个同名 PSB 全部 **300: 300×225 stripeC=0.796 / 256: 256×192 stripeC=1.0 / 128: 128×96 stripeC=0.281** —— ZIP 样本修复前是 64×48、stripeC=0.304。
+- 耗时（`tools/psd_thumb_time.py`，300/256/128 三档取最大波动）：800×600 各压缩 **21–26ms**（与 raw/rle 同档，未变慢）；18MP **97–99ms**；36MP **172–173ms**；42MP **194–197ms** ⇒ 约 4ms/MP；>60MP 走预览 **24–28ms**（连跑 5 次一致；首次 631/716ms 是冷启动离群值）。
+- 全图一致性：`--export-png _samples/psd_tests/psd_predcont_psb.psb` → 800×600，与 `reference.png` 逐像素 **maxdiff=0 / meanabs=0.000**。
+- 非 PSD 回归未受影响：`TIFFTEST.tif` 58×300、`JXG71649烫画打版(1).cdr` 与 `jtn_thumb_probe.cdr` 256×256、`colors.psd` 48×48、`seine.psd` 320×240，单次 28–61ms。
+
+### 🧪 测试样本与工具
+- `tools/make_psd_test.py` 新增 `PSD_FORMAT=psb`（写 8BPB/version2/8 字节层段/4 字节行长度表）、`PSD_PREVIEW=WxH`、`PSD_PREVIEW_Q`，尺寸参数化到 42/64/68MP；`tools/psb_thumb_check.py`、`tools/qv_thumb_regression.py`、`tools/qv_thumb_repeat.py` 为本次新增。
+- `QV_PSD_DEBUG=1` 输出 `[psd] comp/canvas/depth/mode/target`、`[psd] over budget …`、`[thumb] hr/尺寸/loader`（与 `QV_TIME_CDR` 同样的环境变量门控风格，默认无输出）。
+
+### ⚠️ 诚实说明
+- ZIP / ZIP+prediction / PSB 的样本全是 `make_psd_test.py` 合成的，手上没有真实 Photoshop 存的 ZIP PSD 或 PSB（库里的 `colors.psd` 是 32bit、`seine.psd` 是 16bit，都不是 ZIP）。两种成帧、五种 filter 都按文档实现并互相验证过，但真实文件若带图层/蒙版段落、白底切片之类的额外数据，仍需拿真机样本复核。
+- 128 档仍有锯齿：缩放合成用的是最近邻跳采（stripeC 0.281 vs 面积平均参考 0.333）。改成面积平均会同时改到主画面的合成解码，本次没动。
+- CMYK(mode 4) 与 32bit 合成仍然 `E_NOTIMPL`，这类文件照旧只能拿内嵌预览。
+- `ExtractFromPSD` 依旧只取第一张 1036/1033 的 JPEG 预览，未处理 format==2 的裸 RGB 预览和 1026/1027/1037 资源。
+
+## [6.30.22] - PSD 缩略图发糊消除：内嵌预览不再按 1/8 塌缩，小预览让位给合成图缩放解码
+**Release Date**: 2026-10-08
+
+### 🔧 Fix
+- **PSD/PSB 缩略图在小内嵌预览的文件上糊成一团**。
+  - 现象：`--thumbnail --size 300` 对 200×200、内嵌 48×48 预览的 colors.psd 输出 **6×6 像素**（BMP 198 字节），128 档位同样 6×6；缩略面板 300px 格子里等于是把 6 个像素拉满整格。
+  - 为什么：两层叠加。① `LoadThumbJPEGFromMemory` 找"最小的 ≥target 的 DCT 缩放因子"，找不到时**强制 1/8**（注释写的是"to minimize decode time"）——只要 target > 2×预览最长边就命中，48px 预览→6px、128px 预览→16px。② `LoadThumbnail` 里 PSD 分支调 `tryEmbeddedPreview` 没传 `enforceMinSize`（TIFF 分支 6.30 已加过同一道闸），所以哪怕预览只有 48px 也直接返回，永远不会走合成图解码。
+  - 修复：① 该分支改为按 **1/1（预览原始尺寸）**解码，交给渲染层拉伸。这条分支只在 `2×maxDim < target` 时进入，所以解码尺寸天然 ≤target/2（300 档 ≤150px），多解的那点像素是微秒级。② PSD/PSB 传入 `enforceMinSize=true`：预览短于 `min(target,256)` 时落到统一派发，`PsdComposite` 带 `targetWidth/Height` 做**按行跳采的缩放解码**（raw/RLE 的行长度表可 seek，非目标行不解码），拿到的就是真像素；若合成图层不被支持（ZIP 压缩、CMYK、16bit 以上）`PsdComposite` 直接 `E_NOTIMPL`，统一分支内部仍会按原始尺寸重试内嵌预览——不会出现"干脆没缩略图"的回退。
+  - 实测（同一构建，`QuickView.exe --thumbnail --input … --size …` 输出 BMP 头）：colors.psd 6×6 → **48×48**（300/256/128 三档一致，3 次调用共 0.71s）；seine.psd（256×192 预览）保持 320×240 / 256×192 / 128×96 不变；回归样本 TIFFTEST.tif 58×300、两张 CDR 256×256 未受影响，单次 0.06–0.12s。
+  - 已知仍受限于源头：Photoshop 的缩略图尺寸是保存时定死的，ZIP/CMYK/32bit 合成的 PSD 只能拿到那张预览，本次改完最多是"按原始尺寸给满"，不是重新清晰。要再上一层得给 `PsdComposite` 补 ZIP(inflate) 与 CMYK 通道合成。
+  - 顺带留了 `tools/psd_thumb_probe.py`：打印 PSD 画布尺寸与 1036/1033 资源里的预览格式和长宽，判断"糊是源头小还是解码塌"用它一眼就分得清。
+
+## [6.30.21] - 透明底超大图放大后笔画"发光"消除：瓦片铺满视口即隐藏底图层
+**Release Date**: 2026-09-25
+
+### 🔧 Fix
+- **透明底工艺图（CMYK+alpha TIF）放大后中文笔画带白色光晕**。
+  - 现象：5765×30012 名片 TIF 放大到 6-15%，高清笔画外围有一圈 10-20px 的柔和白光；源文件 alpha 是二值的（全图只有 0/255），Python 按 1/8 面积平均复现则完全清晰 → 光晕不是内容自带，是渲染叠出来的。
+  - 为什么：Titan 双层结构里 `baseVisual`（屏幕尺寸底图，被 LINEAR 拉回全幅）永远画在所有 LOD 瓦片下面。不透明照片无所谓（瓦片不透明直接盖住），但透明底图的瓦片背景也是透明的，premultiplied 叠加时底图里被拉伸糊开的笔画就从瓦片透明处透出来——锐利笔画 = 瓦片层，光晕 = 底下那张糊的。
+  - 修复：`TileManager::ViewportFullyCovered()`（当前 LOD 覆盖上次调度视口的每一块都已 Ready 才算覆盖）+ `CompositionEngine::SetBaseVisible()`（经 `IDCompositionVisual3::SetOpacity` 控底图层，与交叉淡入用的层视觉不冲突）。`OnPaint` 里 `UpdateVirtualTiles` 之后按 `hrTile != S_FALSE && covered` 决定隐藏/恢复底图。瓦片未齐（放大动画中、快速平移、lod 未建）时底图照常显示，不会出现空洞。
+  - 实测（当前构建 + PrintWindow 抓屏）：同一文件 12% 缩放，修复前笔画边缘 38→255 过渡 ~20px，修复后 ~2px；6% 整屏中文书法字全部锐利，无光晕。
+
+## [6.30.20] - 超大图放大后瓦片不再"缺席"，重入/保留缩放场景不再发虚
+**Release Date**: 2026-09-25
+
+### 🔧 Fix
+- **超大图（Titan）放大发虚的第二根源：瓦片管线从未按"当前缩放"调度**。6.30.19 修好了整张查看（底图降采样），本版修放大链路。
+  - 现象：打开 5765×30012 CMYK TIF 后放大，或浏览到别的文件再切回来（保留缩放），画面一直停留在被拉伸的低清底图上（放大字有辉光、发虚），高清瓦片永远不出现。
+  - 为什么：Titan 图像可以**仅靠 DComp 提交完整上屏**（底图渲染、窗口同步、缩放变换都不经过 WM_PAINT），而瓦片调度（`TileManager::Update`）只在 `OnPaint` 里评估。凡是"最终缩放没有伴随一次 Image 层绘制"的场景——保留缩放重入、软刷新、窗口尺寸不变的同步——TileGate 就一次都不跑，瓦片自然一张都不到。SVG/矢量路径在加载完成后早已强制 `InvalidateRect`，位图 Titan 路径缺同样的动作。
+  - 修复 1（`main.cpp`）：加载完成（`g_isLoading` 清零）后强制 `RequestRepaint(PaintLayer::Image)`，保证 TileGate 至少按最终缩放评估一次；此后瓦片就绪 → `Main_TileReady` → 再次重绘，管线自续。
+  - 修复 2（`ZoomAnimation.cpp`）：滚轮平滑缩放动画（16ms 定时器只推 DComp 变换、全程零重绘）在**结束**与**中止**两个出口各补一次 `RequestRepaint(Image)`，动画停下时最终缩放必然进入瓦片管线。
+  - 逐级验证（插桩 + 截图）：5765×30012 未压缩 CMYK TIF，缩放 0.038→LOD4（4 块）、0.073→LOD3（6 块）、0.143→LOD2（12 块）全部构建并在 50-70ms 内上传上屏，对应档位截图文字锐利；底图/LOD 视觉的 DComp LINEAR 插值未改。
+- **遗留观察（本机复现环境受限，未定性）**：连续缩放交互中偶发 UI 线程停止绘制（自写全量转储显示全部线程空闲等待、无死锁栈），伴随个别边界瓦片停留 missing 状态；与远程桌面虚拟显示适配器环境相关性强。已注册 WER LocalDumps（QuickView.exe → C:\qvdiag\dumps），下次复现可直接取栈。
+
+## [6.30.19] - 超大图底图降采样改为面积平均，TIFF 整张查看不再发糊
+**Release Date**: 2026-09-24
+
+### 🔧 Fix
+- **超大图（>8192px，主要是 TIF）整张查看时糊**：底图与 LOD 的软件降采样从双线性换成真面积平均。
+  - 为什么糊：糊是**解码时**烙进去的，不是渲染时。Titan 底图只解到屏幕尺寸，全分辨率→屏幕尺寸这一步用双线性，每个输出像素只读 4 个源像素，倍率 15:1 时其余 ~99% 的像素直接被丢掉，细线和小字整条消失；而 `TileManager.cpp:130` 在 `absoluteZoom <= basePreviewRatio` 时根本不调度高清瓦片，所以这块软底图就是最终画面，缩放也救不回来。
+  - 新增 `ImageLoaderSimd::ResizeAreaAverageStreaming`：按输出行分带的面积平均。不直接用现成的 `ResizeAreaAverage`，因为它要 `dstW*4*srcH` 的 int32 中间缓冲（30000×20000 源在 LOD1 约 4.8GB，分配必然失败），本函数额外内存只有 O(dstW)；累加用 int64（单个输出像素覆盖 >2000 源像素时 int32 会溢出）；请求不是降采样时退回双线性。
+  - 并行用 `std::thread` 手动分带（最多 8 带），**不是** `#pragma omp`：本目标没有开 `-fopenmp`、产物里也没有 libomp/vcomp 符号，文件里既有的 omp pragma 实际是空转的，写上去只会静默串行。
+  - 替换 7 个调用点：`HeavyLanePool.cpp` 底图(:1315)、级联 LOD(:3235)、直降 LOD(:3246)、MasterRoute(:3346)、FullDecodeAndCacheLOD(:3483)；`ImageLoader.cpp` 统一解码后软降采样(:16847) 与 WIC 分支(:17563，JPEG 压缩的 TIF 走这里)。Titan 分档/瓦片/DComp 双层结构一律未动。
+
+### 📊 实测（把同一份算法单独编译，12000×8000 → 1920×1080，16 逻辑核）
+- **细线保真**（这就是用户看到的"糊"）：每 8px 一条 1px 黑线做 8:1 降采样 —— 双线性输出 `[255,255]`，整条线全丢；面积平均输出 `[223,223]`，线全部保留且无断裂。
+- **正确性**：奇数倍率随机图上与 double 参考框滤波逐像素比对，最大误差 **0**。
+- **耗时**：单带 234ms / 4 带 70ms / 8 带 48ms。相对原双线性（同机标量版 45ms）多出的量级在几秒级的超大图解码路径里可忽略。
+
+### ⚠️ 仍未处理
+- JPEG 压缩的 TIF 依旧过不了 `MiniTiff.cpp:401` 的 CapabilityGate，落到 WIC 兜底（本次只保证 WIC 那条分支的降采样也用面积平均）。
+- 没有接 TIF 文件自带的 sub-IFD 金字塔 / 跳条带预览路径（`MiniTiff.cpp:1108/:1287/:1562`，目前只服务缩略图），那才是省掉"先整张解码"的根本路子。
+- DComp 层的插值仍是 LINEAR，未改。
+- 真实大图上的观感与打开耗时需肉眼复核（本次只做到编译通过 + 算法级实测）。
+
 ## [6.30.18] - CAD 解析缓存改为字节预算 + LRU，内存不再无界增长
 **Release Date**: 2026-09-01
 

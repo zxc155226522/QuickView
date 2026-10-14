@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "QvDiagLog.h"
 #include "CompositionEngine.h"
 #include "EditState.h"
 #include "GalleryOverlay.h"
@@ -383,7 +384,17 @@ HRESULT CompositionEngine::UpdateVirtualTiles(QuickView::TileManager* tileManage
         
         updateCount++;
     });
-    
+
+    // [Fix] DComp 虚拟表面的内容更新必须 Commit 才会被合成器呈现。瓦片上传通常
+    // 发生在 OnPaint 里,而之后是否还有别的路径调用 Commit 完全看运气(缩放动画
+    // 会 Commit、静止时不会),导致瓦片"已构建已上传"却长时间不显示 —— 放大后
+    // 停留在被拉伸的底图上(发虚)。上传完成后就地提交,保证立即上屏。
+    if (updateCount > 0 && m_device) {
+        m_device->Commit();
+    }
+
+    if (updateCount > 0)
+        QvDiagLogf("UpdateVirtualTiles uploaded=%d deferred=%d", updateCount, (int)hasDeferredTiles);
     // [Throttle] If tiles were deferred, signal caller to request repaint
     if (hasDeferredTiles) {
         return S_FALSE; // More tiles pending, request another paint frame
@@ -846,6 +857,16 @@ HRESULT CompositionEngine::PlayPingPongCrossFade(float durationMs) {
     */
     
     return S_OK;
+}
+
+void CompositionEngine::SetBaseVisible(bool visible) {
+    float op = visible ? 1.0f : 0.0f;
+    ComPtr<IDCompositionVisual3> v3;
+    if (m_imageA.baseVisual && SUCCEEDED(m_imageA.baseVisual.As(&v3)))
+        v3->SetOpacity(op);
+    v3.Reset();
+    if (m_imageB.baseVisual && SUCCEEDED(m_imageB.baseVisual.As(&v3)))
+        v3->SetOpacity(op);
 }
 
 void CompositionEngine::SetImageInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE mode) {

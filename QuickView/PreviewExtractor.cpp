@@ -221,7 +221,10 @@ bool PreviewExtractor::ExtractFromHEIC(const uint8_t* data, size_t size, Extract
 
 bool PreviewExtractor::ExtractFromPSD(const uint8_t* data, size_t size, ExtractedData& out) {
     if (size < 26) return false;
-    if (std::memcmp(data, "8BPS", 4) != 0) return false;
+    // "8BPS" = PSD, "8BPB" = PSB (large document). The resource section layout is
+    // identical for both, so accept either signature here.
+    if (data[0] != '8' || data[1] != 'B' || data[2] != 'P' ||
+        (data[3] != 'S' && data[3] != 'B')) return false;
     
     // Header (26 bytes)
     // Channels (2 bytes), Height (4), Width (4), Depth (2), Mode (2)

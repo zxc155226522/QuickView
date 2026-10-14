@@ -111,6 +111,10 @@ public:
     // Update interpolation mode based on config and state
     void SetImageInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE mode);
 
+    // Hide the stretched base visual once tiles fully cover the viewport: on
+    // transparent artwork the blurry base bleeds through tile gaps as a glow.
+    void SetBaseVisible(bool visible);
+
     // Resize (recreates UI surfaces, NOT image surfaces)
     HRESULT Resize(UINT width, UINT height);
     

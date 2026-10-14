@@ -48,6 +48,12 @@ namespace QuickView {
         bool IsNeeded(TileKey key, uint32_t genId) const;
         bool IsVisible(TileKey key); // [Smart Pull] Checks viewport intersection
 
+        // True when tile mode is active and every tile covering the last
+        // scheduled viewport at the current LOD is Ready. Callers use this to
+        // hide the stretched base layer, whose blurred strokes otherwise bleed
+        // through transparent tiles as a glow on alpha artwork.
+        bool ViewportFullyCovered();
+
         // Stats & Logic
         uint32_t GetGenerationID() const { return m_generationId; }
         void InvalidateAll();

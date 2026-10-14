@@ -8,6 +8,7 @@
 #include "ImageViewportLayout.h"
 
 extern std::atomic<uint64_t> g_currentImageId;
+extern void RequestRepaint(QuickView::PaintLayer layer);
 extern CompositionEngine* g_compEngine;
 extern PaneContext g_panes[2];
 
@@ -174,6 +175,8 @@ bool SmoothZoomController::Tick(HWND hwnd) {
     if (!GetPaneContext(PaneSlot::Primary).resource || IsCompareModeActive() || GetPaneContext(PaneSlot::Primary).view.IsDragging || g_isInSizeMove ||
         m_context.SmoothZoom.ImageId != currentImageId || sizeChangedUnexpectedly) {
         SyncToLogical(winW, winH, false);
+        // [Fix] 中止时 view.Zoom 可能已变化,同样强制瓦片管线重估。
+        RequestRepaint(QuickView::PaintLayer::Image);
         extern void SyncDCompState(HWND hwnd, float winW, float winH, bool animate = false);
         SyncDCompState(hwnd, winW, winH);
         g_compEngine->Commit();
@@ -247,6 +250,9 @@ bool SmoothZoomController::Tick(HWND hwnd) {
         GetPaneContext(PaneSlot::Primary).view.PanY = m_context.SmoothZoom.CurrentPanY;
         g_programmaticResize = false;
         m_context.SmoothZoom.Active = false;
+        // [Fix] 动画只推 DComp 变换、从不触发 WM_PAINT;结束时强制一次 Image 层重绘,
+        // 让 OnPaint 里的瓦片管线按最终缩放重新调度(否则放大后停留在低清内容上)。
+        RequestRepaint(QuickView::PaintLayer::Image);
     }
 
     extern void SyncDCompState(HWND hwnd, float winW, float winH, bool animate = false);

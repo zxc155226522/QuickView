@@ -1312,8 +1312,9 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                             uint8_t* dstBuf = (uint8_t*)_aligned_malloc(dstSize, 32);
                             
                             if (dstBuf) {
-                                ImageLoaderSimd::ResizeBilinear(masterView, mW, mH, mS,
-                                                          dstBuf, targetW, targetH, (int)dstStride);
+                                ImageLoaderSimd::ResizeAreaAverageStreaming(
+                                    masterView, mW, mH, mS,
+                                    dstBuf, targetW, targetH, (int)dstStride);
                                 
                                 rawFrame.pixels = dstBuf;
                                 rawFrame.width = targetW;
@@ -3232,7 +3233,7 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                     // when available — pixel count is 1/4 of master, massive speedup.
                     if (cascadeSource.pixels && cascadeSource.lod == lod - 1
                         && cascadeSource.width > 0 && cascadeSource.height > 0) {
-                        ImageLoaderSimd::ResizeBilinear(
+                        ImageLoaderSimd::ResizeAreaAverageStreaming(
                             cascadeSource.pixels.get(), cascadeSource.width, cascadeSource.height,
                             cascadeSource.stride, dstBuf, targetW, targetH, (int)dstStride);
                         QV_LOG("P15_MasterRoute",
@@ -3243,8 +3244,9 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                             TraceLoggingInt32(targetH, "DstH"),
                             TraceLoggingInt32(lod, "LOD"));
                     } else {
-                        ImageLoaderSimd::ResizeBilinear(masterPixelsView, masterW, masterH,
-                                                  masterStride, dstBuf, targetW, targetH, (int)dstStride);
+                        ImageLoaderSimd::ResizeAreaAverageStreaming(
+                            masterPixelsView, masterW, masterH,
+                            masterStride, dstBuf, targetW, targetH, (int)dstStride);
                         QV_LOG("P15_MasterRoute",
                             TraceLoggingString("InstantDownscale", "Action"),
                             TraceLoggingInt32(targetW, "Width"),
@@ -3343,8 +3345,9 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                     
                     if (dstBuf) {
                         if (lod > 0) {
-                            ImageLoaderSimd::ResizeBilinear(masterView, mW, mH, mS,
-                                                      dstBuf, targetW, targetH, (int)dstStride);
+                            ImageLoaderSimd::ResizeAreaAverageStreaming(
+                                masterView, mW, mH, mS,
+                                dstBuf, targetW, targetH, (int)dstStride);
                         } else {
                             for (int y = 0; y < targetH; ++y) {
                                 memcpy(dstBuf + (size_t)y * dstStride,
@@ -3480,8 +3483,9 @@ HRESULT HeavyLanePool::FullDecodeAndCacheLOD(Worker& worker, const JobInfo& job,
                         if (!dstBuf) {
                             hr = E_OUTOFMEMORY;
                         } else {
-                            ImageLoaderSimd::ResizeBilinear(frameSharedPtr.get(), fullFrame.width, fullFrame.height,
-                                                      fullFrame.stride, dstBuf, targetW, targetH, (int)dstStride);
+                            ImageLoaderSimd::ResizeAreaAverageStreaming(
+                                frameSharedPtr.get(), fullFrame.width, fullFrame.height,
+                                fullFrame.stride, dstBuf, targetW, targetH, (int)dstStride);
                             
                             fullFrame.pixels = dstBuf;
                             fullFrame.width = targetW;

@@ -3,6 +3,7 @@
 #include "FileNavigator.h"
 #include "ImageLoader.h"
 #include "FormatIcons.h"
+#include "QvNavDiag.h"
 
 #include <algorithm>
 #include <cmath>
@@ -37,6 +38,7 @@ void ImageListThumbnailPanel::InitializeEx(HWND hwnd) {
 }
 
 void ImageListThumbnailPanel::ShowImageThumbnails(FileNavigator* nav, int currentIndex, uint32_t totalFiles) {
+    const double dbgFnT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
     if (!nav || totalFiles == 0) {
         OnDocumentClosed();
         return;
@@ -58,13 +60,20 @@ void ImageListThumbnailPanel::ShowImageThumbnails(FileNavigator* nav, int curren
     // [防反复重载] 先取新路径列表;与现有列表完全一致时(渐进扫描重复快照、
     // 主图加载完成回调等)只更新定位,缓存与队列原样保留,避免整条重载
     std::vector<std::wstring> newPaths(totalFiles);
+    const double dbgPathT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
     for (uint32_t i = 0; i < totalFiles; ++i) {
         newPaths[i] = nav->GetFile((int)i);
     }
+    const double dbgBuildMs = QvNavDiag::On() ? QvNavDiag::Ms() - dbgPathT0 : 0.0;
     if (newPaths.size() == m_imagePaths.size() &&
         std::equal(newPaths.begin(), newPaths.end(), m_imagePaths.begin())) {
+        const double dbgReT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
         ScrollToCurrentPage(true);
         ReorderThumbQueueByDistance();
+        if (QvNavDiag::On()) {
+            QvNavDiag::LogW(L"PANEL 胶卷列表未变: 取路径 %.1fms + 重排定位 %.1fms (N=%u)",
+                            dbgBuildMs, QvNavDiag::Ms() - dbgReT0, totalFiles);
+        }
         return;
     }
 
@@ -132,9 +141,22 @@ void ImageListThumbnailPanel::ShowImageThumbnails(FileNavigator* nav, int curren
     // Always re-center on the newly opened file, even if the panel was already
     // visible (opening another image in the same/another folder).
     ScrollToCurrentPage(true);
+    if (QvNavDiag::On()) {
+        size_t queued = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_thumbQueueMutex);
+            queued = m_thumbQueue.size();
+        }
+        QvNavDiag::LogW(L"PANEL 胶卷列表重建 %.1fms (N=%u 取路径 %.1fms 排队中=%zu)",
+                        QvNavDiag::Ms() - dbgFnT0, totalFiles, dbgBuildMs, queued);
+    }
 }
 
 void ImageListThumbnailPanel::OnDocumentClosed() {
+    if (QvNavDiag::On()) {
+        QvNavDiag::LogW(L"PANEL 胶卷 OnDocumentClosed paths=%zu cache=%zu",
+                        m_imagePaths.size(), m_imageThumbCache.size());
+    }
     m_visible = false;
     m_isImageMode = false;
     m_totalPages = 0;
@@ -170,6 +192,10 @@ void ImageListThumbnailPanel::SetCurrentImageIndex(int index) {
 }
 
 void ImageListThumbnailPanel::OnDeviceResourcesDiscarded() {
+    if (QvNavDiag::On()) {
+        QvNavDiag::LogW(L"PANEL 胶卷 RT失效清理 cache=%zu paths=%zu",
+                        m_imageThumbCache.size(), m_imagePaths.size());
+    }
     // RT changed — all D2D bitmaps in cache are invalid
     for (auto& pair : m_imageThumbCache) { if (pair.second) { pair.second->Release(); pair.second = nullptr; } }
 }
@@ -395,6 +421,10 @@ void ImageListThumbnailPanel::OnUpdateThumbnailRequests() {
             for (auto it = m_imageThumbCache.begin(); it != m_imageThumbCache.end(); ) {
                 int dist = std::abs(static_cast<int>(it->first) - center);
                 if (dist > 30) {
+                    if (QvNavDiag::On()) {
+                        QvNavDiag::LogW(L"PANEL 胶卷清缓存 idx=%u center=%d size=%zu",
+                                        it->first, center, m_imageThumbCache.size());
+                    }
                     if (it->second) it->second->Release();
                     m_imageThumbBg.erase(it->first);
                     it = m_imageThumbCache.erase(it);
@@ -404,6 +434,14 @@ void ImageListThumbnailPanel::OnUpdateThumbnailRequests() {
             }
         }
         // 本帧新入队的邻居任务插队到旧的远端积压之前
+        if (QvNavDiag::On()) {
+            static int dbgRangeTick = 0;
+            if (++dbgRangeTick % 60 == 0) {
+                QvNavDiag::LogW(L"PANEL 胶卷可见区间 %d..%d cache=%zu scrollX=%.0f panelW=%.0f itemW=%.1f side=%d",
+                                visibleStart, visibleEnd, m_imageThumbCache.size(),
+                                m_scrollX, m_panelWidth, itemWidth, (int)m_panelSide);
+            }
+        }
         ReorderThumbQueueByDistance();
         return;
     }
@@ -445,16 +483,35 @@ void ImageListThumbnailPanel::ProcessAsyncResults(ID2D1RenderTarget* pRT) {
         std::lock_guard<std::mutex> lock(m_thumbResultMutex);
         results.swap(m_thumbResults);
     }
+    const double dbgResT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
+    const size_t dbgResCount = results.size();
     for (auto& r : results) {
+        // [防重复排队] pending 到结果被消费的这一刻才放开：worker 一解码完就放开
+        // 的话，"已解码但 UI 还没写入缓存"这段窗口里每个重绘帧都会重复排队同一张图
+        {
+            std::lock_guard<std::mutex> lock(m_thumbQueueMutex);
+            m_thumbPending.erase(r.path);
+        }
         // [防错位] 旧索引可能因列表重建而指向别的文件:索引对得上就直接用,
         // 对不上则按路径查当前位置;文件已不在列表中则丢弃
         uint32_t slot = r.pageIndex;
         if (slot >= m_imagePaths.size() || m_imagePaths[slot] != r.path) {
             auto pathIt = m_pathToIndex.find(r.path);
-            if (pathIt == m_pathToIndex.end()) continue;
+            if (pathIt == m_pathToIndex.end()) {
+                if (QvNavDiag::On()) {
+                    QvNavDiag::LogW(L"PANEL 胶卷结果丢弃 page=%u paths=%zu map=%zu %ls",
+                                    r.pageIndex, m_imagePaths.size(), m_pathToIndex.size(),
+                                    r.path.c_str());
+                }
+                continue;
+            }
             slot = pathIt->second;
         }
         if (!r.valid || r.width <= 0 || r.height <= 0 || r.pixels.empty()) {
+            if (QvNavDiag::On()) {
+                QvNavDiag::LogW(L"PANEL 胶卷结果无效 slot=%u %dx%d px=%zu %ls", slot, r.width,
+                                r.height, r.pixels.size(), r.path.c_str());
+            }
             m_imageThumbCache[slot] = nullptr;
             m_imageThumbBg.erase(slot);
             continue;
@@ -473,9 +530,16 @@ void ImageListThumbnailPanel::ProcessAsyncResults(ID2D1RenderTarget* pRT) {
             m_imageThumbBg[slot] = { r.hasTransparency, r.adaptiveBgColor };
             m_needsRepaint = true;
         } else {
+            if (QvNavDiag::On()) {
+                QvNavDiag::LogW(L"PANEL 胶卷建图失败 slot=%u hr=0x%08X %dx%d %ls", slot,
+                                (unsigned)hr, r.width, r.height, r.path.c_str());
+            }
             m_imageThumbCache[slot] = nullptr;
             m_imageThumbBg.erase(slot);
         }
+    }
+    if (QvNavDiag::On()) {
+        QvNavDiag::LogW(L"PANEL 胶卷收结果 this=%p %.1fms (本次=%zu)", (void*)this, QvNavDiag::Ms() - dbgResT0, dbgResCount);
     }
 }
 
@@ -518,8 +582,10 @@ void ImageListThumbnailPanel::EnqueueThumb(uint32_t idx) {
     job.wantTrans = QuickView::WantsTransparentBackground(job.path);
     std::lock_guard<std::mutex> lock(m_thumbQueueMutex);
     if (m_thumbPending.count(job.path)) return;
-    m_thumbQueue.push(std::move(job));
+    // [防重复排队] 必须先用路径登记再去移动入队：job 被 move 后 job.path 是空串，
+    // 登记空串等于没去重，每个重绘帧都会把同一张图重复塞进队列
     m_thumbPending.insert(job.path);
+    m_thumbQueue.push(std::move(job));
     m_thumbCV.notify_one();
 }
 
@@ -568,8 +634,17 @@ void ImageListThumbnailPanel::ThumbWorkerLoop() {
         result.path = std::move(job.path);
 
         CImageLoader::ThumbData thumbData;
+        const double dbgThumbT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
         HRESULT hr = loader.LoadThumbnail(
             result.path.c_str(), kThumbnailTargetWidth, &thumbData, true, job.wantTrans);
+        if (QvNavDiag::On()) {
+            const double dbgThumbMs = QvNavDiag::Ms() - dbgThumbT0;
+            if (dbgThumbMs >= 200.0) {
+                QvNavDiag::LogW(L"THUMB %.1fms lane=filmstrip hr=0x%08X valid=%d %ls",
+                                dbgThumbMs, (unsigned)hr, thumbData.isValid ? 1 : 0,
+                                result.path.c_str());
+            }
+        }
         if (SUCCEEDED(hr) && thumbData.isValid && !thumbData.pixels.empty()) {
             result.pixels = std::move(thumbData.pixels);
             result.width = thumbData.width;
@@ -587,11 +662,6 @@ void ImageListThumbnailPanel::ThumbWorkerLoop() {
 
         if (m_hwnd) {
             PostMessage(m_hwnd, WM_IMAGE_THUMB_READY, 0, 0);
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(m_thumbQueueMutex);
-            m_thumbPending.erase(result.path);
         }
     }
 
