@@ -421,9 +421,23 @@ static bool SetQuickViewAsDefaultForExt(const wchar_t* ext) {
 // 仅当 .ext 默认值已指向本扩展名 ProgID 时才动手，保证接管后双击仍由 QuickView
 // 打开、类型名显示为每格式名称。纯 HKCU 注册表操作，不依赖系统 API。
 // 执行时机（自愈）：「照片」AppX / Edge 在后台运行时会重新抢占 jpg/png/pdf 的
-// UserChoice（实测），故除注册流程外，每次启动空闲与每次看图时都会调用。
+// UserChoice（实测），故除注册流程外每次启动空闲时调用。不在翻页时调用——翻页
+// 命中会 SHChangeNotify(SHCNE_ASSOCCHANGED)，Explorer 随即重刷桌面与文件夹窗口。
 // ============================================================================
-// 单扩展名接管实现。返回是否改动过注册表（供 SHChangeNotify 汇总）。
+// 读取某扩展名当前 UserChoice ProgId。返回 false = 键不存在/值不可读。
+static bool ReadUserChoiceProgId(const std::wstring& ucKey, std::wstring& out) {
+    HKEY hUC;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, ucKey.c_str(), 0, KEY_READ, &hUC) != ERROR_SUCCESS) return false;
+    wchar_t val[MAX_PATH] = {};
+    DWORD len = sizeof(val), type = 0;
+    const BOOL ok = RegQueryValueExW(hUC, L"ProgId", NULL, &type, (LPBYTE)val, &len);
+    RegCloseKey(hUC);
+    if (ok != ERROR_SUCCESS || type != REG_SZ) return false;
+    out = val;
+    return true;
+}
+
+// 单扩展名接管实现。返回是否真的改动了注册表（调用方据此决定要不要发 SHChangeNotify）。
 static bool ReassertTakeoverForExtImpl(const std::wstring& extStr,
                                        const std::vector<std::wstring>& selectedExts,
                                        bool allSelected) {
@@ -431,19 +445,11 @@ static bool ReassertTakeoverForExtImpl(const std::wstring& extStr,
     std::wstring ucKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\" +
                          extStr + L"\\UserChoice";
 
-    wchar_t val[MAX_PATH] = {};
-    {
-        HKEY hUC;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, ucKey.c_str(), 0, KEY_READ, &hUC) != ERROR_SUCCESS) return false;
-        DWORD len = sizeof(val), type = 0;
-        if (RegQueryValueExW(hUC, L"ProgId", NULL, &type, (LPBYTE)val, &len) != ERROR_SUCCESS || type != REG_SZ)
-            val[0] = L'\0';
-        RegCloseKey(hUC);
-    }
-    if (val[0] == L'\0' || QuickView::ExtEqualsIgnoreCase(val, wantProgId)) return false;
+    std::wstring val;
+    if (!ReadUserChoiceProgId(ucKey, val) || val.empty() || QuickView::ExtEqualsIgnoreCase(val, wantProgId))
+        return false;
 
-    bool isLegacyQuickView = (wcscmp(val, L"QuickView.Image") == 0) ||
-                             (wcscmp(val, L"QuickView.Vector") == 0);
+    bool isLegacyQuickView = (val == L"QuickView.Image") || (val == L"QuickView.Vector");
     bool inSelected = allSelected;
     if (!inSelected) {
         for (const auto& s : selectedExts)
@@ -473,7 +479,12 @@ static bool ReassertTakeoverForExtImpl(const std::wstring& extStr,
         !QuickView::ForceUserChoiceAssociation(extStr, wantProgId)) {
         RegDeleteTreeW(HKEY_CURRENT_USER, ucKey.c_str());
     }
-    return true;
+    // 只有真的写进去（或确认已删除走 .ext 回退）才算改动。「照片」/Edge 持有的
+    // UserChoice 键受 DACL 保护，删除/写入都会被拒——此时若不广播，桌面不会被白刷，
+    // 而关联本来就抢不回（实测：.bmp/.jpeg/.gif 被 AppX43hn… 占时写不进）。
+    std::wstring now;
+    if (!ReadUserChoiceProgId(ucKey, now)) return true;  // 键已删除 → 回退到 .ext 默认
+    return QuickView::ExtEqualsIgnoreCase(now, wantProgId);
 }
 
 void SettingsOverlay::ReassertDefaultTakeover() {
@@ -485,20 +496,6 @@ void SettingsOverlay::ReassertDefaultTakeover() {
     for (std::wstring_view sExt : QuickView::SUPPORTED_EXTENSIONS)
         changed |= ReassertTakeoverForExtImpl(std::wstring(sExt), selectedExts, /*allSelected=*/false);
     if (changed) SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
-}
-
-// 看图时自愈：正在查看某格式时把该格式的默认应用抢回来（一次注册表读，命中才写）。
-void SettingsOverlay::ReassertTakeoverForExt(std::wstring_view ext) {
-    if (g_config.PortableMode) return;
-    bool supported = false;
-    for (std::wstring_view s : QuickView::SUPPORTED_EXTENSIONS)
-        if (QuickView::ExtEqualsIgnoreCase(ext, s)) { supported = true; break; }
-    if (!supported) return;
-
-    // 空列表 = 用户未勾选任何格式 → 不做任何自动关联
-    std::vector<std::wstring> selectedExts = QuickView::SplitAndTrimCSV(g_config.FileAssocExts);
-    if (ReassertTakeoverForExtImpl(std::wstring(ext), selectedExts, /*allSelected=*/false))
-        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
 }
 
 bool SettingsOverlay::RegisterAssociations() {

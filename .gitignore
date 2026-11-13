@@ -140,3 +140,26 @@ third_party/resvg_src/
 # Crash dumps & session data (too large / local only)
 _dumps/
 .zcode/
+
+# ===== 同步排除：构建产物与调试探针（体积巨大，不入库） =====
+qv_build_tmp/
+_samples/
+_probe_fresh_4707/
+_dwg_harness/
+_verify_build/
+.workbuddy-ai/
+_cdrtime_build.out
+_qv_iconhandler_backup.json
+07.svg
+s3_reference.png
+s3_rendered.png
+s4.svg
+s4_reference.png
+s4_rendered.png
+test_04.svg
+test_12.png
+test_12_raw.svg
+_ui_check.png
+_ui_check2.png
+_ui_toolbar_crop.png
+_ui_toolbar_crop2.png

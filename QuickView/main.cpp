@@ -14684,17 +14684,11 @@ FireAndForget UpdateCompareLeftHistogramAsync(HWND hwnd, std::wstring path) {
 
 FireAndForget LoadImageAsync(HWND hwnd, std::wstring path, bool showOSD, QuickView::BrowseDirection dir) {
     if (path.empty()) co_return;
-    const double loadAsyncT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
 
-    // [关联自愈] 用户正在看这张图 → 顺手把该格式的默认应用抢回来
-    // （「照片」AppX / Edge 在后台运行时会重新抢占 UserChoice；此调用是一次
-    // 注册表读，命中才写，零开销路径占绝大多数）。
-    SettingsOverlay::ReassertTakeoverForExt(QuickView::ExtensionOf(path));
-    if (QvNavDiag::On()) {
-        QvNavDiag::LogW(L"NAV 0.关联自愈注册表 %.1fms ext=%ls",
-                        QvNavDiag::Ms() - loadAsyncT0,
-                        std::wstring(QuickView::ExtensionOf(path)).c_str());
-    }
+    // 翻页时不做文件关联自愈：那会写 UserChoice 并广播 SHChangeNotify(SHCNE_ASSOCCHANGED)，
+    // Explorer 收到就重刷桌面与所有资源管理器窗口（实测被「照片」抢回 jpg/bmp/gif 时，
+    // 每翻一张卡 ~160ms 且桌面闪一次）。抢回只在启动空闲扫描
+    // SettingsOverlay::ReassertDefaultTakeover() 里做。
 
     // Switch to UI thread if needed (though usually called from UI)
     // auto scheduler = co_await winrt::apartment_context(); // [Fix] winrt namespace not found, assume UI thread
