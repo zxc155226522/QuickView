@@ -4673,7 +4673,8 @@ void LoadConfig() {
 
     // General
     g_config.Language = GetPrivateProfileIntW(L"General", L"Language", 0, iniPath.c_str());
-    g_config.SingleInstance = GetPrivateProfileIntW(L"General", L"SingleInstance", 1, iniPath.c_str()) != 0;
+    // 默认多实例:每次启动独立窗口;[General] SingleInstance=1 可切回单实例(替换母窗当前图)
+    g_config.SingleInstance = GetPrivateProfileIntW(L"General", L"SingleInstance", 0, iniPath.c_str()) != 0;
     g_config.CheckUpdates = GetPrivateProfileIntW(L"General", L"CheckUpdates", 1, iniPath.c_str()) != 0;
     g_config.UpdateChannel = GetPrivateProfileIntW(L"General", L"UpdateChannel", 0, iniPath.c_str());
     // Navigation: Decoupled Loop & Traverse (Legacy Migration)
@@ -7016,6 +7017,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
     bool startFullscreen = false;
     bool startMaximized = false;
 
+    // [多实例] 母窗级联定位(--win-pos/--win-size):新窗口位置/大小由母窗指定,
+    // 跳过"上次保存的位置"与保存的最大化/全屏恢复,避免多窗口原地堆叠。
+    POINT cascadePos{};
+    SIZE cascadeSize{};
+    const bool hasCascadePos  = QuickView::ProcessRouter::ParseCascadePos(&cascadePos);
+    const bool hasCascadeSize = QuickView::ProcessRouter::ParseCascadeSize(&cascadeSize);
+    if (hasCascadeSize) {
+        winW = cascadeSize.cx;
+        winH = cascadeSize.cy;
+    }
+
     // Load last window size and position if RememberLastWindowSizeAndPosition is true
     if (g_config.RememberLastWindowSizeAndPosition) {
         std::wstring iniPath = GetConfigPath();
@@ -7053,12 +7065,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
         }
     }
 
+    if (hasCascadePos) {
+        // 母窗指定的级联位置,覆盖一切保存的位置。
+        xPos = cascadePos.x;
+        yPos = cascadePos.y;
+    }
+
     HWND hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, g_szClassName, g_szWindowTitle, WS_OVERLAPPEDWINDOW, xPos, yPos, winW, winH, nullptr, nullptr, hInstance, nullptr);
     if (!hwnd) return 0;
 
     g_defaultIMC = ImmAssociateContext(hwnd, nullptr);
 
-    if (g_config.RememberLastWindowSizeAndPosition) {
+    if (g_config.RememberLastWindowSizeAndPosition && !hasCascadePos) {
+        // 级联定位的新窗口始终以普通窗口打开,不恢复保存的最大化/全屏状态。
         if (startMaximized) {
             nCmdShow = SW_MAXIMIZE;
         }
@@ -7073,23 +7092,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
 
     // [Phase 0] Start Named Pipe server on Master process.
     // SingleInstance ON  -> replace current image in Master's window
-    // SingleInstance OFF -> spawn child viewer process (Chrome multi-window)
+    // SingleInstance OFF (default) -> every launch opens its own window (Chrome multi-window)
     if (g_isMasterProcess) {
         QuickView::ProcessRouter::StartMasterServer([](QuickView::ProcessRouter::RoutePayload payload, void* context) {
             // Callback runs on pipe server thread.
-            if (payload.path.empty()) return;
             HWND h = static_cast<HWND>(context);
             if (payload.hFgCaller && IsWindow(payload.hFgCaller)) {
                 g_hPreviousForegroundWindow = payload.hFgCaller;
             }
-            if (g_config.SingleInstance) {
-                // Replace current image: marshal to UI thread via PostMessage.
-                auto* heapPath = new std::wstring(std::move(payload.path));
-                PostMessageW(h, WM_ROUTED_OPEN, 0, reinterpret_cast<LPARAM>(heapPath));
-            } else {
-                // Multi-window: spawn independent child viewer process.
-                QuickView::ProcessRouter::SpawnViewer(payload.path);
+            if (!g_config.SingleInstance) {
+                // Multi-instance: every routed launch gets its own window.
+                // Empty path (bare exe launch) opens a welcome-screen window.
+                QuickView::ProcessRouter::SpawnViewer(payload.path, payload.hFgCaller, h);
+                return;
             }
+            if (payload.path.empty()) return;
+            // Single instance: replace current image, marshal to UI thread via PostMessage.
+            auto* heapPath = new std::wstring(std::move(payload.path));
+            PostMessageW(h, WM_ROUTED_OPEN, 0, reinterpret_cast<LPARAM>(heapPath));
         }, hwnd);
     }
     ApplyWindowCornerPreference(hwnd, g_config.RoundedCorners);

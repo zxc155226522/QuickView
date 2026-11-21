@@ -64,9 +64,23 @@ try {
     cmd /c mklink /J $JunctionPath $ProjectPath | Out-Null
     if (-not (Test-Path $JunctionPath)) { Write-Host "创建 junction 失败！" -ForegroundColor Red; exit 1 }
 
+    # [中文路径] NASM 无法打开非 ASCII 目录文件:建立 T: 别名盘符指向项目根,
+    # nasm shim(tools/nasm_shim)依赖此映射改写参数。T: 不指向本项目时重建。
+    if (-not (Test-Path "T:\tools\nasm_shim\nasm.exe")) {
+        cmd /c "subst T: /d" 2>$null | Out-Null
+        subst T: "$ProjectPath" | Out-Null
+    }
+    if (-not (Test-Path "T:\tools\nasm_shim\nasm.exe")) { Write-Host "T: 别名盘符建立失败，NASM 可能因中文路径失败" -ForegroundColor Yellow }
+
     $env:PATH = "$LLVM_BIN;$VS_CMAKE;$env:PATH"
+    # [中文路径] nasm shim 必须排在 LLVM 之前:portfile 里 CMake find_program
+    # 按 PATH 顺序选 nasm,shim 透明代理并把非 ASCII 参数改写到 T: 别名盘符。
+    $env:PATH = "$ProjectPath\tools\nasm_shim;$env:PATH"
     $env:VCPKG_ROOT = "$JunctionPath\third_party\vcpkg"
     $env:VCPKG_COMMAND = "$JunctionPath\third_party\vcpkg\vcpkg.exe"
+    # host 工具(meson 等)也走 clang 三元组:vcpkg 内置 x64-windows 评估需要
+    # vswhere 的 VS 实例注册,实例库被清空时整个 manifest install 直接失败。
+    $env:VCPKG_DEFAULT_HOST_TRIPLET = "x64-windows-static-clang"
     $env:HTTP_PROXY = "http://127.0.0.1:7890"
     $env:HTTPS_PROXY = "http://127.0.0.1:7890"
 

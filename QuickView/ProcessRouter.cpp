@@ -138,7 +138,9 @@ static void ServerLoop(std::stop_token st) {
             }
             payload.path.assign(pathStart, wlen);
 
-            if (!payload.path.empty() && s_onNewPath) {
+            // 空 path 也回调:多实例模式下裸启动(无参数)由回调决定开欢迎窗;
+            // 单实例模式下回调内自行忽略空 path。
+            if (s_onNewPath) {
                 s_onNewPath(std::move(payload), s_onNewPathContext);
             }
         }
@@ -308,13 +310,21 @@ void ShutdownMaster() {
     s_onNewPathContext = nullptr;
 }
 
-void SpawnViewer(const std::wstring& imagePath, HWND hFgCaller) {
+void SpawnViewer(const std::wstring& imagePath, HWND hFgCaller, HWND hCascadeBase) {
     wchar_t exePath[MAX_PATH]{};
     if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return;
 
-    // Build: "QuickView.exe" --viewer-child "C:\path\to\image.jpg" [--fg-caller <HWND>]
+    // Cascade index: how many live children already exist (before this one).
+    int cascadeIndex = 0;
+    {
+        std::lock_guard lk(s_childMutex);
+        PurgeDeadChildren();
+        cascadeIndex = static_cast<int>(s_childHandles.size());
+    }
+
+    // Build: "QuickView.exe" --viewer-child "C:\path\to\image.jpg" [--fg-caller <HWND>] [--win-pos "x,y"] [--win-size "w,h"]
     std::wstring cmdLine;
-    cmdLine.reserve(MAX_PATH * 2);
+    cmdLine.reserve(MAX_PATH * 3);
     cmdLine += L'"';
     cmdLine += exePath;
     cmdLine += L"\" ";
@@ -328,6 +338,65 @@ void SpawnViewer(const std::wstring& imagePath, HWND hFgCaller) {
         wchar_t hexBuf[32]{};
         swprintf_s(hexBuf, L"%IX", reinterpret_cast<uintptr_t>(hFgCaller));
         cmdLine += hexBuf;
+    }
+
+    // 级联定位:新窗口基于母窗位置向右下偏移,避免多窗口完全重叠。
+    // 母窗最大化/铺满显示器时不传尺寸(子窗沿用自身保存尺寸),只传位置。
+    if (hCascadeBase && IsWindow(hCascadeBase)) {
+        RECT rc{};
+        if (GetWindowRect(hCascadeBase, &rc)) {
+            UINT dpi = GetDpiForWindow(hCascadeBase);
+            if (dpi == 0) dpi = 96;
+            const int step = MulDiv(28, static_cast<int>(dpi), 96);
+
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            HMONITOR hMon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+            const bool haveWork = hMon && GetMonitorInfoW(hMon, &mi);
+
+            const bool masterMaximized = IsZoomed(hCascadeBase) != FALSE;
+            const bool monitorSized = haveWork &&
+                (rc.right - rc.left) >= (mi.rcMonitor.right - mi.rcMonitor.left) &&
+                (rc.bottom - rc.top) >= (mi.rcMonitor.bottom - mi.rcMonitor.top);
+
+            // 子窗尺寸:正常母窗传自身尺寸;否则用保守值参与工作区夹取(不传给子窗)。
+            int cw, ch;
+            bool passSize;
+            if (!masterMaximized && !monitorSized) {
+                cw = rc.right - rc.left;
+                ch = rc.bottom - rc.top;
+                passSize = true;
+            } else {
+                cw = 800;
+                ch = 600;
+                passSize = false;
+            }
+
+            // +1:首个子窗也偏移一步,避免与母窗完全重叠。
+            const int idx = (cascadeIndex + 1) % 12;
+            int x = rc.left + idx * step;
+            int y = rc.top + idx * step;
+
+            if (haveWork) {
+                if (x + cw > mi.rcWork.right)  x = mi.rcWork.right - cw;
+                if (y + ch > mi.rcWork.bottom) y = mi.rcWork.bottom - ch;
+                if (x < mi.rcWork.left)  x = mi.rcWork.left;
+                if (y < mi.rcWork.top)   y = mi.rcWork.top;
+            }
+
+            wchar_t numBuf[48]{};
+            swprintf_s(numBuf, L"%d,%d", x, y);
+            cmdLine += L" --win-pos \"";
+            cmdLine += numBuf;
+            cmdLine += L'"';
+
+            if (passSize) {
+                swprintf_s(numBuf, L"%d,%d", cw, ch);
+                cmdLine += L" --win-size \"";
+                cmdLine += numBuf;
+                cmdLine += L'"';
+            }
+        }
     }
 
     std::vector<wchar_t> buf(cmdLine.begin(), cmdLine.end());
@@ -420,6 +489,51 @@ HWND ParseFgCaller() {
     }
     LocalFree(argv);
     return hResult;
+}
+
+// Shared helper: read "x,y" integer pair following |flag| on the command line.
+static bool ParseFlagCoordPair(const wchar_t* flag, int* a, int* b) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return false;
+
+    bool ok = false;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (argv[i] && _wcsicmp(argv[i], flag) == 0) {
+            if (argv[i + 1]) {
+                int v1 = 0, v2 = 0;
+                if (swscanf_s(argv[i + 1], L"%d,%d", &v1, &v2) == 2) {
+                    *a = v1;
+                    *b = v2;
+                    ok = true;
+                }
+            }
+            break;
+        }
+    }
+    LocalFree(argv);
+    return ok;
+}
+
+bool ParseCascadePos(POINT* posOut) {
+    int x = 0, y = 0;
+    if (!ParseFlagCoordPair(L"--win-pos", &x, &y)) return false;
+    if (posOut) {
+        posOut->x = x;
+        posOut->y = y;
+    }
+    return true;
+}
+
+bool ParseCascadeSize(SIZE* sizeOut) {
+    int w = 0, h = 0;
+    if (!ParseFlagCoordPair(L"--win-size", &w, &h)) return false;
+    if (w <= 0 || h <= 0) return false;
+    if (sizeOut) {
+        sizeOut->cx = w;
+        sizeOut->cy = h;
+    }
+    return true;
 }
 
 std::wstring ParseImagePath() {

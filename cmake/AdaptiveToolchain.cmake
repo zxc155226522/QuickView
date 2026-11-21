@@ -32,6 +32,26 @@ if(VSWHERE_EXE)
     message(STATUS "[AdaptiveToolchain] Found VS at: ${VS_INSTALL_PATH}")
 endif()
 
+# Fallback: vswhere depends on the VS instance store
+# (C:\ProgramData\Microsoft\VisualStudio\Packages\_Instances) which can be
+# wiped while the actual toolchain binaries remain intact. Probe known
+# install dirs directly by checking for vcvarsall.bat.
+if(NOT VS_INSTALL_PATH)
+    foreach(_vs_candidate
+        "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools"
+        "C:/Program Files/Microsoft Visual Studio/2022/BuildTools"
+        "C:/Program Files/Microsoft Visual Studio/2022/Community"
+        "C:/Program Files/Microsoft Visual Studio/2022/Professional"
+        "C:/Program Files/Microsoft Visual Studio/2022/Enterprise"
+    )
+        if(EXISTS "${_vs_candidate}/VC/Auxiliary/Build/vcvarsall.bat")
+            set(VS_INSTALL_PATH "${_vs_candidate}")
+            message(STATUS "[AdaptiveToolchain] vswhere empty, using direct VS path: ${VS_INSTALL_PATH}")
+            break()
+        endif()
+    endforeach()
+endif()
+
 # 2. Extract MSVC Environment (Headers/Libs) if on Windows
 # This replaces the old MSVCEnv.cmake logic with a cleaner approach.
 if(WIN32 AND VS_INSTALL_PATH)
@@ -165,6 +185,15 @@ endif()
 
 find_program(ADAPTIVE_NINJA ninja HINTS ${NINJA_HINTS})
 find_program(ADAPTIVE_NASM  nasm  HINTS ${NASM_HINTS})
+
+# [中文路径] NASM 2.16 无法打开非 ASCII 目录下的输入文件。
+# 项目自带 shim(tools/nasm_shim/nasm.exe):把含非 ASCII 的参数重写到别名
+# 盘符(subst T: -> 项目根,同一物理目录)再调用真实 nasm。存在即优先使用。
+set(NASM_SHIM "${CMAKE_CURRENT_LIST_DIR}/../tools/nasm_shim/nasm.exe")
+if(EXISTS "${NASM_SHIM}")
+    set(ADAPTIVE_NASM "${NASM_SHIM}")
+    message(STATUS "[AdaptiveToolchain] Using NASM shim: ${NASM_SHIM}")
+endif()
 
 # Restore original find program mode
 if(_OLD_FIND_ROOT_PATH_MODE_PROGRAM)

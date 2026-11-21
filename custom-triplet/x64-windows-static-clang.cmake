@@ -60,6 +60,10 @@ set(VCPKG_CMAKE_CONFIGURE_OPTIONS
     "-DCMAKE_LINKER=${ADAPTIVE_LLD_LINK}"
     "-DCMAKE_AR=${ADAPTIVE_LLVM_LIB}"
     "-DCMAKE_RC_COMPILER=${ADAPTIVE_LLVM_RC}"
+    # [中文路径] 显式指定 NASM 为项目 shim:NASM 2.16 无法打开非 ASCII 目录文件,
+    # 且 CMake 会把 C 编译器目录(LLVM bin 自带 nasm)作为 HINTS 优先于 PATH。
+    # shim 透明代理,把含非 ASCII 的参数改写到别名盘符 T:(subst T: -> 项目根)。
+    "-DCMAKE_ASM_NASM_COMPILER=T:/tools/nasm_shim/nasm.exe"
     "-DCMAKE_C_COMPILER_FRONTEND_VARIANT=MSVC"
     "-DCMAKE_CXX_COMPILER_FRONTEND_VARIANT=MSVC"
     "-DJPEGXL_ENABLE_ENC=OFF"

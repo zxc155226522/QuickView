@@ -61,8 +61,18 @@ void ShutdownMaster();
 // ─── Child Viewer Management ─────────────────────────────────────────────────
 
 // Spawn a new QuickView.exe --viewer-child process for |imagePath|.
+// |hFgCaller|    : window that originally requested the open (focus hand-back
+//                  when the child closes); nullptr for none.
+// |hCascadeBase| : master window the new window cascades from. When valid, the
+//                  child receives --win-pos/--win-size so multiple windows
+//                  don't stack exactly on top of each other.
 // Called from pipe server callback. Thread-safe.
-void SpawnViewer(const std::wstring& imagePath, HWND hFgCaller = nullptr);
+void SpawnViewer(const std::wstring& imagePath, HWND hFgCaller = nullptr, HWND hCascadeBase = nullptr);
+
+// Parse master-directed cascade placement passed to viewer children (--win-pos "x,y").
+bool ParseCascadePos(POINT* posOut);
+// Parse master-directed cascade size passed to viewer children (--win-size "w,h").
+bool ParseCascadeSize(SIZE* sizeOut);
 
 // Extract foreground caller window passed via command line (--fg-caller <HWND>).
 HWND ParseFgCaller();
