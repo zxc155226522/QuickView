@@ -7023,10 +7023,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
     SIZE cascadeSize{};
     const bool hasCascadePos  = QuickView::ProcessRouter::ParseCascadePos(&cascadePos);
     const bool hasCascadeSize = QuickView::ProcessRouter::ParseCascadeSize(&cascadeSize);
-    if (hasCascadeSize) {
-        winW = cascadeSize.cx;
-        winH = cascadeSize.cy;
-    }
 
     // Load last window size and position if RememberLastWindowSizeAndPosition is true
     if (g_config.RememberLastWindowSizeAndPosition) {
@@ -7069,6 +7065,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
         // 母窗指定的级联位置,覆盖一切保存的位置。
         xPos = cascadePos.x;
         yPos = cascadePos.y;
+    }
+    if (hasCascadeSize) {
+        // 母窗指定的级联尺寸,同样放在保存值加载之后:默认开启的
+        // RememberLastWindowSizeAndPosition 否则会让 --win-size 静默失效,
+        // 且 SpawnViewer 的工作区夹取按母窗尺寸计算,子窗按保存尺寸打开
+        // 可能探出屏幕边缘。
+        winW = cascadeSize.cx;
+        winH = cascadeSize.cy;
     }
 
     HWND hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, g_szClassName, g_szWindowTitle, WS_OVERLAPPEDWINDOW, xPos, yPos, winW, winH, nullptr, nullptr, hInstance, nullptr);
