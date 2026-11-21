@@ -307,6 +307,13 @@ find_package(ZLIB REQUIRED)
 set(PDFium_DIR "${CMAKE_SOURCE_DIR}/third_party/pdfium")
 find_package(PDFium REQUIRED)
 
+# [PDFium] 运行时 DLL 随构建自动落位:pdfium.dll 非 vcpkg 包(预编译二进制),
+# 干净构建目录后 exe 缺它会直接报"找不到 pdfium.dll"。
+add_custom_command(TARGET QuickView POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${PDFium_DIR}/bin/pdfium.dll" $<TARGET_FILE_DIR:QuickView>
+    COMMENT "Copying pdfium.dll next to QuickView.exe")
+
 # libredwg (DXF/DWG vector format support, GNU LibreDWG)
 find_package(unofficial-libredwg CONFIG REQUIRED)
 
