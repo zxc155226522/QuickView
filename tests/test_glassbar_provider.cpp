@@ -1,11 +1,12 @@
 // 提供器 DLL 玻璃类型条验证工具：
-//   test_glassbar_provider.exe <input> <outBmp> [size]
-// 直接 LoadLibrary 提供器 DLL，走 IInitializeWithFile + IThumbnailProvider，
-// 输出 Explorer 实际收到的 32bpp BMP（含烤入的顶部类型条）。
+//   test_glassbar_provider.exe <input> <outPrefix> <size> [size...]
+// 同一进程内对同一文件依次请求多个尺寸，打印各自耗时 —— 用于验证
+// 「跨尺寸母版复用」：首个请求走解码，后续尺寸应明显快（命中内存母版）。
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <objbase.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 // 与提供器源码一致
 #include <initguid.h>
@@ -17,13 +18,13 @@ static const CLSID kProviderClsid = {
     0x4F8C2A6E, 0x3B5D, 0x4E7F, {0x9A, 0x1C, 0x2D, 0x3E, 0x4F, 0x5A, 0x6B, 0x7C}};
 
 int wmain(int argc, wchar_t **argv) {
-    if (argc < 3) {
-        wprintf(L"usage: test_glassbar_provider.exe <input> <out.bmp> [size]\n");
+    if (argc < 4) {
+        wprintf(L"usage: test_glassbar_provider.exe <input> <outPrefix> <size> [size...]\n");
         return 1;
     }
     const wchar_t *input = argv[1];
-    const wchar_t *outPath = argv[2];
-    UINT size = (argc > 3) ? (UINT)wcstoul(argv[3], nullptr, 10) : 256u;
+    const wchar_t *outPrefix = argv[2];
+    const UINT firstSize = (UINT)wcstoul(argv[3], nullptr, 10);
 
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(hr)) return (int)hr;
@@ -51,15 +52,27 @@ int wmain(int argc, wchar_t **argv) {
     IInitializeWithFile *init = nullptr;
     IThumbnailProvider *thumb = nullptr;
     hr = fac->CreateInstance(nullptr, __uuidof(IInitializeWithFile), (void **)&init);
-    if (SUCCEEDED(hr) && init) {
-        hr = init->Initialize((wchar_t *)input, STGM_READ);  // 提供器自定义接口名
-        if (SUCCEEDED(hr)) {
-            hr = init->QueryInterface(__uuidof(IThumbnailProvider), (void **)&thumb);
+        if (SUCCEEDED(hr) && init) {
+            hr = init->Initialize((wchar_t *)input, STGM_READ);  // 提供器自定义接口名
+            if (SUCCEEDED(hr)) {
+                hr = init->QueryInterface(__uuidof(IThumbnailProvider), (void **)&thumb);
+            }
             if (SUCCEEDED(hr) && thumb) {
-                HBITMAP hbmp = nullptr;
-                WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
-                hr = thumb->GetThumbnail(size, &hbmp, &alpha);
-                if (SUCCEEDED(hr) && hbmp) {
+                // 依次请求多个尺寸：同一实例 + 同一进程，观察首个解码与后续复用耗时
+                ret = 0;
+                for (int a = 3; a < argc; ++a) {
+                    const UINT size = (UINT)wcstoul(argv[a], nullptr, 10);
+                    const UINT cur = size ? size : firstSize;
+                    DWORD t0 = GetTickCount();
+                    HBITMAP hbmp = nullptr;
+                    WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+                    hr = thumb->GetThumbnail(cur, &hbmp, &alpha);
+                    DWORD ms = GetTickCount() - t0;
+                    if (FAILED(hr) || !hbmp) {
+                        wprintf(L"cx=%-5u FAILED 0x%08X (%lums)\n", cur, (unsigned)hr, ms);
+                        ret = 1;
+                        continue;
+                    }
                     BITMAP bm{};
                     if (GetObjectW(hbmp, sizeof(bm), &bm) && bm.bmBits) {
                         BITMAPFILEHEADER fh{};
@@ -74,25 +87,25 @@ int wmain(int argc, wchar_t **argv) {
                         fh.bfType = 0x4D42;
                         fh.bfOffBits = sizeof(fh) + sizeof(ih);
                         fh.bfSize = fh.bfOffBits + imgSize;
+                        wchar_t outPath[MAX_PATH] = {};
+                        swprintf_s(outPath, L"%s_%u.bmp", outPrefix, cur);
                         FILE *f = _wfopen(outPath, L"wb");
                         if (f) {
                             fwrite(&fh, 1, sizeof(fh), f);
                             fwrite(&ih, 1, sizeof(ih), f);
                             fwrite(bm.bmBits, 1, imgSize, f);
                             fclose(f);
-                            wprintf(L"OK %dx%d -> %s\n", bm.bmWidth, bm.bmHeight, outPath);
-                            ret = 0;
+                            wprintf(L"cx=%-5u OK %dx%d %lums -> %s\n", cur, bm.bmWidth, bm.bmHeight, ms, outPath);
                         }
                     }
                     DeleteObject(hbmp);
-                } else {
-                    wprintf(L"GetThumbnail failed 0x%08X\n", (unsigned)hr);
                 }
+            } else {
+                wprintf(L"QueryInterface(IThumbnailProvider) failed 0x%08X\n", (unsigned)hr);
             }
         } else {
             wprintf(L"Load failed 0x%08X\n", (unsigned)hr);
         }
-    }
     if (thumb) thumb->Release();
     if (init) init->Release();
     fac->Release();

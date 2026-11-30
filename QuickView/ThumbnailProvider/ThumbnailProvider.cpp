@@ -31,6 +31,7 @@
 #include <gdiplus.h>
 #include <objidl.h>          // STATSTG, STATFLAG_NONAME
 #include <atomic>            // bounded one-shot worker fallback
+#include <list>              // 跨尺寸母版 LRU
 
 // Thumbnail extension coverage (single source of truth, shared with SettingsOverlay).
 #include "ThumbnailExts.h"
@@ -185,6 +186,66 @@ static PipeResult RequestThumbnailViaPipe(const std::wstring& exePath,
                                           const std::wstring& inputPath, UINT size,
                                           std::vector<BYTE>& outBmp);
 
+// ============================================================================
+// [跨尺寸复用] 同一文件只解码一次：母版按 (path, mtime, size) 常驻内存，任何视图
+// 尺寸都拿它按目标 cx 重新合成（画框仍按 cx 精确绘制，不糊）。
+// 此前每个 cx 各走一次 server 解码，换视图尺寸或换缩略图档位就整批重来，
+// Explorer 等不及就先画自己的图/文件图标，表现为"先普通后换""小尺寸不生效"。
+// provider DLL 常驻 explorer.exe，进程内缓存寿命正好覆盖一次浏览会话。
+// ============================================================================
+namespace {
+struct MasterEntry {
+    std::wstring key;
+    UINT size = 0;              // 母版解码边长上限，供 >= 该值的请求复用
+    std::vector<BYTE> bytes;
+};
+std::mutex g_masterMtx;
+std::list<MasterEntry> g_masterLru;   // front = 最近使用
+constexpr size_t kMasterCap = 32;      // 条数上限（母版 <= 256px，内存占用很小）
+} // namespace
+
+// (path, mtime, size) —— 文件一变 key 就变，不会拿旧图糊新文件
+static std::wstring MasterKey(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return L"";
+    const uint64_t mtime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                           fad.ftLastWriteTime.dwLowDateTime;
+    const uint64_t size = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+    return path + L"|" + std::to_wstring(mtime) + L"|" + std::to_wstring(size);
+}
+
+static bool GetMaster(const std::wstring& key, UINT needCx, std::vector<BYTE>& out) {
+    if (key.empty()) return false;
+    std::lock_guard<std::mutex> lk(g_masterMtx);
+    for (auto it = g_masterLru.begin(); it != g_masterLru.end(); ++it) {
+        if (it->key == key && it->size >= needCx && !it->bytes.empty()) {
+            out = it->bytes;
+            if (it != g_masterLru.begin()) g_masterLru.splice(g_masterLru.begin(), g_masterLru, it);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void PutMaster(const std::wstring& path, UINT masterSize, const BYTE* data, size_t len) {
+    if (!data || len == 0 || len > 64u * 1024 * 1024) return;
+    const std::wstring key = MasterKey(path);
+    if (key.empty()) return;
+    std::lock_guard<std::mutex> lk(g_masterMtx);
+    for (auto it = g_masterLru.begin(); it != g_masterLru.end(); ++it) {
+        if (it->key == key) {
+            if (it->size >= masterSize) return; // 已有更大的母版，不降级覆盖
+            it->size = masterSize;
+            it->bytes.assign(data, data + len);
+            g_masterLru.splice(g_masterLru.begin(), g_masterLru, it);
+            return;
+        }
+    }
+    g_masterLru.insert(g_masterLru.begin(),
+                       MasterEntry{key, masterSize, std::vector<BYTE>(data, data + len)});
+    while (g_masterLru.size() > kMasterCap) g_masterLru.pop_back();
+}
+
 static DWORD WINAPI WatchdogWorker(LPVOID lp) {
     auto* st = static_cast<WatchdogState*>(lp);
     std::vector<BYTE> bmp;
@@ -194,8 +255,10 @@ static DWORD WINAPI WatchdogWorker(LPVOID lp) {
     // server restart / cleared Explorer cache) is instant. This also fixes the
     // old behavior where a timed-out render discarded its result, forcing a
     // re-scroll to see the real thumbnail.
-    if (r == PipeResult::Ok)
+    if (r == PipeResult::Ok) {
         QuickView::ThumbDiskCache::Instance().Put(st->inputPath, st->cx, bmp.data(), bmp.size());
+        PutMaster(st->inputPath, st->cx, bmp.data(), bmp.size()); // 换尺寸时按母版重合成
+    }
     bool detached = false;
     {
         EnterCriticalSection(&st->cs);
@@ -256,7 +319,8 @@ static bool GetHostExePath(std::wstring& outExe) {
 // the child's stdout pipe (no temp file). Returns the HBITMAP on success.
 // Protocol: 4-byte status (0=OK, 1=FAIL) + 4-byte bmpLen + bmp data.
 static HBITMAP RunOneShotWorker(const std::wstring& exePath,
-                                 const std::wstring& inputPath, UINT size) {
+                                 const std::wstring& inputPath, UINT size,
+                                 std::vector<BYTE>* outBytes = nullptr) {
     // Create an anonymous pipe for the child's stdout.
     HANDLE hReadPipe = nullptr, hWritePipe = nullptr;
     SECURITY_ATTRIBUTES sa = {};
@@ -312,6 +376,7 @@ static HBITMAP RunOneShotWorker(const std::wstring& exePath,
     if (status != 0) return nullptr; // FAIL
     uint32_t bmpLen = *reinterpret_cast<const uint32_t*>(buf.data() + 4);
     if (bmpLen == 0 || buf.size() < 8 + bmpLen) return nullptr;
+    if (outBytes) outBytes->assign(buf.begin() + 8, buf.begin() + 8 + bmpLen);
     return BmpBytesToHBITMAP(buf.data() + 8, bmpLen);
 }
 
@@ -910,9 +975,30 @@ public:
                     HBITMAP final = ComposeSquareThumbnail(raw, ext, cx);
                     DeleteObject(raw);
                     if (final) {
+                        PutMaster(inputPath, cx, cached.data(), cached.size());
                         *phbmp = final;
                         *pdwAlpha = (ext == L"TIF" || ext == L"TIFF") ? WTSAT_RGB : WTSAT_ARGB;
                         DbgLog((L"  disk cache hit cx=" + std::to_wstring(cx)).c_str());
+                        return S_OK;
+                    }
+                }
+            }
+        }
+
+        // [跨尺寸复用] 缓存未命中时，若本次浏览已经为同一文件解码过更大尺寸的母版，
+        // 直接拿母版按当前 cx 重新合成返回，不再走 server 解码。
+        {
+            std::vector<BYTE> master;
+            if (GetMaster(MasterKey(inputPath), cx, master)) {
+                HBITMAP raw = BmpBytesToHBITMAP(master.data(), master.size());
+                if (raw) {
+                    std::wstring ext = GetExtUpper(m_realPath.empty() ? m_path : m_realPath);
+                    HBITMAP final = ComposeSquareThumbnail(raw, ext, cx);
+                    DeleteObject(raw);
+                    if (final) {
+                        *phbmp = final;
+                        *pdwAlpha = (ext == L"TIF" || ext == L"TIFF") ? WTSAT_RGB : WTSAT_ARGB;
+                        DbgLog((L"  master reuse cx=" + std::to_wstring(cx)).c_str());
                         return S_OK;
                     }
                 }
@@ -947,6 +1033,7 @@ public:
             if (r == PipeResult::Ok) {
                 hbmp = BmpBytesToHBITMAP(bmp.data(), bmp.size());
                 QuickView::ThumbDiskCache::Instance().Put(inputPath, cx, bmp.data(), bmp.size());
+                PutMaster(inputPath, cx, bmp.data(), bmp.size());
             } else {
                 syncPipeResult = r;
                 DbgLog(L"  pipe not Ok (stale/fail/error) -> fallback one-shot worker");
@@ -984,7 +1071,11 @@ public:
                 g_oneShotActive.compare_exchange_weak(cur, cur + 1,
                                                       std::memory_order_acq_rel)) {
                 DbgLog(L"  fallback one-shot worker (stdout pipe)");
-                hbmp = RunOneShotWorker(exePath, inputPath, cx);
+                std::vector<BYTE> oneShotBytes;
+                hbmp = RunOneShotWorker(exePath, inputPath, cx, &oneShotBytes);
+                // 冷启动这一路最容易走到 one-shot，也要登记母版，否则后续尺寸白跑
+                if (hbmp && !oneShotBytes.empty())
+                    PutMaster(inputPath, cx, oneShotBytes.data(), oneShotBytes.size());
                 --g_oneShotActive;
             } else {
                 DbgLog(L"  one-shot fallback skipped (concurrency cap reached)");
