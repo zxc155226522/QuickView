@@ -211,6 +211,7 @@ private:
   ComPtr<IDWriteTextFormat> m_textFormatOSD;   // For global stats
   ComPtr<IDWriteTextFormat> m_textFormatBadge; // For the "+RAW" pairing badge
   ComPtr<IDWriteTextFormat> m_textFormatBar;   // For the glass type bar (left-aligned)
+  ComPtr<IDWriteInlineObject> m_barEllipsis;   // 类型条长标签省略号（窄格子不溢出）
   // 类型条（实色玻璃）画笔缓存：颜色无关层只随 DC/scale/条宽重建
   float m_barBrushScale = 0.f;
   float m_barBrushCellW = 0.f;

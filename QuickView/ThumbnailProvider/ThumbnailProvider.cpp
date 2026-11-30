@@ -590,7 +590,7 @@ namespace {
     // 预渲染一枚方块画框：透明底 + 顶部玻璃类型条。缓存复用。
     // 预渲染顶部玻璃类型条：每格式一色渐变（顶 +16% / 底 -14%，平滑过渡）
     // + 上半白光泽 + 斜向反光光带 + 1px 边缘高光 + 白描图标 + 纯白字。
-    // 顶角圆角比例与 GalleryOverlay 卡片一致。缓存复用。
+    // 全直角矩形（无圆角），条高/字号与 GalleryOverlay 类型条同比例。缓存复用。
     Gdiplus::Bitmap* CreateSquareFrameBmp(const std::wstring& extUpper, int cx) {
         Gdiplus::Bitmap* frame = new Gdiplus::Bitmap(cx, cx, PixelFormat32bppARGB);
         Gdiplus::Graphics g(frame);
@@ -599,9 +599,7 @@ namespace {
         g.Clear(Gdiplus::Color(0, 0, 0, 0)); // 透明底
 
         const float scale = (float)cx / 140.0f;          // 效果图基准 140px 单元格
-        const float barH = ((float)cx < 110.0f ? 16.0f : 20.0f) * scale;
-        const float r = 6.0f * scale;
-        const float d = r * 2.0f;
+        const float barH = ((float)cx < 110.0f ? 20.0f : 25.0f) * scale;
 
         const uint32_t rgb = QuickView::FormatBarColors::ColorFor(extUpper);
         const BYTE cr = (BYTE)((rgb >> 16) & 0xFF), cg = (BYTE)((rgb >> 8) & 0xFF), cb = (BYTE)(rgb & 0xFF);
@@ -610,12 +608,8 @@ namespace {
         const BYTE lb = (BYTE)(cb + (255 - cb) * 0.16f);
         const BYTE dr = (BYTE)(cr * 0.86f), dg = (BYTE)(cg * 0.86f), db = (BYTE)(cb * 0.86f);
 
-        // 顶部两角圆角路径
-        Gdiplus::GraphicsPath path;
-        path.AddArc(0.0f, 0.0f, d, d, 180.0f, 90.0f);
-        path.AddArc((Gdiplus::REAL)cx - d, 0.0f, d, d, 270.0f, 90.0f);
-        path.AddLine((Gdiplus::REAL)cx, barH, 0.0f, barH);
-        path.CloseFigure();
+        // 角标全直角：整条一个矩形（无圆角）
+        const Gdiplus::RectF barRect(0.0f, 0.0f, (Gdiplus::REAL)cx, barH);
 
         // 1. 底色渐变（平滑过渡）
         Gdiplus::LinearGradientBrush brBase(
@@ -629,7 +623,7 @@ namespace {
             Gdiplus::REAL pos[3] = {0.0f, 0.5f, 1.0f};
             brBase.SetInterpolationColors(cols, pos, 3);
         }
-        g.FillPath(&brBase, &path);
+        g.FillRectangle(&brBase, barRect);
 
         // 2. 上半白光泽 + 下半轻压暗
         {
@@ -644,7 +638,7 @@ namespace {
                                       Gdiplus::Color(38, 0, 0, 0)};
             Gdiplus::REAL pos[5] = {0.0f, 0.42f, 0.54f, 0.80f, 1.0f};
             brGloss.SetInterpolationColors(cols, pos, 5);
-            g.FillPath(&brGloss, &path);
+            g.FillRectangle(&brGloss, barRect);
         }
 
         // 3. 斜向反光光带（左下 → 右上）
@@ -658,19 +652,19 @@ namespace {
                                       Gdiplus::Color(0, 255, 255, 255)};
             Gdiplus::REAL pos[4] = {0.30f, 0.44f, 0.53f, 0.66f};
             brStreak.SetInterpolationColors(cols, pos, 4);
-            g.FillPath(&brStreak, &path);
+            g.FillRectangle(&brStreak, barRect);
         }
 
-        // 4. 边缘高光 + 顶部镜面线
+        // 4. 边缘高光 + 顶部镜面线（直角）
         Gdiplus::Pen penEdge(Gdiplus::Color(64, 255, 255, 255), 1.0f * scale);
-        g.DrawPath(&penEdge, &path);
+        g.DrawRectangle(&penEdge, 0.0f, 0.0f, (Gdiplus::REAL)cx, barH);
         Gdiplus::Pen penTop(Gdiplus::Color(128, 255, 255, 255), 1.0f * scale);
-        g.DrawLine(&penTop, r, 0.5f * scale, (Gdiplus::REAL)cx - r, 0.5f * scale);
+        g.DrawLine(&penTop, 1.0f * scale, 0.5f * scale, (Gdiplus::REAL)cx - 1.0f * scale, 0.5f * scale);
 
         // 5. 图标（白描边图片图形）+ 名字（纯白字 + 投影）
         Gdiplus::Pen penIc(Gdiplus::Color(242, 255, 255, 255), 1.1f * scale);
-        const float ic = 11.0f * scale;
-        const float ix = 8.0f * scale;
+        const float ic = 14.0f * scale;
+        const float ix = 10.0f * scale;
         const float iy = (barH - ic) * 0.5f;
         g.DrawRectangle(&penIc, ix, iy, ic, ic);
         Gdiplus::SolidBrush brWhite(Gdiplus::Color(242, 255, 255, 255));
@@ -689,14 +683,14 @@ namespace {
         Gdiplus::StringFormat sf;
         sf.SetAlignment(Gdiplus::StringAlignmentNear);
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        const float tx = ix + ic + 7.0f * scale;
-        const float avail = (float)cx - tx - 6.0f * scale;
-        Gdiplus::Font idealFont(L"Segoe UI", 9.0f * scale, Gdiplus::FontStyleBold);
+        const float tx = ix + ic + 8.0f * scale;
+        const float avail = (float)cx - tx - 7.0f * scale;
+        Gdiplus::Font idealFont(L"Segoe UI", 11.0f * scale, Gdiplus::FontStyleBold);
         Gdiplus::RectF layout((Gdiplus::REAL)tx, 0.0f, (Gdiplus::REAL)avail, barH);
         Gdiplus::RectF bound;
         g.MeasureString(extUpper.c_str(), (INT)extUpper.length(), &idealFont, layout, &sf, &bound);
-        float sizePt = 9.0f * scale;
-        if (bound.Width > avail) sizePt = 9.0f * scale * (avail / bound.Width);
+        float sizePt = 11.0f * scale;
+        if (bound.Width > avail) sizePt = 11.0f * scale * (avail / bound.Width);
         Gdiplus::Font font(L"Segoe UI", sizePt, Gdiplus::FontStyleBold);
         Gdiplus::SolidBrush brShadow(Gdiplus::Color(89, 0, 0, 0));
         Gdiplus::RectF tr((Gdiplus::REAL)tx, 0.0f, (Gdiplus::REAL)avail, barH);
@@ -806,7 +800,7 @@ namespace {
             g.Clear(cardBgColor);
 
             // 图片区让出顶部玻璃类型条（条高与 GalleryOverlay 同比例），主体在条下居中
-            const float barH = ((float)W < 110.0f ? 16.0f : 20.0f) * ((float)W / 140.0f);
+            const float barH = ((float)W < 110.0f ? 20.0f : 25.0f) * ((float)W / 140.0f);
             const float margin = ((float)W * 0.045f);
             const float availW = (float)W - margin * 2.0f;
             const float availH = (float)W - barH - margin * 2.0f;
