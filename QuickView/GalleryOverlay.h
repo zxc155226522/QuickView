@@ -212,6 +212,11 @@ private:
   ComPtr<IDWriteTextFormat> m_textFormatBadge; // For the "+RAW" pairing badge
   ComPtr<IDWriteTextFormat> m_textFormatBar;   // For the glass type bar (left-aligned)
   ComPtr<IDWriteInlineObject> m_barEllipsis;   // 类型条长标签省略号（窄格子不溢出）
+  // 类型条字号：窄格子按可用宽度缩字号，档位/实测宽度都缓存（标签集合有限）
+  std::map<int, ComPtr<IDWriteTextFormat>> m_barFonts;
+  std::map<std::wstring, float> m_barLabelWidths;
+  IDWriteTextFormat *GetBarTextFormat(float sizePt);
+  float MeasureBarLabelWidth(const std::wstring &label);
   // 类型条（实色玻璃）画笔缓存：颜色无关层只随 DC/scale/条宽重建
   float m_barBrushScale = 0.f;
   float m_barBrushCellW = 0.f;

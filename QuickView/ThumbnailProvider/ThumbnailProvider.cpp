@@ -662,9 +662,11 @@ namespace {
         g.DrawLine(&penTop, 1.0f * scale, 0.5f * scale, (Gdiplus::REAL)cx - 1.0f * scale, 0.5f * scale);
 
         // 5. 图标（白描边图片图形）+ 名字（纯白字 + 投影）
+        //    窄缩略图压缩图标与边距，把宽度让给文字，缩小也看得清
+        const bool narrow = ((float)cx < 110.0f);
         Gdiplus::Pen penIc(Gdiplus::Color(242, 255, 255, 255), 1.1f * scale);
-        const float ic = 14.0f * scale;
-        const float ix = 10.0f * scale;
+        const float ic = (narrow ? 11.0f : 14.0f) * scale;
+        const float ix = (narrow ? 7.0f : 10.0f) * scale;
         const float iy = (barH - ic) * 0.5f;
         g.DrawRectangle(&penIc, ix, iy, ic, ic);
         Gdiplus::SolidBrush brWhite(Gdiplus::Color(242, 255, 255, 255));
@@ -683,7 +685,7 @@ namespace {
         Gdiplus::StringFormat sf;
         sf.SetAlignment(Gdiplus::StringAlignmentNear);
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        const float tx = ix + ic + 8.0f * scale;
+        const float tx = ix + ic + (narrow ? 6.0f : 8.0f) * scale;
         const float avail = (float)cx - tx - 7.0f * scale;
         Gdiplus::Font idealFont(L"Segoe UI", 11.0f * scale, Gdiplus::FontStyleBold);
         Gdiplus::RectF layout((Gdiplus::REAL)tx, 0.0f, (Gdiplus::REAL)avail, barH);

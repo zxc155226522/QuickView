@@ -590,6 +590,8 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
         m_textFormatBadge.Reset();
         m_textFormatBar.Reset();
         m_barEllipsis.Reset();
+        m_barFonts.clear();
+        m_barLabelWidths.clear();
         lastScale = g_uiScale;
     }
     if (!m_dwriteFactory) {
@@ -604,7 +606,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             m_textFormatBadge->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             m_textFormatBadge->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
-        m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.0f * g_uiScale, AppStrings::CurrentLocale, &m_textFormatBar);
+        m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.0f * g_uiScale, AppStrings::CurrentLocale, &m_textFormatBar);
         if (m_textFormatBar) {
             m_textFormatBar->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             m_textFormatBar->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -1984,6 +1986,47 @@ ID2D1LinearGradientBrush *GalleryOverlay::GetBarColorBrush(ID2D1DeviceContext *p
     return ins.first->second.Get();
 }
 
+// 类型条字号档位（0.5pt 一档，复用 TextFormat；粗体 + 省略号兜底）
+IDWriteTextFormat *GalleryOverlay::GetBarTextFormat(float sizePt) {
+    if (!m_dwriteFactory) return m_textFormatBar.Get();
+    if (sizePt < 1.0f) sizePt = 1.0f;
+    const int key = (int)(sizePt * 2.0f + 0.5f);
+    auto it = m_barFonts.find(key);
+    if (it != m_barFonts.end()) return it->second.Get();
+    ComPtr<IDWriteTextFormat> fmt;
+    if (FAILED(m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, (float)key * 0.5f,
+            AppStrings::CurrentLocale, &fmt)) || !fmt) {
+        return m_textFormatBar.Get();
+    }
+    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    if (m_barEllipsis) {
+        DWRITE_TRIMMING trim = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        fmt->SetTrimming(&trim, m_barEllipsis.Get());
+    }
+    auto ins = m_barFonts.emplace(key, fmt);
+    return ins.first->second.Get();
+}
+
+// 标签在基准字号（m_textFormatBar）下的实测宽度：按扩展名缓存，避免每帧建 layout
+float GalleryOverlay::MeasureBarLabelWidth(const std::wstring &label) {
+    auto it = m_barLabelWidths.find(label);
+    if (it != m_barLabelWidths.end()) return it->second;
+    float w = 0.0f;
+    if (m_dwriteFactory && m_textFormatBar && !label.empty()) {
+        ComPtr<IDWriteTextLayout> layout;
+        if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(label.c_str(), (UINT32)label.length(),
+                m_textFormatBar.Get(), 4096.0f, 256.0f, &layout)) && layout) {
+            DWRITE_TEXT_METRICS tm{};
+            if (SUCCEEDED(layout->GetMetrics(&tm))) w = tm.width;
+        }
+    }
+    m_barLabelWidths.emplace(label, w);
+    return w;
+}
+
 // 顶部类型条：实色玻璃（每格式一色渐变 + 上半光泽 + 斜向反光光带 + 边缘高光）
 void GalleryOverlay::DrawGlassTypeBar(ID2D1DeviceContext *pDC, const D2D1_RECT_F &cellRect,
                                       const std::wstring &label, const D2D1_COLOR_F &color,
@@ -2028,9 +2071,13 @@ void GalleryOverlay::DrawGlassTypeBar(ID2D1DeviceContext *pDC, const D2D1_RECT_F
                   m_brushBg.Get(), 1.0f * scale);
 
     // 5. 图标（白描边图片图形）+ 名字（纯白字 + 投影）
+    //    窄格子压缩图标与边距，再按可用宽度自动缩字号 —— 缩小也看得清、且完整显示
     if (!m_textFormatBar) return;
-    const float ic = 14.0f * scale;
-    const float ix = cellRect.left + 10.0f * scale;
+    const bool narrow = (cellW < 110.0f * scale);
+    const float ic = (narrow ? 11.0f : 14.0f) * scale;
+    const float leftPad = (narrow ? 7.0f : 10.0f) * scale;
+    const float gap = (narrow ? 6.0f : 8.0f) * scale;
+    const float ix = cellRect.left + leftPad;
     const float iy = cellRect.top + (barH - ic) * 0.5f;
     m_brushBg->SetColor(D2D1::ColorF(1, 1, 1, 0.95f * progress));
     m_brushBg->SetOpacity(1.0f);
@@ -2049,14 +2096,23 @@ void GalleryOverlay::DrawGlassTypeBar(ID2D1DeviceContext *pDC, const D2D1_RECT_F
     for (size_t k = 0; k + 1 < ARRAYSIZE(pts); ++k)
         pDC->DrawLine(pts[k], pts[k + 1], m_brushBg.Get(), 1.2f * scale);
 
-    // 名字（阴影 + 白字），右边界留白给省略号
-    D2D1_RECT_F tr = D2D1::RectF(ix + ic + 8.0f * scale, cellRect.top,
-                                 cellRect.right - 4.0f * scale, cellRect.top + barH);
+    // 名字（阴影 + 白字）：先按基准字号实测宽度，放不下就等比缩字号（完整显示优先）
+    const float basePt = 11.0f * scale;
+    const float textX = ix + ic + gap;
+    const float availW = cellRect.right - 4.0f * scale - textX;
+    float fontPt = basePt;
+    const float measured = MeasureBarLabelWidth(label);
+    if (measured > 0.0f && availW > 0.0f && measured > availW)
+        fontPt = (std::max)(6.0f * scale, basePt * (availW / measured));
+    IDWriteTextFormat *barFmt = (fontPt >= basePt - 0.01f) ? m_textFormatBar.Get() : GetBarTextFormat(fontPt);
+    if (!barFmt) return;
+
+    D2D1_RECT_F tr = D2D1::RectF(textX, cellRect.top, cellRect.right - 4.0f * scale, cellRect.top + barH);
     D2D1_RECT_F trSh = D2D1::RectF(tr.left, tr.top + 1.0f * scale, tr.right, tr.bottom + 1.0f * scale);
     m_brushBg->SetColor(D2D1::ColorF(0, 0, 0, 0.35f * progress));
-    pDC->DrawText(label.c_str(), (UINT32)label.length(), m_textFormatBar.Get(), trSh, m_brushBg.Get());
+    pDC->DrawText(label.c_str(), (UINT32)label.length(), barFmt, trSh, m_brushBg.Get());
     m_brushBg->SetColor(D2D1::ColorF(1, 1, 1, 0.96f * progress));
-    pDC->DrawText(label.c_str(), (UINT32)label.length(), m_textFormatBar.Get(), tr, m_brushBg.Get());
+    pDC->DrawText(label.c_str(), (UINT32)label.length(), barFmt, tr, m_brushBg.Get());
 }
 
 int GalleryOverlay::HitTest(float x, float y) {
