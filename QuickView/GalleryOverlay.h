@@ -4,6 +4,7 @@
 #include "GeekIconRenderer.h"
 #include "ThumbnailManager.h"
 #include "pch.h"
+#include <map>
 
 
 enum class GalleryMode { Hidden, Filmstrip, FullGrid };
@@ -209,6 +210,20 @@ private:
   ComPtr<IDWriteTextFormat> m_textFormatStats; // For stats
   ComPtr<IDWriteTextFormat> m_textFormatOSD;   // For global stats
   ComPtr<IDWriteTextFormat> m_textFormatBadge; // For the "+RAW" pairing badge
+  ComPtr<IDWriteTextFormat> m_textFormatBar;   // For the glass type bar (left-aligned)
+  // 类型条（实色玻璃）画笔缓存：颜色无关层只随 DC/scale/条宽重建
+  float m_barBrushScale = 0.f;
+  float m_barBrushCellW = 0.f;
+  float m_barBrushBarH = 0.f;
+  void *m_barBrushDC = nullptr;
+  ComPtr<ID2D1LinearGradientBrush> m_barGlossBrush;  // 上半光泽 + 下半轻压暗
+  ComPtr<ID2D1LinearGradientBrush> m_barStreakBrush; // 斜向反光光带
+  std::map<uint32_t, ComPtr<ID2D1LinearGradientBrush>> m_barColorBrushes;
+  void EnsureBarBrushes(ID2D1DeviceContext *pDC, float scale, float cellW, float barH);
+  ID2D1LinearGradientBrush *GetBarColorBrush(ID2D1DeviceContext *pDC, const D2D1_COLOR_F &color, float barH);
+  void DrawGlassTypeBar(ID2D1DeviceContext *pDC, const D2D1_RECT_F &cellRect,
+                        const std::wstring &label, const D2D1_COLOR_F &color,
+                        float scale, float barH, float progress);
 
   // GeekGlass Support
   QuickView::UI::GeekGlass::GeekGlassEngine m_geekGlass;

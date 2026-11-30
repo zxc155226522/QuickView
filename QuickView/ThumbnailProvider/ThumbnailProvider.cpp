@@ -17,6 +17,7 @@
 #include <shobjidl.h>        // IShellItem / SIGDN_FILESYSPATH
 #include <shlwapi.h>
 #include <strsafe.h>
+#include "../FormatBarColors.h"
 
 #include <string>
 #include <vector>
@@ -514,21 +515,11 @@ namespace {
         });
     }
 
-    // 扩展名 -> 基础色（GDI+ Color，胶囊实色用）
+    // 扩展名 -> 基础色（GDI+ Color）：与 GalleryOverlay 类型条共用共享表
     Gdiplus::Color BadgeColorForGdi(const std::wstring& ext) {
-        auto in = [&](const wchar_t* s) -> bool {
-            return ext.size() == wcslen(s) && _wcsicmp(ext.c_str(), s) == 0;
-        };
-        if (in(L"PNG")||in(L"JPG")||in(L"JPEG")||in(L"BMP")||in(L"GIF")||in(L"WEBP")||in(L"HEIC")||in(L"TIF")||in(L"TIFF")) return Gdiplus::Color(16,185,129);
-        if (in(L"CR2")||in(L"CR3")||in(L"ARW")||in(L"NEF")||in(L"DNG")||in(L"RAF")||in(L"RW2")||in(L"ORF")) return Gdiplus::Color(139,92,246);
-        if (in(L"CDR")||in(L"CMX")||in(L"AI")||in(L"SVG")||in(L"SVGZ")||in(L"EPS")) return Gdiplus::Color(59,130,246);
-        if (in(L"PDF")||in(L"TXT")||in(L"DOC")||in(L"DOCX")||in(L"XLS")||in(L"XLSX")||in(L"PPT")||in(L"PPTX")) return Gdiplus::Color(239,68,68);
-        if (in(L"PLT")||in(L"DXF")||in(L"DWG")) return Gdiplus::Color(6,182,212);
-        if (in(L"MP4")||in(L"MOV")||in(L"AVI")||in(L"MKV")||in(L"WEBM")) return Gdiplus::Color(244,63,94);
-        if (in(L"MP3")||in(L"WAV")||in(L"FLAC")||in(L"OGG")||in(L"M4A")) return Gdiplus::Color(34,197,94);
-        if (in(L"ZIP")||in(L"RAR")||in(L"7Z")||in(L"TAR")) return Gdiplus::Color(245,158,11);
-        if (in(L"CPP")||in(L"H")||in(L"PY")||in(L"JS")||in(L"TS")||in(L"JSON")||in(L"XML")||in(L"HTML")) return Gdiplus::Color(99,102,241);
-        return Gdiplus::Color(100,116,139);
+        const uint32_t rgb = QuickView::FormatBarColors::ColorFor(ext);
+        return Gdiplus::Color(255, (BYTE)((rgb >> 16) & 0xFF), (BYTE)((rgb >> 8) & 0xFF),
+                              (BYTE)(rgb & 0xFF));
     }
 
     std::wstring GetExtUpper(const std::wstring& p) {
@@ -596,7 +587,10 @@ namespace {
         return h;
     }
 
-    // 预渲染一枚方块画框：透明底 + 右上角完整圆形类型徽章。缓存复用。
+    // 预渲染一枚方块画框：透明底 + 顶部玻璃类型条。缓存复用。
+    // 预渲染顶部玻璃类型条：每格式一色渐变（顶 +16% / 底 -14%，平滑过渡）
+    // + 上半白光泽 + 斜向反光光带 + 1px 边缘高光 + 白描图标 + 纯白字。
+    // 顶角圆角比例与 GalleryOverlay 卡片一致。缓存复用。
     Gdiplus::Bitmap* CreateSquareFrameBmp(const std::wstring& extUpper, int cx) {
         Gdiplus::Bitmap* frame = new Gdiplus::Bitmap(cx, cx, PixelFormat32bppARGB);
         Gdiplus::Graphics g(frame);
@@ -604,19 +598,111 @@ namespace {
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
         g.Clear(Gdiplus::Color(0, 0, 0, 0)); // 透明底
 
-        // 圆形直径占画布 38%（加大以保证小图下也能辨认格式），圆心内移 pad=cx*4%
-        // 保证圆完整不裁切；扩展名始终完整显示（放不下自动缩字号）。
-        const float kRadius = (float)cx * 0.19f;
-        const float kPad = (float)cx * 0.04f;
-        const float d = kRadius * 2.0f; // 圆直径
-        Gdiplus::Bitmap* badge = CreateBadgeBmp(extUpper, d);
-        if (badge) {
-            // 圆心 = (cx - R - pad, R + pad)；左上角 = (cx - d - pad, pad)
-            const float x = (float)cx - d - kPad;
-            const float y = kPad;
-            g.DrawImage(badge, x, y, d, d);
-            delete badge;
+        const float scale = (float)cx / 140.0f;          // 效果图基准 140px 单元格
+        const float barH = ((float)cx < 110.0f ? 16.0f : 20.0f) * scale;
+        const float r = 6.0f * scale;
+        const float d = r * 2.0f;
+
+        const uint32_t rgb = QuickView::FormatBarColors::ColorFor(extUpper);
+        const BYTE cr = (BYTE)((rgb >> 16) & 0xFF), cg = (BYTE)((rgb >> 8) & 0xFF), cb = (BYTE)(rgb & 0xFF);
+        const BYTE lr = (BYTE)(cr + (255 - cr) * 0.16f);
+        const BYTE lg = (BYTE)(cg + (255 - cg) * 0.16f);
+        const BYTE lb = (BYTE)(cb + (255 - cb) * 0.16f);
+        const BYTE dr = (BYTE)(cr * 0.86f), dg = (BYTE)(cg * 0.86f), db = (BYTE)(cb * 0.86f);
+
+        // 顶部两角圆角路径
+        Gdiplus::GraphicsPath path;
+        path.AddArc(0.0f, 0.0f, d, d, 180.0f, 90.0f);
+        path.AddArc((Gdiplus::REAL)cx - d, 0.0f, d, d, 270.0f, 90.0f);
+        path.AddLine((Gdiplus::REAL)cx, barH, 0.0f, barH);
+        path.CloseFigure();
+
+        // 1. 底色渐变（平滑过渡）
+        Gdiplus::LinearGradientBrush brBase(
+            Gdiplus::RectF(0.0f, 0.0f, (Gdiplus::REAL)cx, barH),
+            Gdiplus::Color(255, lr, lg, lb), Gdiplus::Color(255, dr, dg, db),
+            Gdiplus::LinearGradientModeVertical);
+        {
+            Gdiplus::Color cols[3] = {Gdiplus::Color(255, lr, lg, lb),
+                                      Gdiplus::Color(255, cr, cg, cb),
+                                      Gdiplus::Color(255, dr, dg, db)};
+            Gdiplus::REAL pos[3] = {0.0f, 0.5f, 1.0f};
+            brBase.SetInterpolationColors(cols, pos, 3);
         }
+        g.FillPath(&brBase, &path);
+
+        // 2. 上半白光泽 + 下半轻压暗
+        {
+            Gdiplus::LinearGradientBrush brGloss(
+                Gdiplus::RectF(0.0f, 0.0f, (Gdiplus::REAL)cx, barH),
+                Gdiplus::Color(0, 0, 0, 0), Gdiplus::Color(0, 0, 0, 0),
+                Gdiplus::LinearGradientModeVertical);
+            Gdiplus::Color cols[5] = {Gdiplus::Color(92, 255, 255, 255),
+                                      Gdiplus::Color(26, 255, 255, 255),
+                                      Gdiplus::Color(0, 255, 255, 255),
+                                      Gdiplus::Color(20, 0, 0, 0),
+                                      Gdiplus::Color(38, 0, 0, 0)};
+            Gdiplus::REAL pos[5] = {0.0f, 0.42f, 0.54f, 0.80f, 1.0f};
+            brGloss.SetInterpolationColors(cols, pos, 5);
+            g.FillPath(&brGloss, &path);
+        }
+
+        // 3. 斜向反光光带（左下 → 右上）
+        {
+            Gdiplus::LinearGradientBrush brStreak(
+                Gdiplus::PointF(0.0f, barH), Gdiplus::PointF((Gdiplus::REAL)cx, 0.0f),
+                Gdiplus::Color(0, 0, 0, 0), Gdiplus::Color(0, 0, 0, 0));
+            Gdiplus::Color cols[4] = {Gdiplus::Color(0, 255, 255, 255),
+                                      Gdiplus::Color(77, 255, 255, 255),
+                                      Gdiplus::Color(26, 255, 255, 255),
+                                      Gdiplus::Color(0, 255, 255, 255)};
+            Gdiplus::REAL pos[4] = {0.30f, 0.44f, 0.53f, 0.66f};
+            brStreak.SetInterpolationColors(cols, pos, 4);
+            g.FillPath(&brStreak, &path);
+        }
+
+        // 4. 边缘高光 + 顶部镜面线
+        Gdiplus::Pen penEdge(Gdiplus::Color(64, 255, 255, 255), 1.0f * scale);
+        g.DrawPath(&penEdge, &path);
+        Gdiplus::Pen penTop(Gdiplus::Color(128, 255, 255, 255), 1.0f * scale);
+        g.DrawLine(&penTop, r, 0.5f * scale, (Gdiplus::REAL)cx - r, 0.5f * scale);
+
+        // 5. 图标（白描边图片图形）+ 名字（纯白字 + 投影）
+        Gdiplus::Pen penIc(Gdiplus::Color(242, 255, 255, 255), 1.1f * scale);
+        const float ic = 11.0f * scale;
+        const float ix = 8.0f * scale;
+        const float iy = (barH - ic) * 0.5f;
+        g.DrawRectangle(&penIc, ix, iy, ic, ic);
+        Gdiplus::SolidBrush brWhite(Gdiplus::Color(242, 255, 255, 255));
+        g.FillEllipse(&brWhite, ix + ic * 0.24f, iy + ic * 0.26f, ic * 0.20f, ic * 0.20f);
+        const float m = ic / 12.0f;
+        Gdiplus::PointF mts[5] = {
+            Gdiplus::PointF(ix + 2.2f * m, iy + 9.3f * m),
+            Gdiplus::PointF(ix + 5.0f * m, iy + 6.5f * m),
+            Gdiplus::PointF(ix + 6.6f * m, iy + 8.0f * m),
+            Gdiplus::PointF(ix + 8.2f * m, iy + 6.3f * m),
+            Gdiplus::PointF(ix + 9.9f * m, iy + 8.0f * m),
+        };
+        g.DrawLines(&penIc, mts, 5);
+
+        // 名字（长标签自动缩字号，完整显示）
+        Gdiplus::StringFormat sf;
+        sf.SetAlignment(Gdiplus::StringAlignmentNear);
+        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        const float tx = ix + ic + 7.0f * scale;
+        const float avail = (float)cx - tx - 6.0f * scale;
+        Gdiplus::Font idealFont(L"Segoe UI", 9.0f * scale, Gdiplus::FontStyleBold);
+        Gdiplus::RectF layout((Gdiplus::REAL)tx, 0.0f, (Gdiplus::REAL)avail, barH);
+        Gdiplus::RectF bound;
+        g.MeasureString(extUpper.c_str(), (INT)extUpper.length(), &idealFont, layout, &sf, &bound);
+        float sizePt = 9.0f * scale;
+        if (bound.Width > avail) sizePt = 9.0f * scale * (avail / bound.Width);
+        Gdiplus::Font font(L"Segoe UI", sizePt, Gdiplus::FontStyleBold);
+        Gdiplus::SolidBrush brShadow(Gdiplus::Color(89, 0, 0, 0));
+        Gdiplus::RectF tr((Gdiplus::REAL)tx, 0.0f, (Gdiplus::REAL)avail, barH);
+        Gdiplus::RectF trSh((Gdiplus::REAL)tx, 1.0f * scale, (Gdiplus::REAL)avail, barH);
+        g.DrawString(extUpper.c_str(), (INT)extUpper.length(), &font, trSh, &sf, &brShadow);
+        g.DrawString(extUpper.c_str(), (INT)extUpper.length(), &font, tr, &sf, &brWhite);
         return frame;
     }
 
@@ -719,12 +805,14 @@ namespace {
             // 铺设整个正方形自适应黑白灰底板，保证 Explorer 以统一 1:1 正方形卡片渲染
             g.Clear(cardBgColor);
 
-            // 正方形卡片预留约4.5%内边距，使主体图案居中且四周有呼吸感，不贴紧边缘
+            // 图片区让出顶部玻璃类型条（条高与 GalleryOverlay 同比例），主体在条下居中
+            const float barH = ((float)W < 110.0f ? 16.0f : 20.0f) * ((float)W / 140.0f);
             const float margin = ((float)W * 0.045f);
-            const float avail = (float)W - margin * 2.0f;
-            const float scale = (std::min)(avail / (float)sw, avail / (float)sh);
+            const float availW = (float)W - margin * 2.0f;
+            const float availH = (float)W - barH - margin * 2.0f;
+            const float scale = (std::min)(availW / (float)sw, availH / (float)sh);
             const float dw = sw * scale, dh = sh * scale;
-            const float dx = (W - dw) * 0.5f, dy = (W - dh) * 0.5f;
+            const float dx = (W - dw) * 0.5f, dy = barH + ((float)W - barH - dh) * 0.5f;
 
             Gdiplus::Bitmap gSrc(sw, sh, bms.bmWidthBytes, PixelFormat32bppARGB, (BYTE*)bms.bmBits);
             g.DrawImage(&gSrc, dx, dy, dw, dh);
@@ -920,7 +1008,7 @@ public:
             return E_FAIL;
         }
         if (!hbmp) { DbgLog(L"  worker failed/timeout"); return E_FAIL; }
-        // 把原图等比缩放进统一方块画布（透明底 + 右上角类型胶囊角标，画框已缓存）。
+        // 把原图等比缩放进统一方块画布（顶部玻璃类型条画框已缓存，图片在条下方）。
         // 扩展名优先取真实文件名(m_realPath)，取不到再退回临时文件名的 magic 扩展名。
         std::wstring finalExt = GetExtUpper(m_realPath.empty() ? m_path : m_realPath);
         hbmp = ComposeSquareThumbnail(hbmp, finalExt, cx);

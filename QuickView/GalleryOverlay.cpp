@@ -1,4 +1,6 @@
 #include "pch.h"
+#include "FormatBarColors.h"
+
 #include "AppStrings.h"
 #include "GalleryOverlay.h"
 #include "Toolbar.h"
@@ -13,19 +15,12 @@
 #include <cwctype>
 
 namespace {
-// 类型角标配色：扩展名 -> 基础色（a=1），绘制时再乘 alpha
+// 类型条配色：与 ThumbnailProvider 缩略图共用共享表（每格式一色系，鲜艳档）
 D2D1_COLOR_F BadgeColorFor(const std::wstring& ext) {
-    auto in = [&](const wchar_t* s) { return _wcsicmp(ext.c_str(), s) == 0; };
-    if (in(L"PNG")||in(L"JPG")||in(L"JPEG")||in(L"BMP")||in(L"GIF")||in(L"WEBP")||in(L"HEIC")||in(L"TIF")||in(L"TIFF")) return D2D1::ColorF(0.063f,0.725f,0.514f); // 翠绿
-    if (in(L"CR2")||in(L"CR3")||in(L"ARW")||in(L"NEF")||in(L"DNG")||in(L"RAF")||in(L"RW2")||in(L"ORF")) return D2D1::ColorF(0.545f,0.361f,0.965f); // 紫(RAW)
-    if (in(L"CDR")||in(L"CMX")||in(L"AI")||in(L"SVG")||in(L"SVGZ")||in(L"EPS")) return D2D1::ColorF(0.231f,0.510f,0.965f); // 蓝(矢量)
-    if (in(L"PDF")||in(L"TXT")||in(L"DOC")||in(L"DOCX")||in(L"XLS")||in(L"XLSX")||in(L"PPT")||in(L"PPTX")) return D2D1::ColorF(0.937f,0.267f,0.267f); // 玫红(文档)
-    if (in(L"PLT")||in(L"DXF")||in(L"DWG")) return D2D1::ColorF(0.024f,0.714f,0.831f); // 青(CAD)
-    if (in(L"MP4")||in(L"MOV")||in(L"AVI")||in(L"MKV")||in(L"WEBM")) return D2D1::ColorF(0.957f,0.247f,0.369f); // 粉(视频)
-    if (in(L"MP3")||in(L"WAV")||in(L"FLAC")||in(L"OGG")||in(L"M4A")) return D2D1::ColorF(0.133f,0.773f,0.369f); // 绿(音频)
-    if (in(L"ZIP")||in(L"RAR")||in(L"7Z")||in(L"TAR")) return D2D1::ColorF(0.961f,0.620f,0.043f); // 琥珀(压缩)
-    if (in(L"CPP")||in(L"H")||in(L"PY")||in(L"JS")||in(L"TS")||in(L"JSON")||in(L"XML")||in(L"HTML")) return D2D1::ColorF(0.388f,0.400f,0.945f); // 靛(代码)
-    return D2D1::ColorF(0.392f,0.455f,0.545f); // 中性灰(兜底)
+    const uint32_t rgb = QuickView::FormatBarColors::ColorFor(ext);
+    return D2D1::ColorF(((rgb >> 16) & 0xFF) / 255.0f,
+                        ((rgb >> 8) & 0xFF) / 255.0f,
+                        (rgb & 0xFF) / 255.0f, 1.0f);
 }
 }
 
@@ -593,6 +588,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
         m_textFormatStats.Reset();
         m_textFormatOSD.Reset();
         m_textFormatBadge.Reset();
+        m_textFormatBar.Reset();
         lastScale = g_uiScale;
     }
     if (!m_dwriteFactory) {
@@ -606,6 +602,12 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
         if (m_textFormatBadge) {
             m_textFormatBadge->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             m_textFormatBadge->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 9.0f * g_uiScale, AppStrings::CurrentLocale, &m_textFormatBar);
+        if (m_textFormatBar) {
+            m_textFormatBar->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            m_textFormatBar->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            m_textFormatBar->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         }
     }
     
@@ -746,6 +748,8 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
         // Capping the maximum physical expansion pixels prevents giant thumbnails from ballooning and overlapping neighbors excessively
         float cw = cellRect.right - cellRect.left;
         float ch = cellRect.bottom - cellRect.top;
+        // 顶部类型条高度（小格子收窄到 16px）
+        const float barH = (ch < 110.0f * scale ? 16.0f : 20.0f) * scale;
         float expandW = 0.0f;
         float expandH = 0.0f;
         
@@ -804,10 +808,10 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             float cellW = cellRect.right - cellRect.left;
             float cellH = cellRect.bottom - cellRect.top;
 
-            // Inner padding so image doesn't touch cell edges
+            // Inner padding so image doesn't touch cell edges（图片让出顶部类型条）
             float innerPad = 3.0f * scale;
             float innerW = cellW - innerPad * 2.0f;
-            float innerH = cellH - innerPad * 2.0f;
+            float innerH = cellH - barH - innerPad * 2.0f;
             if (innerW < 1.0f) innerW = 1.0f;
             if (innerH < 1.0f) innerH = 1.0f;
 
@@ -837,7 +841,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
                 float drawW = bmpSize.width * fitScaleVal;
                 float drawH = bmpSize.height * fitScaleVal;
                 float fitX = cellRect.left + innerPad + (innerW - drawW) * 0.5f;
-                float fitY = cellRect.top + innerPad + (innerH - drawH) * 0.5f;
+                float fitY = cellRect.top + barH + innerPad + (innerH - drawH) * 0.5f;
                 D2D1_RECT_F fitRect = D2D1::RectF(fitX, fitY, fitX + drawW, fitY + drawH);
 
                 // [v6.0.8] Use DrawBitmap instead of CreateBitmapBrush + FillRoundedRectangle.
@@ -876,28 +880,12 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
                 --frameQueueBudget;
             }
         }
-        // [类型角标] 右上角悬浮胶囊，分类型配色；对所有文件生效（含占位方块）
-        // [v6.0.8] Use pre-computed badge cache instead of per-item string ops
+        // [类型条] 顶部整宽实色玻璃条：每格式一色 + 反光高光（效果图 v2 定稿）
         {
             int bi = i - visStart;
             if (bi >= 0 && bi < (int)visBadges.size() && visBadges[bi].valid) {
                 const auto& badgeInfo = visBadges[bi];
-                const float bw = (8.0f + 6.5f * (float)badgeInfo.label.length()) * g_uiScale;
-                const float bh = 15.0f * g_uiScale;
-                const float bm = 5.0f * g_uiScale;
-                const float br = bh * 0.5f; // 胶囊：圆角=半高，两端半圆
-                D2D1_RECT_F badge = D2D1::RectF(cellRect.right - bm - bw, cellRect.top + bm,
-                                               cellRect.right - bm, cellRect.top + bm + bh);
-                m_brushBg->SetColor(D2D1::ColorF(badgeInfo.color.r, badgeInfo.color.g, badgeInfo.color.b, 0.66f));
-                m_brushBg->SetOpacity(m_transitionProgress);
-                pDC->FillRoundedRectangle(D2D1::RoundedRect(badge, br, br), m_brushBg.Get());
-
-                D2D1_COLOR_F prevTxt = m_brushText->GetColor();
-                m_brushText->SetColor(D2D1::ColorF(D2D1::ColorF::White));
-                m_brushText->SetOpacity(m_transitionProgress * 0.95f);
-                pDC->DrawText(badgeInfo.label.c_str(), (UINT32)badgeInfo.label.length(), m_textFormatBadge.Get(), badge, m_brushText.Get());
-                m_brushText->SetColor(prevTxt);
-                m_brushText->SetOpacity(1.0f);
+                DrawGlassTypeBar(pDC, cellRect, badgeInfo.label, badgeInfo.color, scale, barH, m_transitionProgress);
             }
         }
     };
@@ -1921,6 +1909,153 @@ D2D1_RECT_F GalleryOverlay::GetItemRect(int index, float winW) const {
     float ch = filmCellH + (gridCellH - filmCellH) * m_gridProgress;
     
     return D2D1::RectF(cx, cy, cx + cw, cy + ch);
+}
+
+// 类型条画笔缓存：颜色无关层随 DC/scale/条宽重建
+void GalleryOverlay::EnsureBarBrushes(ID2D1DeviceContext *pDC, float scale, float cellW, float barH) {
+    const bool dirty = (m_barBrushDC != static_cast<void *>(pDC)) ||
+                       fabsf(m_barBrushScale - scale) >= 0.001f ||
+                       fabsf(m_barBrushBarH - barH) >= 0.01f ||
+                       fabsf(m_barBrushCellW - cellW) >= 0.5f;
+    if (!dirty && m_barGlossBrush) return;
+    m_barBrushDC = static_cast<void *>(pDC);
+    m_barBrushScale = scale;
+    m_barBrushBarH = barH;
+    m_barBrushCellW = cellW;
+    m_barColorBrushes.clear();
+
+    // 上半光泽 → 下半轻压暗（玻璃顶面）
+    D2D1_GRADIENT_STOP gloss[] = {
+        {0.0f,  D2D1::ColorF(1, 1, 1, 0.36f)},
+        {0.42f, D2D1::ColorF(1, 1, 1, 0.10f)},
+        {0.54f, D2D1::ColorF(1, 1, 1, 0.0f)},
+        {0.80f, D2D1::ColorF(0, 0, 0, 0.08f)},
+        {1.0f,  D2D1::ColorF(0, 0, 0, 0.15f)},
+    };
+    ComPtr<ID2D1GradientStopCollection> gs;
+    if (SUCCEEDED(pDC->CreateGradientStopCollection(gloss, ARRAYSIZE(gloss), &gs))) {
+        pDC->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, barH)),
+            gs.Get(), &m_barGlossBrush);
+    }
+
+    // 斜向反光光带（左下 → 右上）
+    D2D1_GRADIENT_STOP streak[] = {
+        {0.30f, D2D1::ColorF(1, 1, 1, 0.0f)},
+        {0.44f, D2D1::ColorF(1, 1, 1, 0.30f)},
+        {0.53f, D2D1::ColorF(1, 1, 1, 0.10f)},
+        {0.66f, D2D1::ColorF(1, 1, 1, 0.0f)},
+    };
+    gs.Reset();
+    if (SUCCEEDED(pDC->CreateGradientStopCollection(streak, ARRAYSIZE(streak), &gs))) {
+        pDC->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, barH), D2D1::Point2F(cellW, 0)),
+            gs.Get(), &m_barStreakBrush);
+    }
+}
+
+// 每格式颜色渐变（顶 +16% 提亮 / 中基色 / 底 -14% 压暗，过渡平滑）
+ID2D1LinearGradientBrush *GalleryOverlay::GetBarColorBrush(ID2D1DeviceContext *pDC, const D2D1_COLOR_F &color, float barH) {
+    const uint32_t key = (uint32_t(color.r * 255.f) << 16) | (uint32_t(color.g * 255.f) << 8) | uint32_t(color.b * 255.f);
+    auto it = m_barColorBrushes.find(key);
+    if (it != m_barColorBrushes.end()) return it->second.Get();
+    D2D1_COLOR_F top = D2D1::ColorF(std::min(1.0f, color.r + (1.0f - color.r) * 0.16f),
+                                    std::min(1.0f, color.g + (1.0f - color.g) * 0.16f),
+                                    std::min(1.0f, color.b + (1.0f - color.b) * 0.16f), 1.0f);
+    D2D1_COLOR_F bot = D2D1::ColorF(color.r * 0.86f, color.g * 0.86f, color.b * 0.86f, 1.0f);
+    D2D1_GRADIENT_STOP stops[] = {
+        {0.0f, top},
+        {0.5f, D2D1::ColorF(color.r, color.g, color.b, 1.0f)},
+        {1.0f, bot},
+    };
+    ComPtr<ID2D1GradientStopCollection> gs;
+    if (FAILED(pDC->CreateGradientStopCollection(stops, ARRAYSIZE(stops), &gs))) return nullptr;
+    ComPtr<ID2D1LinearGradientBrush> brush;
+    if (FAILED(pDC->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, barH)),
+            gs.Get(), &brush))) return nullptr;
+    auto ins = m_barColorBrushes.emplace(key, brush);
+    return ins.first->second.Get();
+}
+
+// 顶部类型条：实色玻璃（每格式一色渐变 + 上半光泽 + 斜向反光光带 + 边缘高光）
+void GalleryOverlay::DrawGlassTypeBar(ID2D1DeviceContext *pDC, const D2D1_RECT_F &cellRect,
+                                      const std::wstring &label, const D2D1_COLOR_F &color,
+                                      float scale, float barH, float progress) {
+    const float cellW = cellRect.right - cellRect.left;
+    EnsureBarBrushes(pDC, scale, cellW, barH);
+    ID2D1LinearGradientBrush *colorBrush = GetBarColorBrush(pDC, color, barH);
+    if (!colorBrush || !m_barGlossBrush) return;
+
+    const float r = 6.0f * scale;
+    // 顶部两角圆润：圆角矩形打底，底部 6px 用方块补齐（同一笔刷同一坐标系，接缝无痕）
+    D2D1_ROUNDED_RECT rrBar = D2D1::RoundedRect(
+        D2D1::RectF(cellRect.left, cellRect.top, cellRect.right, cellRect.top + barH), r, r);
+    D2D1_RECT_F sqPatch = D2D1::RectF(cellRect.left, cellRect.top + barH - r, cellRect.right, cellRect.top + barH);
+
+    auto fillLayer = [&](ID2D1Brush *brush) {
+        pDC->FillRoundedRectangle(rrBar, brush);
+        pDC->FillRectangle(sqPatch, brush);
+    };
+
+    // 1. 每格式颜色渐变
+    colorBrush->SetTransform(D2D1::Matrix3x2F::Translation(cellRect.left, cellRect.top));
+    colorBrush->SetOpacity(progress);
+    fillLayer(colorBrush);
+    // 2. 上半光泽 + 下半轻压暗
+    if (m_barGlossBrush) {
+        m_barGlossBrush->SetTransform(D2D1::Matrix3x2F::Translation(cellRect.left, cellRect.top));
+        m_barGlossBrush->SetOpacity(progress);
+        fillLayer(m_barGlossBrush.Get());
+    }
+    // 3. 斜向反光光带
+    if (m_barStreakBrush) {
+        m_barStreakBrush->SetTransform(D2D1::Matrix3x2F::Translation(cellRect.left, cellRect.top));
+        m_barStreakBrush->SetOpacity(progress);
+        fillLayer(m_barStreakBrush.Get());
+    }
+    // 4. 边缘高光（1px 内描边，跟随顶部圆角）+ 顶部镜面线
+    m_brushBg->SetColor(D2D1::ColorF(1, 1, 1, 0.25f * progress));
+    m_brushBg->SetOpacity(1.0f);
+    D2D1_ROUNDED_RECT rrEdge = D2D1::RoundedRect(
+        D2D1::RectF(cellRect.left + 0.5f * scale, cellRect.top + 0.5f * scale,
+                    cellRect.right - 0.5f * scale, cellRect.top + barH - 0.5f * scale),
+        r * 0.85f, r * 0.85f);
+    pDC->DrawRoundedRectangle(rrEdge, m_brushBg.Get(), 1.0f * scale);
+    m_brushBg->SetColor(D2D1::ColorF(1, 1, 1, 0.5f * progress));
+    pDC->DrawLine(D2D1::Point2F(cellRect.left + r, cellRect.top + 0.5f * scale),
+                  D2D1::Point2F(cellRect.right - r, cellRect.top + 0.5f * scale),
+                  m_brushBg.Get(), 1.0f * scale);
+
+    // 5. 图标（白描边图片图形）+ 名字（纯白字 + 投影）
+    if (!m_textFormatBar) return;
+    const float ic = 11.0f * scale;
+    const float ix = cellRect.left + 8.0f * scale;
+    const float iy = cellRect.top + (barH - ic) * 0.5f;
+    m_brushBg->SetColor(D2D1::ColorF(1, 1, 1, 0.95f * progress));
+    m_brushBg->SetOpacity(1.0f);
+    pDC->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(ix, iy, ix + ic, iy + ic), 1.8f * scale, 1.8f * scale),
+                              m_brushBg.Get(), 1.1f * scale);
+    pDC->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ix + ic * 0.34f, iy + ic * 0.36f), ic * 0.10f, ic * 0.10f),
+                     m_brushBg.Get());
+    const float m = ic / 12.0f;
+    D2D1_POINT_2F pts[] = {
+        D2D1::Point2F(ix + 2.2f * m, iy + 9.3f * m),
+        D2D1::Point2F(ix + 5.0f * m, iy + 6.5f * m),
+        D2D1::Point2F(ix + 6.6f * m, iy + 8.0f * m),
+        D2D1::Point2F(ix + 8.2f * m, iy + 6.3f * m),
+        D2D1::Point2F(ix + 9.9f * m, iy + 8.0f * m),
+    };
+    for (size_t k = 0; k + 1 < ARRAYSIZE(pts); ++k)
+        pDC->DrawLine(pts[k], pts[k + 1], m_brushBg.Get(), 1.2f * scale);
+
+    // 名字（阴影 + 白字）
+    D2D1_RECT_F tr = D2D1::RectF(ix + ic + 7.0f * scale, cellRect.top, cellRect.right, cellRect.top + barH);
+    D2D1_RECT_F trSh = D2D1::RectF(tr.left, tr.top + 1.0f * scale, tr.right, tr.bottom + 1.0f * scale);
+    m_brushBg->SetColor(D2D1::ColorF(0, 0, 0, 0.35f * progress));
+    pDC->DrawText(label.c_str(), (UINT32)label.length(), m_textFormatBar.Get(), trSh, m_brushBg.Get());
+    m_brushBg->SetColor(D2D1::ColorF(1, 1, 1, 0.96f * progress));
+    pDC->DrawText(label.c_str(), (UINT32)label.length(), m_textFormatBar.Get(), tr, m_brushBg.Get());
 }
 
 int GalleryOverlay::HitTest(float x, float y) {
