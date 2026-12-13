@@ -380,6 +380,14 @@ target_link_libraries(QuickView PRIVATE
 )
 
 # ============================================================================
+# CDR viewport math regression tests (no external test framework required)
+# ============================================================================
+enable_testing()
+add_executable(QuickViewCdrViewportTests EXCLUDE_FROM_ALL tests/CdrViewportTests.cpp)
+target_include_directories(QuickViewCdrViewportTests PRIVATE QuickView)
+add_test(NAME QuickViewCdrViewportTests COMMAND QuickViewCdrViewportTests)
+
+# ============================================================================
 # Unit Tests (Optional - requires gtest)
 # ============================================================================
 find_package(GTest CONFIG QUIET)

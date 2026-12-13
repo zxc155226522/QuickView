@@ -164,11 +164,10 @@ private:
     std::condition_variable m_cv;
     std::optional<AsyncRasterizeRequest> m_pendingRequest;
     std::optional<AsyncRasterizeResult> m_latestResult;
-    // [Viewport raster] Parsed resvg tree cache: re-parsing a >100MB CDR SVG
-    // per zoom/pan step costs seconds; the tree is reused across requests for
-    // the same source buffer (token = svgSrc pointer). Worker-thread only.
+    // [Viewport raster] Keep the parsed tree's source alive so allocator address
+    // reuse cannot make a different SVG look identical. Worker-thread only.
     struct resvg_render_tree* m_cachedTree = nullptr;
-    const void* m_cachedTreeToken = nullptr;
+    std::shared_ptr<const RawImageFrame::SvgData> m_cachedTreeSource;
     uint64_t m_nextRequestId = 0;
     bool m_stopping = false;
     std::atomic<bool> m_busy{false};

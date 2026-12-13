@@ -31,6 +31,7 @@ static constexpr const char* CURRENT_MODULE = "Main";
 #include "AppContext.h"
 #include "CompareController.h"
 #include "ImageViewportLayout.h"
+#include "CdrViewportGeometry.h"
 #include "DialogController.h"
 #include "ZoomAnimation.h"
 #include "ColorMath.h"
@@ -5926,54 +5927,39 @@ static bool ComputeMupdfViewport(const ImageResource& res, float winW,
                                  MupdfViewRects& out) {
     if (!res.isMupdf || !res.mupdfSrc || res.svgW <= 0.0f || res.svgH <= 0.0f)
         return false;
-    // [Origin Fix] canvas center = root viewBox origin + size/2 (off-page CDR
-    // expansion yields e.g. viewBox="0 -299.8 ..."; never assume (0,0)).
-    const double orgX = (double)res.svgViewBoxX;
-    const double orgY = (double)res.svgViewBoxY;
     const ImageViewportLayout viewport = ComputeImageViewportLayout(winW, winH);
     if (viewport.Width <= 0.0f || viewport.Height <= 0.0f) return false;
-    const float k = baseFit * GetPaneContext(PaneSlot::Primary).view.Zoom;
-    if (k <= 0.0f) return false;
+    const auto& pane = GetPaneContext(PaneSlot::Primary);
+    const float scale = baseFit * pane.view.Zoom;
+    if (scale <= 0.0f) return false;
 
-    // 与 SyncDCompState 的 win(p) = winCenter + svgPan + k*(p - svgCenter) 一致：
-    // 用窗口坐标反解可视矩形（svgPan = Pan + CenterOffset）。
-    const float panX = GetPaneContext(PaneSlot::Primary).view.PanX;
-    const float panY = GetPaneContext(PaneSlot::Primary).view.PanY;
-    const float panOffX = panX + viewport.CenterOffsetX;
-    const float panOffY = panY + viewport.CenterOffsetY;
-    double visX = (orgX + (double)res.svgW * 0.5) +
-                  ((double)viewport.Left - (double)winW * 0.5 - (double)panOffX) / k;
-    double visY = (orgY + (double)res.svgH * 0.5) +
-                  ((double)viewport.Top - (double)winH * 0.5 - (double)panOffY) / k;
-    double visW = viewport.Width / k;
-    double visH = viewport.Height / k;
+    const MupdfExtentRect extent = ComputeMupdfDrawableExtent(res);
+    QuickView::CdrViewportGeometry::Request request;
+    request.viewBox = {(double)res.svgViewBoxX, (double)res.svgViewBoxY,
+                       (double)res.svgW, (double)res.svgH};
+    request.extent = {extent.x, extent.y, extent.w, extent.h};
+    request.windowWidth = winW;
+    request.windowHeight = winH;
+    request.viewportLeft = viewport.Left;
+    request.viewportTop = viewport.Top;
+    request.viewportWidth = viewport.Width;
+    request.viewportHeight = viewport.Height;
+    request.panX = (double)pane.view.PanX + viewport.CenterOffsetX;
+    request.panY = (double)pane.view.PanY + viewport.CenterOffsetY;
+    request.scale = scale;
+    request.margin = kMupdfViewMargin;
 
-    // [Content Extent] 可视区收敛到 R：R 外保证无内容，无需渲染/覆盖。
-    const MupdfExtentRect ext = ComputeMupdfDrawableExtent(res);
-    const double visX2 = (std::max)(visX, ext.x);
-    const double visY2 = (std::max)(visY, ext.y);
-    const double visXe = (std::min)(visX + visW, ext.x + ext.w);
-    const double visYe = (std::min)(visY + visH, ext.y + ext.h);
-    if (visXe <= visX2 || visYe <= visY2) return false; // 可视区完全在 R 外
-    visX = visX2; visY = visY2;
-    visW = visXe - visX2; visH = visYe - visY2;
-
-    // 裁剪区 = 可视区外扩余量，再收敛到 R。可视区与裁剪区都 ⊆ R，后续
-    // "可视区 ⊆ 位图裁剪"的严格包含判定在贴边处不会自激。
-    double cropX = visX - visW * kMupdfViewMargin;
-    double cropY = visY - visH * kMupdfViewMargin;
-    const double cropXe =
-        (std::min)(visX + visW + visW * kMupdfViewMargin, ext.x + ext.w);
-    const double cropYe =
-        (std::min)(visY + visH + visH * kMupdfViewMargin, ext.y + ext.h);
-    cropX = (std::max)(cropX, ext.x);
-    cropY = (std::max)(cropY, ext.y);
-    if (cropXe <= cropX || cropYe <= cropY) return false;
-
-    out.visX = visX; out.visY = visY; out.visW = visW; out.visH = visH;
-    out.cropX = cropX; out.cropY = cropY;
-    out.cropW = cropXe - cropX; out.cropH = cropYe - cropY;
-    out.pxPerUnit = k;
+    QuickView::CdrViewportGeometry::Result geometry;
+    if (!QuickView::CdrViewportGeometry::Compute(request, geometry)) return false;
+    out.visX = geometry.visible.x;
+    out.visY = geometry.visible.y;
+    out.visW = geometry.visible.width;
+    out.visH = geometry.visible.height;
+    out.cropX = geometry.crop.x;
+    out.cropY = geometry.crop.y;
+    out.cropW = geometry.crop.width;
+    out.cropH = geometry.crop.height;
+    out.pxPerUnit = geometry.pixelsPerUnit;
     return true;
 }
 
@@ -5990,50 +5976,47 @@ MupdfInFlight g_mupdfInFlight;
 
 static void ResetMupdfInFlight() { g_mupdfInFlight = MupdfInFlight{}; }
 
-// 检查当前裁剪位图是否仍覆盖可视区域、分辨率是否够用；不足则提交视口重渲。
-// 从 SyncDCompState 每帧调用；提交用 shared_ptr 不拷贝 SVG。|baseFit| 必须传
-// SyncDCompState 实际使用的那份（含幻灯片 0.85 之类的修正），保证放置与采样
-// 同一坐标基准。
 static void TrySubmitMupdfViewport(HWND hwnd, float winW, float winH,
-                                   float baseFit) {
+                                   float baseFit, bool forceInitial = false) {
     auto& pane = GetPaneContext(PaneSlot::Primary);
     auto& res = pane.resource;
-    if (!res.isMupdf || !res.mupdfSrc || !res.bitmap) return;
+    if (!res.isMupdf || !res.mupdfSrc || (!res.bitmap && !forceInitial)) return;
 
-    // [Interact Gate] 交互中不提交：旧位图按放置数学拉伸显示（位置正确，仅
-    // 分辨率偏旧），停稳后由交互定时器触发的 Sync 补渲。避免连发的中间态
-    // 请求塞满工作线程、落地上传打断 UI。
-    if (pane.view.IsInteracting || g_isInSizeMove ||
-        AppContext::GetInstance().SmoothZoom.Active) {
+    // During normal pan/zoom interactions, keep showing the previous crop and
+    // submit once the gesture settles. The first crop is mandatory even if the
+    // preview bitmap is already large enough for fit-to-window.
+    if (!forceInitial &&
+        (pane.view.IsInteracting || g_isInSizeMove ||
+         AppContext::GetInstance().SmoothZoom.Active)) {
         return;
     }
 
     MupdfViewRects vr;
     if (!ComputeMupdfViewport(res, winW, winH, baseFit, vr)) return;
 
-    bool need = false;
-    if (res.mupdfViewW <= 0.0 || res.mupdfViewH <= 0.0 ||
-        res.mupdfRasterW == 0 || res.mupdfRasterH == 0) {
-        need = true;
-    } else {
-        // 覆盖判定：可视区（已随裁剪一起收敛到 R）必须严格包含于当前位图
-        // 裁剪。双方都在 R 内，贴边不会出现"永不满足→每帧重提交"的自激。
-        const bool covered =
-            vr.visX >= res.mupdfViewX &&
-            vr.visY >= res.mupdfViewY &&
-            vr.visX + vr.visW <= res.mupdfViewX + res.mupdfViewW &&
-            vr.visY + vr.visH <= res.mupdfViewY + res.mupdfViewH;
-        // 位图当时的采样密度（crop 像素 / SVG 单位）
-        const double rasterScale =
-            (double)res.mupdfRasterW / res.mupdfViewW;
-        const double ratio = vr.pxPerUnit / rasterScale;
-        need = !covered || ratio > kMupdfRescaleHysteresis ||
-               ratio < 1.0 / kMupdfRescaleHysteresis;
+    bool need = forceInitial;
+    if (!forceInitial) {
+        if (res.mupdfViewW <= 0.0 || res.mupdfViewH <= 0.0 ||
+            res.mupdfRasterW == 0 || res.mupdfRasterH == 0) {
+            need = true;
+        } else {
+            // The visible rect must be covered by the current crop; both are
+            // clipped to the drawable extent to avoid edge-triggered resubmits.
+            const bool covered =
+                vr.visX >= res.mupdfViewX &&
+                vr.visY >= res.mupdfViewY &&
+                vr.visX + vr.visW <= res.mupdfViewX + res.mupdfViewW &&
+                vr.visY + vr.visH <= res.mupdfViewY + res.mupdfViewH;
+            const double rasterScale =
+                (double)res.mupdfRasterW / res.mupdfViewW;
+            const double ratio = vr.pxPerUnit / rasterScale;
+            need = !covered || ratio > kMupdfRescaleHysteresis ||
+                   ratio < 1.0 / kMupdfRescaleHysteresis;
+        }
     }
     if (!need) return;
 
-    // [In-Flight Dedup] 已提交且尚未落地的请求若足以满足本次需求（覆盖所需
-    // 裁剪、采样密度不低于当前需要），跳过重复提交，等它落地。
+    // Reuse a pending request when it already covers the current visible rect.
     if (g_mupdfInFlight.requestId != g_mupdfInFlight.appliedId &&
         g_mupdfInFlight.src == res.mupdfSrc.get() &&
         g_mupdfInFlight.pxPerUnit >= vr.pxPerUnit) {
@@ -6047,15 +6030,15 @@ static void TrySubmitMupdfViewport(HWND hwnd, float winW, float winH,
         if (coversNeed) return;
     }
 
-    int tW = (int)std::lround(vr.cropW * vr.pxPerUnit);
-    int tH = (int)std::lround(vr.cropH * vr.pxPerUnit);
-    if (tW < 1) tW = 1;
-    if (tH < 1) tH = 1;
+    int targetW = (int)std::lround(vr.cropW * vr.pxPerUnit);
+    int targetH = (int)std::lround(vr.cropH * vr.pxPerUnit);
+    if (targetW < 1) targetW = 1;
+    if (targetH < 1) targetH = 1;
     QV_JXG_LOG("[JXG-DBG] submit crop=(%.0f,%.0f %.0fx%.0f) vis=(%.0f,%.0f %.0fx%.0f) k=%.5f rasterScale=%.5f target=%dx%d\n",
             vr.cropX, vr.cropY, vr.cropW, vr.cropH, vr.visX, vr.visY,
             vr.visW, vr.visH, vr.pxPerUnit,
             (double)res.mupdfRasterW / (res.mupdfViewW > 0 ? res.mupdfViewW : 1),
-            tW, tH);
+            targetW, targetH);
 
     QuickView::AsyncRasterizeRequest req;
     req.svgSrc = res.mupdfSrc;
@@ -6063,8 +6046,8 @@ static void TrySubmitMupdfViewport(HWND hwnd, float winW, float winH,
     req.viewY = vr.cropY;
     req.viewW = vr.cropW;
     req.viewH = vr.cropH;
-    req.targetW = tW;
-    req.targetH = tH;
+    req.targetW = targetW;
+    req.targetH = targetH;
     req.whiteBg = true;
     req.notifyWindow = hwnd;
     g_mupdfInFlight.requestId =
@@ -6076,6 +6059,35 @@ static void TrySubmitMupdfViewport(HWND hwnd, float winW, float winH,
     g_mupdfInFlight.cropH = vr.cropH;
     g_mupdfInFlight.pxPerUnit = vr.pxPerUnit;
     g_mupdfInFlight.src = res.mupdfSrc.get();
+}
+
+
+// Submit the first high-quality CDR viewport without requiring a bitmap first.
+// This keeps the embedded preview visible (when available) and avoids parsing
+// and rasterizing the entire SVG synchronously on the UI thread.
+static void SubmitInitialMupdfViewport(HWND hwnd) {
+    auto& res = GetPaneContext(PaneSlot::Primary).resource;
+    if (!res.isMupdf || !res.mupdfSrc) return;
+
+    RECT rc{};
+    if (hwnd) GetClientRect(hwnd, &rc);
+    float winW = (float)rc.right;
+    float winH = (float)rc.bottom;
+    if (winW <= 16.0f || winH <= 16.0f) {
+        winW = 512.0f;
+        winH = 512.0f;
+    }
+    const ImageViewportLayout viewport = ComputeImageViewportLayout(winW, winH);
+    if (viewport.Width <= 0.0f || viewport.Height <= 0.0f) return;
+
+    const VisualState visual = GetVisualState();
+    float baseFit = ComputeBaseFitScaleForVisual(
+        visual, viewport.Width, viewport.Height);
+    if (g_slideshowState.IsActive && g_config.SlideshowImmersiveMode == 1)
+        baseFit *= 0.85f;
+    if (baseFit <= 0.0f) return;
+
+    TrySubmitMupdfViewport(hwnd, winW, winH, baseFit, true);
 }
 
 void SyncDCompState([[maybe_unused]] HWND hwnd, float winW, float winH, bool animate) {
@@ -6222,17 +6234,13 @@ if (g_config.CanvasColor == 5 && g_config.SwatchColorIndex >= 0 && g_config.Swat
                 surfaceVs.IsRotated90 = false;
                 surfaceVs.FlipX = 1.0f;
                 surfaceVs.FlipY = 1.0f;
-                // [Origin Fix] canvas center = viewBox origin + size/2
-                const double orgX = (double)resSync.svgViewBoxX;
-                const double orgY = (double)resSync.svgViewBoxY;
-                float panX2 = svgPanX + (float)((resSync.mupdfViewX +
-                    resSync.mupdfViewW * 0.5 -
-                    (orgX + (double)resSync.svgW * 0.5)) *
-                    (double)targetZoom);
-                float panY2 = svgPanY + (float)((resSync.mupdfViewY +
-                    resSync.mupdfViewH * 0.5 -
-                    (orgY + (double)resSync.svgH * 0.5)) *
-                    (double)targetZoom);
+                // [Origin Fix] Keep crop placement in the same absolute viewBox space.
+                float panX2 = (float)QuickView::CdrViewportGeometry::SurfacePan(
+                    svgPanX, resSync.mupdfViewX, resSync.mupdfViewW,
+                    resSync.svgViewBoxX, resSync.svgW, targetZoom);
+                float panY2 = (float)QuickView::CdrViewportGeometry::SurfacePan(
+                    svgPanY, resSync.mupdfViewY, resSync.mupdfViewH,
+                    resSync.svgViewBoxY, resSync.svgH, targetZoom);
                 // 裁剪位图按当时的采样密度渲染； PhysicalSize 已把缩放差吸收进
                 // compScale（交互中旧位图被拉伸成低清预览，重渲落地后变清晰）。
                 g_compEngine->UpdateTransformMatrix(
@@ -13014,6 +13022,7 @@ void ProcessEngineEvents(HWND hwnd) {
             
             // Unified Path: RawImageFrame -> GPU
             bool resourceReady = false;
+            bool needsInitialMupdfViewport = false;
             QuickView::DisplayColorState gamutAnalysisDisplayState =
                 g_compEngine ? g_compEngine->GetDisplayColorState()
                              : g_renderEngine->GetDisplayColorState();
@@ -13022,16 +13031,57 @@ void ProcessEngineEvents(HWND hwnd) {
                 UpdateAdaptiveCanvasColorFromFrame(evt.filePath, evt.rawFrame.get());
                 if (evt.rawFrame->IsSvg()) {
                      // === SVG Path ===
-                     GetPaneContext(PaneSlot::Primary).resource.Reset();
-                     GetPaneContext(PaneSlot::Primary).resource.isSvg = true;
-                     GetPaneContext(PaneSlot::Primary).resource.svgW = evt.rawFrame->svg->viewBoxW;
-                     GetPaneContext(PaneSlot::Primary).resource.svgH = evt.rawFrame->svg->viewBoxH;
+                     const std::wstring& fmtDetails = evt.rawFrame->formatDetails;
+                     const bool isCdrSvgFormat =
+                         fmtDetails == L"CDR" || fmtDetails == L"CMX";
+                     auto& primaryResource =
+                         GetPaneContext(PaneSlot::Primary).resource;
+                     ComPtr<ID2D1Bitmap> cdrPreviewBitmap;
+                     if (isCdrSvgFormat && !isPreview &&
+                         g_imageQualityLevel == 1 && primaryResource.bitmap &&
+                         GetPaneContext(PaneSlot::Primary).path == evt.filePath) {
+                         cdrPreviewBitmap = primaryResource.bitmap;
+                     }
+                     primaryResource.Reset();
+                     primaryResource.bitmap = cdrPreviewBitmap;
+                     primaryResource.isSvg = !isCdrSvgFormat;
+                     primaryResource.svgW = evt.rawFrame->svg->viewBoxW;
+                     primaryResource.svgH = evt.rawFrame->svg->viewBoxH;
                      
                      // Get D2D Context (from RenderEngine)
                      ComPtr<ID2D1DeviceContext> ctxBase = g_renderEngine->GetDeviceContext();
                      ComPtr<ID2D1DeviceContext5> ctx5;
                      
-                     if (ctxBase && SUCCEEDED(ctxBase.As(&ctx5))) {
+                     if (isCdrSvgFormat) {
+                        auto& cdrRes =
+                            GetPaneContext(PaneSlot::Primary).resource;
+                        const auto& svg = *evt.rawFrame->svg;
+                        cdrRes.isSvg = false;
+                        cdrRes.isMupdf = true;
+                        cdrRes.svgW = svg.viewBoxW;
+                        cdrRes.svgH = svg.viewBoxH;
+                        cdrRes.mupdfSrc =
+                            std::shared_ptr<QuickView::RawImageFrame::SvgData>(
+                                evt.rawFrame, evt.rawFrame->svg.get());
+                        cdrRes.svgViewBoxX = svg.viewBoxX;
+                        cdrRes.svgViewBoxY = svg.viewBoxY;
+                        cdrRes.mupdfViewX = svg.viewBoxX;
+                        cdrRes.mupdfViewY = svg.viewBoxY;
+                        cdrRes.mupdfViewW = svg.viewBoxW;
+                        cdrRes.mupdfViewH = svg.viewBoxH;
+                        if (cdrPreviewBitmap) {
+                            const D2D1_SIZE_U previewSize =
+                                cdrPreviewBitmap->GetPixelSize();
+                            cdrRes.mupdfRasterW = previewSize.width;
+                            cdrRes.mupdfRasterH = previewSize.height;
+                        } else {
+                            cdrRes.mupdfRasterW = 0;
+                            cdrRes.mupdfRasterH = 0;
+                        }
+                        ResetMupdfInFlight();
+                        needsInitialMupdfViewport = true;
+                        hr = S_OK;
+                    } else if (ctxBase && SUCCEEDED(ctxBase.As(&ctx5))) {
                         const auto& xml = evt.rawFrame->svg->xmlData;
                         const float svgW = evt.rawFrame->svg->viewBoxW;
                         const float svgH = evt.rawFrame->svg->viewBoxH;
@@ -13097,8 +13147,7 @@ void ProcessEngineEvents(HWND hwnd) {
 
                             // [resvg] Render CDR/CMX SVG via resvg rasterizer.
                             float zoom = fitScale;
-                            std::vector<uint8_t> svgData(evt.rawFrame->svg->xmlData.begin(),
-                                                          evt.rawFrame->svg->xmlData.end());
+                            const auto& svgData = evt.rawFrame->svg->xmlData;
                             std::vector<uint8_t> bgra;
                             uint32_t rW = 0, rH = 0;
                             static const bool cdrTimeOn = [] {
@@ -13133,7 +13182,9 @@ void ProcessEngineEvents(HWND hwnd) {
                             mupdfRes.isMupdf = true;
                             mupdfRes.svgW = evt.rawFrame->svg->viewBoxW;
                             mupdfRes.svgH = evt.rawFrame->svg->viewBoxH;
-                            mupdfRes.mupdfSrc = std::make_shared<QuickView::RawImageFrame::SvgData>(*evt.rawFrame->svg);
+                            mupdfRes.mupdfSrc =
+                                std::shared_ptr<QuickView::RawImageFrame::SvgData>(
+                                    evt.rawFrame, evt.rawFrame->svg.get());
                             mupdfRes.mupdfRasterW = rW;
                             mupdfRes.mupdfRasterH = rH;
                             // [Mupdf Viewport] 首帧整幅光栅化 = 裁剪矩形取整个
@@ -13161,7 +13212,6 @@ void ProcessEngineEvents(HWND hwnd) {
                         // so D2D's SVG 1.1 subset is sufficient. No need for resvg
                         // rasterization which causes blur on large-coordinate files.
                         // CDR/CMX route through resvg for embedded bitmap support.
-                        const std::wstring& fmtDetails = evt.rawFrame->formatDetails;
                         const bool isPureVectorFormat =
                             fmtDetails == L"PLT" || fmtDetails == L"DXF" || fmtDetails == L"DWG";
 
@@ -13581,6 +13631,10 @@ void ProcessEngineEvents(HWND hwnd) {
                         if (g_isFullScreen || IsZoomed(hwnd)) {
                             ApplyFullScreenZoomMode(hwnd);
                         }
+                    }
+
+                    if (needsInitialMupdfViewport) {
+                        SubmitInitialMupdfViewport(hwnd);
                     }
 
                     // [Fix] Explicitly Sync DComp State immediately after Window Adjustment
@@ -15982,7 +16036,7 @@ void HandleCdrPageStep(HWND hwnd, uint32_t targetPage) {
     if (fitScale < 0.01f) fitScale = 0.01f;
 
     // [resvg] Render CDR/CMX page via resvg rasterizer
-    std::vector<uint8_t> svgData(pageData.xmlData.begin(), pageData.xmlData.end());
+    const auto& svgData = pageData.xmlData;
     std::vector<uint8_t> bgra;
     uint32_t rW = 0, rH = 0;
     HRESULT hr = QuickView::QvRasterizeSvgResvg(svgData, fitScale, bgra, true, true,

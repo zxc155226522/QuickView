@@ -14,6 +14,7 @@
 
 
 #include "ImageLoader.h"
+#include "CdrViewportGeometry.h"
 #include "QuickViewETW.h"
 static constexpr const char *CURRENT_MODULE = "ImageLoader";
 #include "AnimationDecoder.h"
@@ -4336,9 +4337,10 @@ static HRESULT QvRenderResvgTreeViewport(resvg_render_tree *tree,
   // [Origin Fix] usvg bakes the root viewBox origin into the tree coordinate
   // space (root_ts includes -vbX/-vbY). The crop rect lives in that same
   // space, so the pixmap origin must map to (viewX - vbX) / (viewY - vbY).
-  resvg_transform t = {(float)s, 0.0f, 0.0f, (float)s,
-                       (float)(-(viewX - vbX) * s),
-                       (float)(-(viewY - vbY) * s)};
+  resvg_transform t = {
+      (float)s, 0.0f, 0.0f, (float)s,
+      (float)QuickView::CdrViewportGeometry::RasterTranslate(viewX, vbX, s),
+      (float)QuickView::CdrViewportGeometry::RasterTranslate(viewY, vbY, s)};
   resvg_render(tree, t, rW, rH, reinterpret_cast<char *>(pixmap.data()));
 
   const size_t pixelCount = (size_t)rW * rH;
@@ -4734,6 +4736,7 @@ HRESULT ExportToPng(LPCWSTR inPath, LPCWSTR outPath, int maxDim,
   {
     CImageLoader loader;
     if (wf) loader.Initialize(wf);
+    loader.m_bPopulateCdrCache = false;  // headless export does not navigate pages
     RawImageFrame frame;
     CImageLoader::ImageMetadata meta;
     hr = loader.LoadToFrame(inPath, &frame, nullptr, 0, 0, nullptr, {}, &meta);
@@ -13599,6 +13602,19 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
               isV1700 ? 1 : 0, collapsed ? 1 : 0);
     }
     if (collapsed && isV1700) {
+      // A one-page collapsed X7 document cannot be reconstructed reliably by
+      // selecting/deduplicating <image> tags: it drops page vectors/text and can
+      // alter placement geometry. Prefer CorelDRAW's complete page preview.
+      const uint32_t collapsedPageCount = static_cast<uint32_t>(
+          m_bPopulateCdrCache ? g_cdrPageCache.size() : svgPages.size());
+      if (m_bPopulateCdrCache && collapsedPageCount == 1 &&
+          EmitCdrEmbeddedPreviewFrame(fileData, isCdr, outFrame, pLoaderName,
+                                      pMetadata, collapsedPageCount)) {
+        if (m_bPopulateCdrCache) g_cdrPageCache.clear();
+        QV_CDR_TIME("X7 collapsed: embedded preview pages=%u\n",
+                    collapsedPageCount);
+        return S_OK;
+      }
       if (m_bPopulateCdrCache) {
         bitmapsOnly = !g_cdrPageCache.empty() &&
                       SynthCdrBitmapsOnlyPage(g_cdrPageCache[0]);
@@ -18475,7 +18491,7 @@ AsyncRasterizer::~AsyncRasterizer() {
         resvg_tree_destroy(m_cachedTree);
         m_cachedTree = nullptr;
     }
-    m_cachedTreeToken = nullptr;
+    m_cachedTreeSource = nullptr;
 }
 
 uint64_t AsyncRasterizer::Submit(AsyncRasterizeRequest&& req) {
@@ -18536,7 +18552,7 @@ void AsyncRasterizer::WorkerMain() noexcept {
             // [Viewport raster] Render only the requested rect. The parsed
             // tree is cached per source buffer: re-parsing a >100MB CDR SVG
             // on every pan/zoom step costs seconds, rendering costs little.
-            if (m_cachedTreeToken != req.svgSrc.get() || !m_cachedTree) {
+            if (m_cachedTreeSource != req.svgSrc || !m_cachedTree) {
                 QvCdrTimer tTreeParse;
                 resvg_options *opt = resvg_options_create();
                 resvg_render_tree *tree = nullptr;
@@ -18554,18 +18570,18 @@ void AsyncRasterizer::WorkerMain() noexcept {
                 if (err == RESVG_OK && tree) {
                     if (m_cachedTree) resvg_tree_destroy(m_cachedTree);
                     m_cachedTree = tree;
-                    m_cachedTreeToken = req.svgSrc.get();
+                    m_cachedTreeSource = req.svgSrc;
                 } else {
                     // Parse failed: drop the stale cache so the next request
                     // for a (possibly fixed) source re-parses.
-                    if (m_cachedTree && m_cachedTreeToken == req.svgSrc.get()) {
+                    if (m_cachedTree && m_cachedTreeSource == req.svgSrc) {
                         resvg_tree_destroy(m_cachedTree);
                         m_cachedTree = nullptr;
-                        m_cachedTreeToken = nullptr;
+                        m_cachedTreeSource = nullptr;
                     }
                 }
             }
-            if (m_cachedTree && m_cachedTreeToken == req.svgSrc.get()) {
+            if (m_cachedTree && m_cachedTreeSource == req.svgSrc) {
                 // [Content Box] 首次解析成功后计算一次真实内容包围盒（含画布外
                 // 元素），一次性发布到 SvgData，供 UI 侧把视口裁剪收敛到"实际
                 // 有内容的范围"。仅此工作线程写入，无并发写者。
