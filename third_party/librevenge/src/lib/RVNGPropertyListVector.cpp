@@ -20,6 +20,7 @@
  */
 
 #include <librevenge/librevenge.h>
+#include <utility>
 #include <vector>
 
 namespace librevenge
@@ -91,7 +92,7 @@ private:
 };
 
 RVNGPropertyListVector::RVNGPropertyListVector(const RVNGPropertyListVector &vect) :
-	m_impl(new RVNGPropertyListVectorImpl(vect.m_impl->m_vector))
+	m_impl(new RVNGPropertyListVectorImpl(vect.impl()->m_vector))
 {
 }
 
@@ -103,6 +104,19 @@ RVNGPropertyListVector::RVNGPropertyListVector() :
 RVNGPropertyListVector::~RVNGPropertyListVector()
 {
 	delete m_impl;
+}
+
+RVNGPropertyListVectorImpl *RVNGPropertyListVector::impl() const
+{
+	if (!m_impl)
+		m_impl = new RVNGPropertyListVectorImpl();
+	return m_impl;
+}
+
+RVNGPropertyListVector::RVNGPropertyListVector(RVNGPropertyListVector &&vect) noexcept :
+	m_impl(vect.m_impl)
+{
+	vect.m_impl = 0;
 }
 
 int RVNGPropertyListVector::getInt() const
@@ -132,44 +146,59 @@ RVNGProperty *RVNGPropertyListVector::clone() const
 
 void RVNGPropertyListVector::append(const RVNGPropertyList &elem)
 {
-	m_impl->append(elem);
+	impl()->append(elem);
+}
+
+void RVNGPropertyListVector::append(RVNGPropertyList &&elem)
+{
+	impl()->m_vector.push_back(std::move(elem));
+}
+
+void RVNGPropertyListVector::reserve(unsigned long count)
+{
+	impl()->m_vector.reserve((size_t)count);
+}
+
+RVNGPropertyList &RVNGPropertyListVector::operator[](unsigned long index)
+{
+	return impl()->m_vector[(size_t)index];
 }
 
 void RVNGPropertyListVector::append(const RVNGPropertyListVector &vec)
 {
-	std::vector<RVNGPropertyList> &other = vec.m_impl->m_vector;
-	m_impl->m_vector.reserve(m_impl->m_vector.size() + other.size());
-	m_impl->m_vector.insert(m_impl->m_vector.end(), other.begin(), other.end());
+	std::vector<RVNGPropertyList> &other = vec.impl()->m_vector;
+	impl()->m_vector.reserve(impl()->m_vector.size() + other.size());
+	impl()->m_vector.insert(impl()->m_vector.end(), other.begin(), other.end());
 }
 
 unsigned long RVNGPropertyListVector::count() const
 {
-	return m_impl->count();
+	return impl()->count();
 }
 
 bool RVNGPropertyListVector::empty() const
 {
-	return m_impl->empty();
+	return impl()->empty();
 }
 
 void RVNGPropertyListVector::clear()
 {
-	m_impl->clear();
+	impl()->clear();
 }
 
 const RVNGPropertyList &RVNGPropertyListVector::operator[](unsigned long index) const
 {
-	return m_impl->operator[](index);
+	return impl()->operator[](index);
 }
 
 RVNGPropertyListVector &RVNGPropertyListVector::operator=(const RVNGPropertyListVector &vect)
 {
-	m_impl->m_vector = vect.m_impl->m_vector;
+	impl()->m_vector = vect.impl()->m_vector;
 	return *this;
 }
 
 RVNGPropertyListVector::Iter::Iter(const RVNGPropertyListVector &vect) :
-	m_iterImpl(new RVNGPropertyListVectorIterImpl(&(vect.m_impl->m_vector)))
+	m_iterImpl(new RVNGPropertyListVectorIterImpl(&(vect.impl()->m_vector)))
 {
 }
 

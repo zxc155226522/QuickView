@@ -356,7 +356,7 @@ void CDRMoveToElement::writeOut(librevenge::RVNGPropertyListVector &vec) const
   node.insert("librevenge:path-action", "M");
   node.insert("svg:x", m_x);
   node.insert("svg:y", m_y);
-  vec.append(node);
+  vec.append(std::move(node));
 }
 
 void CDRMoveToElement::transform(const CDRTransforms &trafos)
@@ -380,7 +380,7 @@ void CDRLineToElement::writeOut(librevenge::RVNGPropertyListVector &vec) const
   node.insert("librevenge:path-action", "L");
   node.insert("svg:x", m_x);
   node.insert("svg:y", m_y);
-  vec.append(node);
+  vec.append(std::move(node));
 }
 
 void CDRLineToElement::transform(const CDRTransforms &trafos)
@@ -408,7 +408,7 @@ void CDRCubicBezierToElement::writeOut(librevenge::RVNGPropertyListVector &vec) 
   node.insert("svg:y2", m_y2);
   node.insert("svg:x", m_x);
   node.insert("svg:y", m_y);
-  vec.append(node);
+  vec.append(std::move(node));
 }
 
 void CDRCubicBezierToElement::transform(const CDRTransforms &trafos)
@@ -438,7 +438,7 @@ void CDRQuadraticBezierToElement::writeOut(librevenge::RVNGPropertyListVector &v
   node.insert("svg:y1", m_y1);
   node.insert("svg:x", m_x);
   node.insert("svg:y", m_y);
-  vec.append(node);
+  vec.append(std::move(node));
 }
 
 void CDRQuadraticBezierToElement::transform(const CDRTransforms &trafos)
@@ -480,21 +480,21 @@ void CDRSplineToElement::writeOut(librevenge::RVNGPropertyListVector &vec) const
   node.insert("librevenge:path-action", "M");
   node.insert("svg:x", m_points[0].first);
   node.insert("svg:y", m_points[0].second);
-  vec.append(node);
+  vec.append(std::move(node));
 
   for (unsigned j = 0; j < m_points.size(); ++j)
   {
     node.insert("librevenge:path-action", "L");
     node.insert("svg:x", m_points[j].first);
     node.insert("svg:y", m_points[j].second);
-    vec.append(node);
+    vec.append(std::move(node));
   }
 #endif
 
   node.insert("librevenge:path-action", "M");
   node.insert("svg:x", m_points[0].first);
   node.insert("svg:y", m_points[0].second);
-  vec.append(node);
+  vec.append(std::move(node));
 
   /* Decomposition of a spline of 3rd degree into Bezier segments
    * adapted from the algorithm DecomposeCurve (Les Piegl, Wayne Tiller:
@@ -550,7 +550,7 @@ void CDRSplineToElement::writeOut(librevenge::RVNGPropertyListVector &vec) const
     node.insert("svg:x", Qw[3].first);
     node.insert("svg:y", Qw[3].second);
 
-    vec.append(node);
+    vec.append(std::move(node));
 
     std::swap(Qw, NextQw);
 
@@ -595,7 +595,7 @@ void CDRArcToElement::writeOut(librevenge::RVNGPropertyListVector &vec) const
   node.insert("librevenge:sweep", m_sweep);
   node.insert("svg:x", m_x);
   node.insert("svg:y", m_y);
-  vec.append(node);
+  vec.append(std::move(node));
 }
 
 void CDRArcToElement::transform(const CDRTransforms &trafos)
@@ -630,7 +630,7 @@ void CDRClosePathElement::writeOut(librevenge::RVNGPropertyListVector &vec) cons
 {
   librevenge::RVNGPropertyList node;
   node.insert("librevenge:path-action", "Z");
-  vec.append(node);
+  vec.append(std::move(node));
 }
 
 void CDRPath::appendMoveTo(double x, double y)

@@ -40,6 +40,7 @@ class REVENGE_API RVNGPropertyList
 public:
 	RVNGPropertyList();
 	RVNGPropertyList(const RVNGPropertyList &);
+	RVNGPropertyList(RVNGPropertyList &&) noexcept;
 	virtual ~RVNGPropertyList();
 	void insert(const char *name, RVNGProperty *prop);
 	void insert(const char *name, const char *val);
@@ -50,6 +51,7 @@ public:
 	void insert(const char *name, const unsigned char *buffer, const unsigned long bufferSize);
 	void insert(const char *name, const RVNGBinaryData &data);
 	void insert(const char *name, const RVNGPropertyListVector &vec);
+	void insert(const char *name, RVNGPropertyListVector &&vec);
 	void remove(const char *name);
 	void clear();
 	bool empty() const;
@@ -57,6 +59,7 @@ public:
 	const RVNGProperty *operator[](const char *name) const;
 	const RVNGPropertyListVector *child(const char *name) const;
 	const RVNGPropertyList &operator=(const RVNGPropertyList &propList);
+	RVNGPropertyList &operator=(RVNGPropertyList &&propList) noexcept;
 
 	RVNGString getPropString() const;
 
@@ -80,6 +83,7 @@ public:
 
 private:
 	mutable RVNGPropertyListImpl *m_impl;
+	RVNGPropertyListImpl *impl() const;
 };
 
 }

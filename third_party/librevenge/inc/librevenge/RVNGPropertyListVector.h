@@ -36,6 +36,7 @@ class REVENGE_API RVNGPropertyListVector : public RVNGProperty
 public:
 	RVNGPropertyListVector(const RVNGPropertyListVector &);
 	RVNGPropertyListVector();
+	RVNGPropertyListVector(RVNGPropertyListVector &&) noexcept;
 	virtual ~RVNGPropertyListVector();
 
 	// RVNGProperty methods
@@ -46,11 +47,14 @@ public:
 	RVNGProperty *clone() const;
 
 	void append(const RVNGPropertyList &elem);
+	void append(RVNGPropertyList &&elem);
+	void reserve(unsigned long count);
 	void append(const RVNGPropertyListVector &vec);
 	unsigned long count() const;
 	bool empty() const;
 	void clear();
 	const RVNGPropertyList &operator[](unsigned long index) const;
+	RVNGPropertyList &operator[](unsigned long index);
 	RVNGPropertyListVector &operator=(const RVNGPropertyListVector &vect);
 
 	RVNGString getPropString() const;
@@ -74,7 +78,8 @@ public:
 	friend class RVNGPropertyListVector::Iter;
 
 private:
-	RVNGPropertyListVectorImpl *m_impl;
+	mutable RVNGPropertyListVectorImpl *m_impl;
+	RVNGPropertyListVectorImpl *impl() const;
 };
 
 }

@@ -25,6 +25,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <charconv>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -69,9 +70,13 @@ static double getInchValue(librevenge::RVNGProperty const &prop)
 
 static std::string doubleToString(const double value)
 {
-	std::unique_ptr<RVNGProperty> prop{RVNGPropertyFactory::newDoubleProp(value)};
-	std::string retVal = prop->getStr().cstr();
-	return retVal;
+	// [QuickView perf] Same text as RVNGDoubleProperty::getStr() ("%.4f", |v| < 0.0001
+	// forced to "0.0000") without the property allocation and the printf round trip.
+	char buf[64];
+	if (value < 0.0001 && value > -0.0001)
+		return std::string("0.0000");
+	const std::to_chars_result res = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::fixed, 4);
+	return std::string(buf, res.ptr);
 }
 
 static unsigned stringToColour(const RVNGString &s)
@@ -877,9 +882,11 @@ void RVNGSVGDrawingGenerator::drawPath(const RVNGPropertyList &propList)
 	unsigned long i=0;
 	for (i=0; i < path->count(); i++)
 	{
-		RVNGPropertyList pList((*path)[i]);
-		if (!pList["librevenge:path-action"]) continue;
-		std::string action=pList["librevenge:path-action"]->getStr().cstr();
+		// [QuickView perf] read-only: bind a reference instead of deep-copying every node
+		const RVNGPropertyList &pList((*path)[i]);
+		const RVNGProperty *const actionProp = pList["librevenge:path-action"];
+		if (!actionProp) continue;
+		std::string action=actionProp->getStr().cstr();
 		if (action.length()!=1) continue;
 		bool coordOk=pList["svg:x"]&&pList["svg:y"];
 		bool coord1Ok=coordOk && pList["svg:x1"]&&pList["svg:y1"];

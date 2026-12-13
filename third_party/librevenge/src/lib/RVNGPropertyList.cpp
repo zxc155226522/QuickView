@@ -219,19 +219,42 @@ RVNGPropertyList::~RVNGPropertyList()
 	delete m_impl;
 }
 
+RVNGPropertyListImpl *RVNGPropertyList::impl() const
+{
+	if (!m_impl)
+		m_impl = new RVNGPropertyListImpl();
+	return m_impl;
+}
+
+// [QuickView perf] A moved-from list is left with a null impl; impl() lazily
+// materialises a fresh empty one, so moved-from objects stay valid. libcdr
+// relies on that: CDRSplineToElement::writeOut clears and reuses a node right
+// after handing it to RVNGPropertyListVector::append.
+RVNGPropertyList::RVNGPropertyList(RVNGPropertyList &&propList) noexcept :
+	m_impl(propList.m_impl)
+{
+	propList.m_impl = 0;
+}
+
+RVNGPropertyList &RVNGPropertyList::operator=(RVNGPropertyList &&propList) noexcept
+{
+	std::swap(m_impl, propList.m_impl);
+	return *this;
+}
+
 void RVNGPropertyList::insert(const char *name, RVNGProperty *prop)
 {
-	m_impl->insert(name, prop);
+	impl()->insert(name, prop);
 }
 
 void RVNGPropertyList::insert(const char *name, const int val)
 {
-	m_impl->insert(name, RVNGPropertyFactory::newIntProp(val));
+	impl()->insert(name, RVNGPropertyFactory::newIntProp(val));
 }
 
 void RVNGPropertyList::insert(const char *name, const bool val)
 {
-	m_impl->insert(name, RVNGPropertyFactory::newBoolProp(val));
+	impl()->insert(name, RVNGPropertyFactory::newBoolProp(val));
 }
 
 void RVNGPropertyList::insert(const char *name, const char *val)
@@ -260,41 +283,46 @@ void RVNGPropertyList::insert(const char *name, const RVNGString &val)
 		insert(name, valBool);
 		return;
 	}
-	m_impl->insert(name, RVNGPropertyFactory::newStringProp(val));
+	impl()->insert(name, RVNGPropertyFactory::newStringProp(val));
 }
 
 void RVNGPropertyList::insert(const char *name, const unsigned char *buffer, const unsigned long bufferSize)
 {
-	m_impl->insert(name, RVNGPropertyFactory::newBinaryDataProp(buffer, bufferSize));
+	impl()->insert(name, RVNGPropertyFactory::newBinaryDataProp(buffer, bufferSize));
 }
 
 void RVNGPropertyList::insert(const char *name, const RVNGBinaryData &data)
 {
-	m_impl->insert(name, RVNGPropertyFactory::newBinaryDataProp(data));
+	impl()->insert(name, RVNGPropertyFactory::newBinaryDataProp(data));
 }
 
 void RVNGPropertyList::insert(const char *name, const double val, const RVNGUnit units)
 {
 	if (units == RVNG_INCH)
-		m_impl->insert(name, RVNGPropertyFactory::newInchProp(val));
+		impl()->insert(name, RVNGPropertyFactory::newInchProp(val));
 	else if (units == RVNG_PERCENT)
-		m_impl->insert(name, RVNGPropertyFactory::newPercentProp(val));
+		impl()->insert(name, RVNGPropertyFactory::newPercentProp(val));
 	else if (units == RVNG_POINT)
-		m_impl->insert(name, RVNGPropertyFactory::newPointProp(val));
+		impl()->insert(name, RVNGPropertyFactory::newPointProp(val));
 	else if (units == RVNG_TWIP)
-		m_impl->insert(name, RVNGPropertyFactory::newTwipProp(val));
+		impl()->insert(name, RVNGPropertyFactory::newTwipProp(val));
 	else if (units == RVNG_GENERIC)
-		m_impl->insert(name, RVNGPropertyFactory::newDoubleProp(val));
+		impl()->insert(name, RVNGPropertyFactory::newDoubleProp(val));
 }
 
 void RVNGPropertyList::insert(const char *name, const RVNGPropertyListVector &vec)
 {
-	m_impl->insert(name, static_cast<RVNGPropertyListVector *>(vec.clone()));
+	impl()->insert(name, static_cast<RVNGPropertyListVector *>(vec.clone()));
+}
+
+void RVNGPropertyList::insert(const char *name, RVNGPropertyListVector &&vec)
+{
+	impl()->insert(name, new RVNGPropertyListVector(std::move(vec)));
 }
 
 void RVNGPropertyList::remove(const char *name)
 {
-	m_impl->remove(name);
+	impl()->remove(name);
 }
 
 const RVNGPropertyList &RVNGPropertyList::operator=(const RVNGPropertyList &propList)
@@ -306,22 +334,22 @@ const RVNGPropertyList &RVNGPropertyList::operator=(const RVNGPropertyList &prop
 
 const RVNGProperty *RVNGPropertyList::operator[](const char *name) const
 {
-	return (*m_impl)[name];
+	return (*impl())[name];
 }
 
 const RVNGPropertyListVector *RVNGPropertyList::child(const char *name) const
 {
-	return m_impl->child(name);
+	return impl()->child(name);
 }
 
 void RVNGPropertyList::clear()
 {
-	m_impl->clear();
+	impl()->clear();
 }
 
 bool RVNGPropertyList::empty() const
 {
-	return m_impl->empty();
+	return impl()->empty();
 }
 
 
@@ -433,7 +461,7 @@ const char *RVNGPropertyListIterImpl::key() const
 }
 
 RVNGPropertyList::Iter::Iter(const RVNGPropertyList &propList) :
-	m_iterImpl(new RVNGPropertyListIterImpl(propList.m_impl))
+	m_iterImpl(new RVNGPropertyListIterImpl(propList.impl()))
 {
 }
 

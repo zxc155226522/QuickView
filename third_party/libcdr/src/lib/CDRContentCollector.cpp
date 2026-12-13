@@ -248,23 +248,25 @@ void libcdr::CDRContentCollector::_flushCurrentPath()
     tmpTrafo = CDRTransform(1.0, 0.0, 0.0, 0.0, -1.0, m_page.height);
     m_currentPath.transform(tmpTrafo);
 
-    std::vector<librevenge::RVNGPropertyList> tmpPath;
 
     librevenge::RVNGPropertyListVector path;
     m_currentPath.writeOut(path);
 
     bool isPathClosed = m_currentPath.isClosed();
 
-    librevenge::RVNGPropertyListVector::Iter i(path);
-    for (i.rewind(); i.next();)
+    std::vector<librevenge::RVNGPropertyList> tmpPath;
+    tmpPath.reserve(path.count());
+    const unsigned long pathCount = path.count();
+    for (unsigned long pathIndex = 0; pathIndex < pathCount; ++pathIndex)
     {
-      if (!i()["librevenge:path-action"])
+      librevenge::RVNGPropertyList &pathNode = path[pathIndex];
+      if (!pathNode["librevenge:path-action"])
         continue;
-      if (i()["svg:x"] && i()["svg:y"])
+      if (pathNode["svg:x"] && pathNode["svg:y"])
       {
         bool ignoreM = false;
-        x = i()["svg:x"]->getDouble();
-        y = i()["svg:y"]->getDouble();
+        x = pathNode["svg:x"]->getDouble();
+        y = pathNode["svg:y"]->getDouble();
         if (firstPoint)
         {
           initialX = x;
@@ -272,7 +274,7 @@ void libcdr::CDRContentCollector::_flushCurrentPath()
           firstPoint = false;
           wasMove = true;
         }
-        else if (i()["librevenge:path-action"]->getStr() == "M")
+        else if (pathNode["librevenge:path-action"]->getStr() == "M")
         {
           // This is needed for a good generation of path from polygon
           if (CDR_ALMOST_ZERO(previousX - x) && CDR_ALMOST_ZERO(previousY - y))
@@ -287,7 +289,7 @@ void libcdr::CDRContentCollector::_flushCurrentPath()
                 {
                   librevenge::RVNGPropertyList node;
                   node.insert("librevenge:path-action", "Z");
-                  tmpPath.push_back(node);
+                  tmpPath.push_back(std::move(node));
                 }
               }
               else
@@ -308,16 +310,16 @@ void libcdr::CDRContentCollector::_flushCurrentPath()
 
         if (!ignoreM)
         {
-          tmpPath.push_back(i());
+          tmpPath.push_back(std::move(pathNode));
           previousX = x;
           previousY = y;
         }
 
       }
-      else if (i()["librevenge:path-action"]->getStr() == "Z")
+      else if (pathNode["librevenge:path-action"]->getStr() == "Z")
       {
         if (!tmpPath.empty() && tmpPath.back()["librevenge:path-action"] && tmpPath.back()["librevenge:path-action"]->getStr() != "Z")
-          tmpPath.push_back(i());
+          tmpPath.push_back(std::move(pathNode));
       }
     }
     if (!tmpPath.empty())
@@ -340,11 +342,12 @@ void libcdr::CDRContentCollector::_flushCurrentPath()
     if (!tmpPath.empty())
     {
       librevenge::RVNGPropertyListVector outputPath;
-      for (std::vector<librevenge::RVNGPropertyList>::const_iterator iter = tmpPath.begin(); iter != tmpPath.end(); ++iter)
-        outputPath.append(*iter);
+      outputPath.reserve((unsigned long)tmpPath.size());
+      for (std::vector<librevenge::RVNGPropertyList>::iterator iter = tmpPath.begin(); iter != tmpPath.end(); ++iter)
+        outputPath.append(std::move(*iter));
       librevenge::RVNGPropertyList propList;
-      propList.insert("svg:d", outputPath);
-      outputElement.addPath(propList);
+      propList.insert("svg:d", std::move(outputPath));
+      outputElement.addPath(std::move(propList));
 
     }
     m_currentPath.clear();
