@@ -13072,6 +13072,25 @@ float svgW = 0.0f, svgH = 0.0f;
                     rh = cb.height + padY * 2;
                   }
                   expand = true;
+                } else {
+                  // [Auto-Center & Fit] 四周存在空白时自动收紧 viewBox 至有效内容包围盒，
+                  // 使图形居中并放大铺满视口（保留 3% 舒适边距）。
+                  const double probeX = expand ? nx : pageX;
+                  const double probeY = expand ? ny : pageY;
+                  const double probeW = expand ? rw : pageW;
+                  const double probeH = expand ? rh : pageH;
+                  double bx = 0.0, by = 0.0, bw2 = 0.0, bh2 = 0.0;
+                  if (QvSvgRenderContentBox(tree, probeX, probeY, probeW, probeH,
+                                            bx, by, bw2, bh2) &&
+                      bw2 > 0.0 && bh2 > 0.0 &&
+                      (bw2 < probeW * 0.92 || bh2 < probeH * 0.92)) {
+                    double pad = (std::max)(bw2, bh2) * 0.03;
+                    nx = bx - pad;
+                    ny = by - pad;
+                    rw = bw2 + pad * 2.0;
+                    rh = bh2 + pad * 2.0;
+                    expand = true;
+                  }
                 }
                 if (expand) {
                   std::string rewritten = RewriteSvgRootViewBox(

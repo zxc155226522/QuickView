@@ -138,6 +138,52 @@ pub unsafe extern "C" fn cdrcraft_render_page_rgba(
                 px[2] = ((u16::from(px[2]) * 255 + a_u16 / 2) / a_u16).min(255) as u8;
             }
         }
+
+        // Auto-crop surrounding white/transparent margins so artwork centers & fills view.
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        for y in 0..h {
+            let row = (y as usize) * (w as usize) * 4;
+            for x in 0..w {
+                let idx = row + (x as usize) * 4;
+                let a = rgba[idx + 3];
+                let is_bg = a <= 8 || (rgba[idx] >= 250 && rgba[idx + 1] >= 250 && rgba[idx + 2] >= 250);
+                if !is_bg {
+                    if x < min_x { min_x = x; }
+                    if x > max_x { max_x = x; }
+                    if y < min_y { min_y = y; }
+                    if y > max_y { max_y = y; }
+                }
+            }
+        }
+
+        if max_x >= min_x && max_y >= min_y {
+            let cw = max_x - min_x + 1;
+            let ch = max_y - min_y + 1;
+            if cw < w.saturating_mul(92) / 100 || ch < h.saturating_mul(92) / 100 {
+                let pad = (cw.max(ch) / 33).max(4);
+                let cx0 = min_x.saturating_sub(pad);
+                let cy0 = min_y.saturating_sub(pad);
+                let cx1 = (max_x + 1 + pad).min(w);
+                let cy1 = (max_y + 1 + pad).min(h);
+                let out_cw = cx1 - cx0;
+                let out_ch = cy1 - cy0;
+                let mut cropped = Vec::with_capacity((out_cw as usize) * (out_ch as usize) * 4);
+                for y in cy0..cy1 {
+                    let start = ((y as usize) * (w as usize) + (cx0 as usize)) * 4;
+                    let end = start + (out_cw as usize) * 4;
+                    cropped.extend_from_slice(&rgba[start..end]);
+                }
+                let (ptr, _) = alloc_boxed_bytes(cropped);
+                *out_rgba = ptr;
+                *out_w = out_cw;
+                *out_h = out_ch;
+                return 0;
+            }
+        }
+
         let (ptr, _) = alloc_boxed_bytes(rgba);
         *out_rgba = ptr;
         *out_w = w;

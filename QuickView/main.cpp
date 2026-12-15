@@ -9835,7 +9835,7 @@ RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);  // OSD and Border ind
         if (g_pdfThumbPanel.IsVisible()) {
             int clickedPage = g_pdfThumbPanel.OnLButtonDown((float)pt.x, (float)pt.y);
             if (clickedPage >= 0) {
-                if (g_pagedDoc.active && g_pagedDoc.totalPages > 1) {
+                if (g_pagedDoc.active && !g_pagedDoc.isVector && g_pagedDoc.totalPages > 1) {
                     if (clickedPage < static_cast<int>(g_pagedDoc.totalPages)) {
                         HandlePdfPageJump(hwnd, static_cast<uint32_t>(clickedPage));
                     }
@@ -13735,6 +13735,17 @@ void ProcessEngineEvents(HWND hwnd) {
                                 RequestRepaint(PaintLayer::Static);
                             }
                         }
+                    } else if (pages == 1 && (evt.metadata.Format == L"CDR" || evt.metadata.Format == L"CMX")) {
+                        g_pagedDoc.active = true;
+                        g_pagedDoc.currentPage = 0;
+                        g_pagedDoc.totalPages = 1;
+                        g_pagedDoc.isVector = true;
+                        g_toolbar.SetImageMode(false);
+                        g_toolbar.SetPageIndicator(0, 1);
+                        RECT rcPi; GetClientRect(hwnd, &rcPi);
+                        g_toolbar.UpdateLayout((float)rcPi.right, (float)rcPi.bottom);
+                        SyncThumbPanelsWithToolbar(hwnd);
+                        RequestRepaint(PaintLayer::Static);
                     } else {
                         // [Image Mode] Show folder image thumbnails if panel is not off
                         if (g_config.ImageThumbPanelSide != 2) {
@@ -16089,6 +16100,9 @@ void HandleCdrPageStep(HWND hwnd, uint32_t targetPage) {
     // Update paged state
     g_pagedDoc.currentPage = targetPage;
     g_toolbar.SetPageIndicator(targetPage, g_pagedDoc.totalPages);
+    if (g_pdfThumbPanel.IsVisible()) {
+        g_pdfThumbPanel.SetCurrentPage(targetPage);
+    }
     RECT rcCdr; GetClientRect(hwnd, &rcCdr);
     g_toolbar.UpdateLayout((float)rcCdr.right, (float)rcCdr.bottom);
     RequestRepaint(PaintLayer::Static);
