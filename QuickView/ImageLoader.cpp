@@ -13011,7 +13011,7 @@ float svgW = 0.0f, svgH = 0.0f;
       // 覆盖率探测：扩展区域内确实有内容（QvSvgRenderCoverage 达标）才扩展，
       // 游离杂点/隐藏参考对象膨胀 bbox 的场景仍被拒绝。
       bool contentCollapsed = false;
-      if (g_config.ShowCdrOutsidePage) {
+      {
         double pageX = 0, pageY = 0, pageW = svgW, pageH = svgH;
         if (ParseSvgViewBox(svgContent, &pageX, &pageY, &pageW, &pageH)
             && pageW > 0 && pageH > 0) {
@@ -13023,83 +13023,73 @@ float svgW = 0.0f, svgH = 0.0f;
                                            opt, &tree) == RESVG_OK && tree) {
               QV_CDR_TIME("page%zu processSvgResvgParse=%.0fms\n", i,
                           tParse.ms());
+              double nx = pageX, ny = pageY, rw = pageW, rh = pageH;
+              bool expand = false;
               resvg_rect cb = {};
-              if (resvg_get_image_bbox(tree, &cb)) {
-                double nx = std::min(pageX, (double)cb.x);
-                double ny = std::min(pageY, (double)cb.y);
+              if (g_config.ShowCdrOutsidePage && resvg_get_image_bbox(tree, &cb)) {
+                nx = std::min(pageX, (double)cb.x);
+                ny = std::min(pageY, (double)cb.y);
                 double mx = std::max(pageX + pageW,
                                      (double)cb.x + (double)cb.width);
                 double my = std::max(pageY + pageH,
                                      (double)cb.y + (double)cb.height);
-                double rw = mx - nx, rh = my - ny;
-                // [QuickView Fix3] 某些 X7(1700) 文件的变换链 libcdr 尚未
-                // 完整支持，解析出的对象几何会塌缩成页面尺寸的极小比例
-                // （实测内容 span 仅画布 0.3%，CorelDRAW 真值却铺满整页）。
-                // 此时按页面渲染就是一片空白小点。判定：内容 bbox 双向都
-                // < 页面 2% -> 放弃页面矩形，改用内容 bbox 作为视图，
-                // 让用户至少能看到完整图案（缩放/平移不受影响）。
+                rw = mx - nx;
+                rh = my - ny;
                 contentCollapsed =
                     (cb.width < pageW * 0.02 && cb.height < pageH * 0.02);
-                bool expand = true;
+                expand = true;
                 if (rw > pageW * 1.5 || rh > pageH * 1.5) {
-                  // 排除页面矩形：只统计页外区域的覆盖率。
                   const double pageRect[4] = {pageX, pageY, pageW, pageH};
                   expand = QvSvgRenderCoverage(tree, nx, ny, rw, rh, 96,
                                                pageRect) >=
                            kCdrOutsideCoverageMin;
-                }
-                if (contentCollapsed) {
-                  // 内容塌缩：以"实际绘制出的内容"为准取视图。渲染探测比
-                  // resvg bbox / 文本扫描都可靠：resvg bbox 会框住远处游离
-                  // 元素（JTN63395 实测 cb 在 141M/99M，路径在 106M/75M），
-                  // 文本扫描会把属性数值误配成坐标（v4 实测生成 108 亿宽
-                  // 视图）。探测不到内容时退回 resvg bbox。
-                  double bx = 0.0, by = 0.0, bw2 = 0.0, bh2 = 0.0;
-                  if (QvSvgRenderContentBox(tree, pageX, pageY, pageW, pageH,
-                                           bx, by, bw2, bh2)) {
-                    double padX = (std::max)(bw2, pageW * 0.02) * 0.1;
-                    double padY = (std::max)(bh2, pageH * 0.02) * 0.1;
-                    nx = bx - padX;
-                    ny = by - padY;
-                    rw = bw2 + padX * 2;
-                    rh = bh2 + padY * 2;
-                  } else {
-                    double padX = (std::max)((double)cb.width, pageW * 0.02) * 0.1;
-                    double padY = (std::max)((double)cb.height, pageH * 0.02) * 0.1;
-                    nx = cb.x - padX;
-                    ny = cb.y - padY;
-                    rw = cb.width + padX * 2;
-                    rh = cb.height + padY * 2;
+                  if (!expand) {
+                    nx = pageX; ny = pageY; rw = pageW; rh = pageH;
                   }
-                  expand = true;
+                }
+              }
+              if (contentCollapsed) {
+                double bx = 0.0, by = 0.0, bw2 = 0.0, bh2 = 0.0;
+                if (QvSvgRenderContentBox(tree, pageX, pageY, pageW, pageH,
+                                          bx, by, bw2, bh2)) {
+                  double padX = (std::max)(bw2, pageW * 0.02) * 0.1;
+                  double padY = (std::max)(bh2, pageH * 0.02) * 0.1;
+                  nx = bx - padX;
+                  ny = by - padY;
+                  rw = bw2 + padX * 2;
+                  rh = bh2 + padY * 2;
                 } else {
-                  // [Auto-Center & Fit] 四周存在空白时自动收紧 viewBox 至有效内容包围盒，
-                  // 使图形居中并放大铺满视口（保留 3% 舒适边距）。
-                  const double probeX = expand ? nx : pageX;
-                  const double probeY = expand ? ny : pageY;
-                  const double probeW = expand ? rw : pageW;
-                  const double probeH = expand ? rh : pageH;
-                  double bx = 0.0, by = 0.0, bw2 = 0.0, bh2 = 0.0;
-                  if (QvSvgRenderContentBox(tree, probeX, probeY, probeW, probeH,
-                                            bx, by, bw2, bh2) &&
-                      bw2 > 0.0 && bh2 > 0.0 &&
-                      (bw2 < probeW * 0.92 || bh2 < probeH * 0.92)) {
-                    double pad = (std::max)(bw2, bh2) * 0.03;
-                    nx = bx - pad;
-                    ny = by - pad;
-                    rw = bw2 + pad * 2.0;
-                    rh = bh2 + pad * 2.0;
-                    expand = true;
-                  }
+                  double padX = (std::max)((double)cb.width, pageW * 0.02) * 0.1;
+                  double padY = (std::max)((double)cb.height, pageH * 0.02) * 0.1;
+                  nx = cb.x - padX;
+                  ny = cb.y - padY;
+                  rw = cb.width + padX * 2;
+                  rh = cb.height + padY * 2;
                 }
-                if (expand) {
-                  std::string rewritten = RewriteSvgRootViewBox(
-                      svgContent, nx, ny, rw, rh);
-                  if (!rewritten.empty()) {
-                    svgContent = std::move(rewritten);
-                    svgW = (float)rw;
-                    svgH = (float)rh;
-                  }
+                expand = true;
+              } else {
+                // [Auto-Center & Fit] 四周存在空白时自动收紧 viewBox 至有效内容包围盒，
+                // 使图形居中并放大铺满视口（保留 3% 舒适边距）。
+                double bx = 0.0, by = 0.0, bw2 = 0.0, bh2 = 0.0;
+                if (QvSvgRenderContentBox(tree, nx, ny, rw, rh,
+                                          bx, by, bw2, bh2) &&
+                    bw2 > 0.0 && bh2 > 0.0 &&
+                    (bw2 < rw * 0.92 || bh2 < rh * 0.92)) {
+                  double pad = (std::max)(bw2, bh2) * 0.03;
+                  nx = bx - pad;
+                  ny = by - pad;
+                  rw = bw2 + pad * 2.0;
+                  rh = bh2 + pad * 2.0;
+                  expand = true;
+                }
+              }
+              if (expand) {
+                std::string rewritten = RewriteSvgRootViewBox(
+                    svgContent, nx, ny, rw, rh);
+                if (!rewritten.empty()) {
+                  svgContent = std::move(rewritten);
+                  svgW = (float)rw;
+                  svgH = (float)rh;
                 }
               }
               resvg_tree_destroy(tree);

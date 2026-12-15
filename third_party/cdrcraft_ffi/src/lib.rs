@@ -84,9 +84,30 @@ pub unsafe extern "C" fn cdrcraft_export_page_svg(
         if page_index >= d.pages.len() {
             return -2;
         }
-        let svg = tracedraw_io::svg::page_to_svg(d, page_index);
+        let mut svg = tracedraw_io::svg::page_to_svg(d, page_index);
         if svg.is_empty() {
             return -3;
+        }
+        // Normalize tracedraw's mm-unit <svg width="Wmm" height="Hmm" viewBox="0 0 W H">
+        // into 96-DPI pixel coordinates so resvg/D2D/crop-box all share an exact 1:1
+        // unitless pixel coordinate space without mm-vs-px distortion or missed crops.
+        if let Some(tag_end) = svg.find('>') {
+            let page = &d.pages[page_index];
+            const MM_TO_PX: f64 = 96.0 / 25.4;
+            let px_w = (page.size.width * MM_TO_PX).max(1.0);
+            let px_h = (page.size.height * MM_TO_PX).max(1.0);
+            if let Some(close_pos) = svg.rfind("</svg>") {
+                let body = &svg[tag_end + 1..close_pos];
+                let mut normalized = String::with_capacity(svg.len() + 128);
+                use std::fmt::Write as _;
+                let _ = write!(
+                    normalized,
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{px_w:.3}\" height=\"{px_h:.3}\" viewBox=\"0 0 {px_w:.3} {px_h:.3}\"><g transform=\"scale({MM_TO_PX:.12})\">"
+                );
+                normalized.push_str(body);
+                normalized.push_str("</g></svg>");
+                svg = normalized;
+            }
         }
         let (ptr, len) = alloc_boxed_bytes(svg.into_bytes());
         *out_utf8 = ptr as *mut i8;
