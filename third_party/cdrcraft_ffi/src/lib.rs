@@ -1,8 +1,17 @@
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
+use std::sync::Once;
 
 use tracedraw_core::Document;
+
+static TEXT_INIT: Once = Once::new();
+
+fn ensure_text_installed() {
+    TEXT_INIT.call_once(|| {
+        tracedraw_text::install();
+    });
+}
 
 pub struct CdrCraftDoc {
     doc: Document,
@@ -32,11 +41,15 @@ pub unsafe extern "C" fn cdrcraft_open_cdr(
     *out_doc = std::ptr::null_mut();
 
     let res = catch_unwind(AssertUnwindSafe(|| {
+        ensure_text_installed();
         let bytes = slice::from_raw_parts(data, len);
         match tracedraw_cdr::open_bytes(bytes, "QuickView") {
             Ok((doc, report)) => {
                 if doc.pages.is_empty() {
                     return -2;
+                }
+                if !doc.fonts.is_empty() {
+                    tracedraw_text::fonts().add_document_fonts(&doc.fonts);
                 }
                 let ver = report.version.map_or(0, |v| v.0);
                 let boxed = Box::new(CdrCraftDoc { doc, version: ver });

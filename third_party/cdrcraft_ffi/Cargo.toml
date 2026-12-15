@@ -14,6 +14,7 @@ tracedraw-core = { path = "../cdrcraft_src/crates/core" }
 tracedraw-cdr = { path = "../cdrcraft_src/crates/cdr" }
 tracedraw-io = { path = "../cdrcraft_src/crates/io" }
 tracedraw-render = { path = "../cdrcraft_src/crates/render" }
+tracedraw-text = { path = "../cdrcraft_src/crates/text" }
 
 [profile.release]
 opt-level = 3
