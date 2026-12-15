@@ -216,6 +216,75 @@ pub unsafe extern "C" fn cdrcraft_render_page_rgba(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn cdrcraft_render_page_bgra(
+    doc: *const CdrCraftDoc,
+    page_index: usize,
+    max_long_px: u32,
+    out_bgra: *mut *mut u8,
+    out_w: *mut u32,
+    out_h: *mut u32,
+) -> i32 {
+    if doc.is_null() || out_bgra.is_null() || out_w.is_null() || out_h.is_null() || max_long_px == 0 {
+        return -1;
+    }
+    *out_bgra = std::ptr::null_mut();
+    *out_w = 0;
+    *out_h = 0;
+
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let d = &(&*doc).doc;
+        let Some(page) = d.pages.get(page_index) else {
+            return -2;
+        };
+
+        // Compute tight content bounds in mm directly from vector geometry so
+        // surrounding empty canvas is skipped and the full max_long_px budget
+        // goes into the actual artwork.
+        let area = d
+            .content_bounds(page.id)
+            .ok()
+            .flatten()
+            .filter(|b| {
+                [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())
+                    && b.width() > 0.0
+                    && b.height() > 0.0
+            })
+            .map(|b| {
+                let pad = b.width().max(b.height()) * 0.03;
+                b.inflate(pad, pad)
+            })
+            .or_else(|| tracedraw_render::whole_page_area(d, page.id));
+
+        let Some(area) = area else {
+            return -3;
+        };
+        let longest = area.width().max(area.height());
+        if !(longest.is_finite() && longest > 0.0) {
+            return -3;
+        }
+        let dpi = f64::from(max_long_px) * 25.4 / longest;
+        let Some(pixmap) = tracedraw_render::render_area_image(d, page.id, area, dpi) else {
+            return -4;
+        };
+
+        let w = pixmap.width();
+        let h = pixmap.height();
+        let mut buf = pixmap.take();
+        // render_area_image fills white background (alpha=255), convert RGBA -> BGRA in-place.
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let (ptr, _) = alloc_boxed_bytes(buf);
+        *out_bgra = ptr;
+        *out_w = w;
+        *out_h = h;
+        0
+    }));
+
+    res.unwrap_or(-99)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn cdrcraft_free_bytes(ptr: *mut c_void, len: usize) {
     if ptr.is_null() || len == 0 {
         return;

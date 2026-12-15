@@ -37,6 +37,17 @@ int cdrcraft_render_page_rgba(const CdrCraftDoc* doc,
                               uint32_t* out_w,
                               uint32_t* out_h);
 
+/// Native high-speed rasterization to opaque BGRA8888 (Direct2D native),
+/// auto-cropped to content bounds with comfortable padding.
+/// Caller must free *out_bgra via cdrcraft_free_bytes(*out_bgra, (size_t)(*out_w) * (*out_h) * 4).
+/// Returns 0 on success, non-zero on failure.
+int cdrcraft_render_page_bgra(const CdrCraftDoc* doc,
+                              size_t page_index,
+                              uint32_t max_long_px,
+                              uint8_t** out_bgra,
+                              uint32_t* out_w,
+                              uint32_t* out_h);
+
 /// Free a byte buffer returned by cdrcraft_export_page_svg or cdrcraft_render_page_rgba.
 void cdrcraft_free_bytes(void* ptr, size_t len);
 

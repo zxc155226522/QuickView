@@ -788,11 +788,19 @@ struct CdrPageData {
   float viewBoxH = 0.0f;
   bool collapsed = false;  // [X7] libcdr v1700 transform gap: rendered content
                            // covers <2% of the page -> embedded-preview fallback
+  bool isNativeRaster = false;       // [CDRcraft] Native tiny-skia BGRA frame (no SVG/tiling)
+  std::vector<uint8_t> nativeBgra;   // Cached BGRA8888 pixels for this page
+  uint32_t nativeWidth = 0;
+  uint32_t nativeHeight = 0;
 };
 
 // Access the global CDR page cache (populated by LoadCDR, consumed by main.cpp)
 std::vector<CdrPageData>& GetCdrPageCache();
 void ClearCdrPageCache();
+// [CDRcraft] On-demand native BGRA rasterization for cached multi-page CDR documents.
+bool RenderNativeCdrPage(uint32_t pageIndex, uint32_t maxLongPx,
+                         std::vector<uint8_t>& outBgra,
+                         uint32_t& outW, uint32_t& outH);
 
 // [CDR/CMX] Shared SVG post-processing: crop whitespace, inline styles,
 // insert page boundary rect, optionally expand viewBox for out-of-canvas

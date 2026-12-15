@@ -94,8 +94,38 @@ extern FileNavigator& g_navigator;
 
 // [CDR/CMX Multi-page] Global page cache
 static std::vector<CdrPageData> g_cdrPageCache;
+static std::mutex g_cdrNativeDocMutex;
+static CdrCraftDoc* g_cdrNativeDoc = nullptr;
+
 std::vector<CdrPageData>& GetCdrPageCache() { return g_cdrPageCache; }
-void ClearCdrPageCache() { g_cdrPageCache.clear(); }
+void ClearCdrPageCache() {
+  g_cdrPageCache.clear();
+  std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
+  if (g_cdrNativeDoc) {
+    cdrcraft_close_doc(g_cdrNativeDoc);
+    g_cdrNativeDoc = nullptr;
+  }
+}
+
+bool RenderNativeCdrPage(uint32_t pageIndex, uint32_t maxLongPx,
+                         std::vector<uint8_t>& outBgra,
+                         uint32_t& outW, uint32_t& outH) {
+  std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
+  if (!g_cdrNativeDoc) return false;
+  uint8_t* bgraPtr = nullptr;
+  uint32_t w = 0, h = 0;
+  if (cdrcraft_render_page_bgra(g_cdrNativeDoc, pageIndex, maxLongPx,
+                                &bgraPtr, &w, &h) != 0 ||
+      !bgraPtr || w == 0 || h == 0) {
+    return false;
+  }
+  const size_t byteSize = static_cast<size_t>(w) * h * 4;
+  outBgra.assign(bgraPtr, bgraPtr + byteSize);
+  cdrcraft_free_bytes(bgraPtr, byteSize);
+  outW = w;
+  outH = h;
+  return true;
+}
 
 // Forward declaration
 static bool ReadFileToVector(LPCWSTR filePath, std::vector<uint8_t> &buffer);
@@ -13455,7 +13485,7 @@ bool CImageLoader::EmitCdrEmbeddedPreviewFrame(
   return true;
 }
 
-// [CDRcraft] Try parsing & rendering .cdr via TraceDraw/CDRcraft engine (v1-v27).
+// [CDRcraft] Native direct BGRA8888 rasterization (v1-v27), bypassing SVG/tiling.
 // Returns true if handled (either S_OK or E_ABORT); false to fall back to libcdr.
 static bool TryLoadCdrWithCdrCraft(
     const std::vector<uint8_t> &fileData, bool populateCache,
@@ -13467,154 +13497,80 @@ static bool TryLoadCdrWithCdrCraft(
   if (cdrcraft_open_cdr(fileData.data(), fileData.size(), &doc) != 0 || !doc)
     return false;
 
-  struct DocGuard {
-    CdrCraftDoc *p;
-    ~DocGuard() { cdrcraft_close_doc(p); }
-  } guard{doc};
-
   const size_t pageCount = cdrcraft_get_page_count(doc);
-  if (pageCount == 0)
+  if (pageCount == 0) {
+    cdrcraft_close_doc(doc);
     return false;
+  }
   if (checkCancel) {
+    cdrcraft_close_doc(doc);
     *outHr = E_ABORT;
     return true;
   }
 
   const int cdrVer = cdrcraft_get_cdr_version(doc);
-  constexpr size_t kMaxSvgPageBytes = 64u * 1024u * 1024u;
+  constexpr uint32_t kNativeLongPx = 4096;
 
-  struct OwnedSvg {
-    char *ptr = nullptr;
-    size_t len = 0;
-    ~OwnedSvg() {
-      if (ptr)
-        cdrcraft_free_bytes(ptr, len);
-    }
-    OwnedSvg() = default;
-    OwnedSvg(const OwnedSvg &) = delete;
-    OwnedSvg &operator=(const OwnedSvg &) = delete;
-    OwnedSvg(OwnedSvg &&o) noexcept : ptr(o.ptr), len(o.len) {
-      o.ptr = nullptr;
-      o.len = 0;
-    }
-  };
-
-  std::vector<OwnedSvg> ownedPages;
-  ownedPages.reserve(pageCount);
-  bool tooLargeForSvg = false;
-
-  for (size_t i = 0; i < pageCount; ++i) {
-    if (checkCancel) {
-      *outHr = E_ABORT;
-      return true;
-    }
-    char *svgPtr = nullptr;
-    size_t svgLen = 0;
-    if (cdrcraft_export_page_svg(doc, i, &svgPtr, &svgLen) != 0 || !svgPtr ||
-        svgLen == 0) {
-      if (i == 0)
-        tooLargeForSvg = true;
-      break;
-    }
-    OwnedSvg item;
-    item.ptr = svgPtr;
-    item.len = svgLen;
-    if (svgLen > kMaxSvgPageBytes && i == 0) {
-      tooLargeForSvg = true;
-      break;
-    }
-    ownedPages.push_back(std::move(item));
-  }
-
-  // Fallback to direct CPU rasterization if SVG is huge or failed on page 0.
-  if (tooLargeForSvg || ownedPages.empty()) {
-    uint8_t *rgbaPtr = nullptr;
-    uint32_t w = 0, h = 0;
-    if (cdrcraft_render_page_rgba(doc, 0, 4096, &rgbaPtr, &w, &h) == 0 &&
-        rgbaPtr && w > 0 && h > 0) {
-      const size_t byteSize = static_cast<size_t>(w) * h * 4;
-      uint8_t *heap = new (std::nothrow) uint8_t[byteSize];
-      if (heap) {
-        memcpy(heap, rgbaPtr, byteSize);
-        cdrcraft_free_bytes(rgbaPtr, byteSize);
-        if (populateCache)
-          GetCdrPageCache().clear();
-        outFrame->pixels = heap;
-        outFrame->width = static_cast<int>(w);
-        outFrame->height = static_cast<int>(h);
-        outFrame->stride = static_cast<int>(w * 4);
-        outFrame->format = QuickView::PixelFormat::RGBA8888;
-        outFrame->svg.reset();
-        outFrame->formatDetails = L"CDR (CDRcraft RGBA)";
-        outFrame->quality = QuickView::DecodeQuality::Full;
-        outFrame->pageCount = static_cast<uint32_t>(pageCount);
-        const wchar_t *loader = L"CDRcraft+tiny-skia (CDR)";
-        if (pLoaderName)
-          *pLoaderName = loader;
-        if (pMetadata) {
-          pMetadata->LoaderName = loader;
-          pMetadata->Format = L"CDR";
-          pMetadata->FormatDetails =
-              cdrVer > 0 ? (L"CDR v" + std::to_wstring(cdrVer) + L" (Raster)")
-                         : L"CDR (Raster)";
-          pMetadata->Width = w;
-          pMetadata->Height = h;
-          pMetadata->pageCount = static_cast<uint32_t>(pageCount);
-        }
-        *outHr = S_OK;
-        return true;
-      }
-      cdrcraft_free_bytes(rgbaPtr, byteSize);
-    }
+  uint8_t *bgraPtr = nullptr;
+  uint32_t w = 0, h = 0;
+  if (cdrcraft_render_page_bgra(doc, 0, kNativeLongPx, &bgraPtr, &w, &h) != 0 ||
+      !bgraPtr || w == 0 || h == 0) {
+    cdrcraft_close_doc(doc);
     return false;
   }
 
-  std::vector<std::string_view> rawPages;
-  rawPages.reserve(ownedPages.size());
-  for (const auto &p : ownedPages)
-    rawPages.emplace_back(p.ptr, p.len);
-
-  auto processedPages = ProcessCdrSvgPages(rawPages, true);
-  if (processedPages.empty())
+  const size_t byteSize = static_cast<size_t>(w) * h * 4;
+  uint8_t *heap = new (std::nothrow) uint8_t[byteSize];
+  if (!heap) {
+    cdrcraft_free_bytes(bgraPtr, byteSize);
+    cdrcraft_close_doc(doc);
     return false;
+  }
+  memcpy(heap, bgraPtr, byteSize);
+  cdrcraft_free_bytes(bgraPtr, byteSize);
 
-  CdrPageData firstPageLocal;
   if (populateCache) {
-    GetCdrPageCache() = std::move(processedPages);
-  } else {
-    firstPageLocal = std::move(processedPages[0]);
+    ClearCdrPageCache();
+    auto &cache = GetCdrPageCache();
+    cache.resize(pageCount);
+    for (size_t i = 0; i < pageCount; ++i) {
+      cache[i].isNativeRaster = true;
+    }
+    cache[0].nativeBgra.assign(heap, heap + byteSize);
+    cache[0].nativeWidth = w;
+    cache[0].nativeHeight = h;
+    if (pageCount > 1) {
+      std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
+      g_cdrNativeDoc = doc;
+      doc = nullptr;
+    }
   }
-  const CdrPageData &firstPage =
-      populateCache ? GetCdrPageCache()[0] : firstPageLocal;
+  if (doc) {
+    cdrcraft_close_doc(doc);
+  }
 
-  outFrame->format = QuickView::PixelFormat::SVG_XML;
-  outFrame->width = static_cast<int>(std::lround(firstPage.viewBoxW));
-  outFrame->height = static_cast<int>(std::lround(firstPage.viewBoxH));
-  outFrame->stride = 0;
-  outFrame->pixels = nullptr;
-  outFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>();
-  outFrame->svg->xmlData = firstPage.xmlData;
-  outFrame->svg->viewBoxX = firstPage.viewBoxX;
-  outFrame->svg->viewBoxY = firstPage.viewBoxY;
-  outFrame->svg->viewBoxW = firstPage.viewBoxW;
-  outFrame->svg->viewBoxH = firstPage.viewBoxH;
-  outFrame->formatDetails = L"CDR";
+  outFrame->pixels = heap;
+  outFrame->width = static_cast<int>(w);
+  outFrame->height = static_cast<int>(h);
+  outFrame->stride = static_cast<int>(w * 4);
+  outFrame->format = QuickView::PixelFormat::BGRA8888;
+  outFrame->svg.reset();
+  outFrame->formatDetails = L"CDR (Native)";
   outFrame->quality = QuickView::DecodeQuality::Full;
-  outFrame->pageCount = static_cast<uint32_t>(
-      populateCache ? GetCdrPageCache().size() : ownedPages.size());
+  outFrame->pageCount = static_cast<uint32_t>(pageCount);
 
-  const wchar_t *loader = L"CDRcraft+SVG (CDR)";
+  const wchar_t *loader = L"CDRcraft Native (tiny-skia)";
   if (pLoaderName)
     *pLoaderName = loader;
   if (pMetadata) {
     pMetadata->LoaderName = loader;
     pMetadata->Format = L"CDR";
     pMetadata->FormatDetails =
-        cdrVer > 0 ? (L"Vector (CDR v" + std::to_wstring(cdrVer) + L" → SVG)")
-                   : L"Vector (CDRcraft → SVG)";
-    pMetadata->Width = static_cast<UINT>(firstPage.viewBoxW);
-    pMetadata->Height = static_cast<UINT>(firstPage.viewBoxH);
-    pMetadata->pageCount = outFrame->pageCount;
+        cdrVer > 0 ? (L"CDR v" + std::to_wstring(cdrVer) + L" (Native)")
+                   : L"CDR (Native)";
+    pMetadata->Width = w;
+    pMetadata->Height = h;
+    pMetadata->pageCount = static_cast<uint32_t>(pageCount);
   }
   *outHr = S_OK;
   return true;

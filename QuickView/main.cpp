@@ -16025,12 +16025,58 @@ void HandleCdrPageStep(HWND hwnd, uint32_t targetPage) {
     auto& cache = GetCdrPageCache();
     if (targetPage >= cache.size()) return;
 
-    const auto& pageData = cache[targetPage];
+    auto& pageData = cache[targetPage];
+    auto& pane = GetPaneContext(PaneSlot::Primary);
+
+    if (pageData.isNativeRaster) {
+        if (pageData.nativeBgra.empty() || pageData.nativeWidth == 0 || pageData.nativeHeight == 0) {
+            if (!RenderNativeCdrPage(targetPage, 4096, pageData.nativeBgra,
+                                     pageData.nativeWidth, pageData.nativeHeight)) {
+                g_osd.Show(hwnd, L"CDR 页面渲染失败", true);
+                return;
+            }
+        }
+        ComPtr<ID2D1Bitmap> bmp;
+        QuickView::RawImageFrame frame;
+        frame.pixels = pageData.nativeBgra.data();
+        frame.width = (int)pageData.nativeWidth;
+        frame.height = (int)pageData.nativeHeight;
+        frame.stride = (int)pageData.nativeWidth * 4;
+        frame.format = QuickView::PixelFormat::BGRA8888;
+        if (FAILED(g_renderEngine->UploadRawFrameToGPU(frame, &bmp)) || !bmp) {
+            g_osd.Show(hwnd, L"GPU 上传失败", true);
+            return;
+        }
+        pane.resource.Reset();
+        pane.resource.bitmap = bmp;
+        pane.resource.isMupdf = false;
+        pane.resource.isSvg = false;
+        g_pagedDoc.currentPage = targetPage;
+        g_toolbar.SetPageIndicator(targetPage, g_pagedDoc.totalPages);
+        if (g_pdfThumbPanel.IsVisible()) {
+            g_pdfThumbPanel.SetCurrentPage(targetPage);
+        }
+        RECT rcCdr; GetClientRect(hwnd, &rcCdr);
+        g_toolbar.UpdateLayout((float)rcCdr.right, (float)rcCdr.bottom);
+        RequestRepaint(PaintLayer::Static);
+        pane.metadata.Width = pageData.nativeWidth;
+        pane.metadata.Height = pageData.nativeHeight;
+        pane.view.Reset();
+        pane.view.ExifOrientation = 1;
+        g_renderExifOrientation = 1;
+        RenderImageToDComp(hwnd, pane.resource, true);
+        if (g_compEngine && g_compEngine->IsInitialized()) {
+            RECT rc; GetClientRect(hwnd, &rc);
+            SyncDCompState(hwnd, (float)rc.right, (float)rc.bottom, false);
+            g_compEngine->Commit();
+        }
+        RequestRepaint(PaintLayer::Image | PaintLayer::Dynamic | PaintLayer::Static);
+        return;
+    }
+
     const float svgW = pageData.viewBoxW;
     const float svgH = pageData.viewBoxH;
     if (svgW <= 0 || svgH <= 0) return;
-
-    auto& pane = GetPaneContext(PaneSlot::Primary);
 
     // [MuPDF] Render the cached SVG page via MuPDF display list into BGRA.
     RECT rcClient{};
