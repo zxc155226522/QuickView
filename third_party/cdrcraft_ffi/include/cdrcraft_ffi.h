@@ -48,6 +48,21 @@ int cdrcraft_render_page_bgra(const CdrCraftDoc* doc,
                               uint32_t* out_w,
                               uint32_t* out_h);
 
+/// Render a normalized sub-region [u0, v0, u1, v1] (top-left origin, in 0..1)
+/// of the page's content area into an opaque BGRA8888 buffer of target_w x target_h.
+/// Returns 0 on success, non-zero on failure.
+int cdrcraft_render_region_bgra(const CdrCraftDoc* doc,
+                                size_t page_index,
+                                double u0,
+                                double v0,
+                                double u1,
+                                double v1,
+                                uint32_t target_w,
+                                uint32_t target_h,
+                                uint8_t** out_bgra,
+                                uint32_t* out_w,
+                                uint32_t* out_h);
+
 /// Free a byte buffer returned by cdrcraft_export_page_svg or cdrcraft_render_page_rgba.
 void cdrcraft_free_bytes(void* ptr, size_t len);
 

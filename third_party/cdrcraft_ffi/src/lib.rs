@@ -228,6 +228,23 @@ pub unsafe extern "C" fn cdrcraft_render_page_rgba(
     res.unwrap_or(-99)
 }
 
+fn page_content_area(d: &Document, page_index: usize) -> Option<tracedraw_core::geometry::Rect> {
+    let page = d.pages.get(page_index)?;
+    d.content_bounds(page.id)
+        .ok()
+        .flatten()
+        .filter(|b| {
+            [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())
+                && b.width() > 0.0
+                && b.height() > 0.0
+        })
+        .map(|b| {
+            let pad = b.width().max(b.height()) * 0.03;
+            b.inflate(pad, pad)
+        })
+        .or_else(|| tracedraw_render::whole_page_area(d, page.id))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn cdrcraft_render_page_bgra(
     doc: *const CdrCraftDoc,
@@ -249,26 +266,7 @@ pub unsafe extern "C" fn cdrcraft_render_page_bgra(
         let Some(page) = d.pages.get(page_index) else {
             return -2;
         };
-
-        // Compute tight content bounds in mm directly from vector geometry so
-        // surrounding empty canvas is skipped and the full max_long_px budget
-        // goes into the actual artwork.
-        let area = d
-            .content_bounds(page.id)
-            .ok()
-            .flatten()
-            .filter(|b| {
-                [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())
-                    && b.width() > 0.0
-                    && b.height() > 0.0
-            })
-            .map(|b| {
-                let pad = b.width().max(b.height()) * 0.03;
-                b.inflate(pad, pad)
-            })
-            .or_else(|| tracedraw_render::whole_page_area(d, page.id));
-
-        let Some(area) = area else {
+        let Some(area) = page_content_area(d, page_index) else {
             return -3;
         };
         let longest = area.width().max(area.height());
@@ -283,7 +281,83 @@ pub unsafe extern "C" fn cdrcraft_render_page_bgra(
         let w = pixmap.width();
         let h = pixmap.height();
         let mut buf = pixmap.take();
-        // render_area_image fills white background (alpha=255), convert RGBA -> BGRA in-place.
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let (ptr, _) = alloc_boxed_bytes(buf);
+        *out_bgra = ptr;
+        *out_w = w;
+        *out_h = h;
+        0
+    }));
+
+    res.unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cdrcraft_render_region_bgra(
+    doc: *const CdrCraftDoc,
+    page_index: usize,
+    u0: f64,
+    v0: f64,
+    u1: f64,
+    v1: f64,
+    target_w: u32,
+    target_h: u32,
+    out_bgra: *mut *mut u8,
+    out_w: *mut u32,
+    out_h: *mut u32,
+) -> i32 {
+    if doc.is_null()
+        || out_bgra.is_null()
+        || out_w.is_null()
+        || out_h.is_null()
+        || target_w == 0
+        || target_h == 0
+    {
+        return -1;
+    }
+    *out_bgra = std::ptr::null_mut();
+    *out_w = 0;
+    *out_h = 0;
+
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let d = &(&*doc).doc;
+        let Some(page) = d.pages.get(page_index) else {
+            return -2;
+        };
+        let Some(area) = page_content_area(d, page_index) else {
+            return -3;
+        };
+        let nu0 = u0.clamp(0.0, 1.0);
+        let nu1 = u1.clamp(0.0, 1.0);
+        let nv0 = v0.clamp(0.0, 1.0);
+        let nv1 = v1.clamp(0.0, 1.0);
+        if nu1 <= nu0 || nv1 <= nv0 {
+            return -3;
+        }
+
+        // Screen/SVG Y goes top->bottom (v0..v1); TraceDraw page Y goes bottom->top.
+        let sub_x0 = area.x0 + area.width() * nu0;
+        let sub_x1 = area.x0 + area.width() * nu1;
+        let sub_y0 = area.y1 - area.height() * nv1;
+        let sub_y1 = area.y1 - area.height() * nv0;
+        let sub = tracedraw_core::geometry::Rect::new(sub_x0, sub_y0, sub_x1, sub_y1);
+        if !(sub.width() > 0.0 && sub.height() > 0.0) {
+            return -3;
+        }
+        let dpi_x = f64::from(target_w) * 25.4 / sub.width();
+        let dpi_y = f64::from(target_h) * 25.4 / sub.height();
+        let dpi = dpi_x.max(dpi_y);
+        if !(dpi.is_finite() && dpi > 0.0) {
+            return -3;
+        }
+        let Some(pixmap) = tracedraw_render::render_area_image(d, page.id, sub, dpi) else {
+            return -4;
+        };
+        let w = pixmap.width();
+        let h = pixmap.height();
+        let mut buf = pixmap.take();
         for px in buf.chunks_exact_mut(4) {
             px.swap(0, 2);
         }

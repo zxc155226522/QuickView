@@ -801,6 +801,11 @@ void ClearCdrPageCache();
 bool RenderNativeCdrPage(uint32_t pageIndex, uint32_t maxLongPx,
                          std::vector<uint8_t>& outBgra,
                          uint32_t& outW, uint32_t& outH);
+bool RenderNativeCdrRegion(uint32_t pageIndex,
+                           double u0, double v0, double u1, double v1,
+                           uint32_t targetW, uint32_t targetH,
+                           std::vector<uint8_t>& outBgra,
+                           uint32_t& outW, uint32_t& outH);
 
 // [CDR/CMX] Shared SVG post-processing: crop whitespace, inline styles,
 // insert page boundary rect, optionally expand viewBox for out-of-canvas

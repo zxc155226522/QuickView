@@ -127,6 +127,28 @@ bool RenderNativeCdrPage(uint32_t pageIndex, uint32_t maxLongPx,
   return true;
 }
 
+bool RenderNativeCdrRegion(uint32_t pageIndex,
+                           double u0, double v0, double u1, double v1,
+                           uint32_t targetW, uint32_t targetH,
+                           std::vector<uint8_t>& outBgra,
+                           uint32_t& outW, uint32_t& outH) {
+  std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
+  if (!g_cdrNativeDoc) return false;
+  uint8_t* bgraPtr = nullptr;
+  uint32_t w = 0, h = 0;
+  if (cdrcraft_render_region_bgra(g_cdrNativeDoc, pageIndex, u0, v0, u1, v1,
+                                  targetW, targetH, &bgraPtr, &w, &h) != 0 ||
+      !bgraPtr || w == 0 || h == 0) {
+    return false;
+  }
+  const size_t byteSize = static_cast<size_t>(w) * h * 4;
+  outBgra.assign(bgraPtr, bgraPtr + byteSize);
+  cdrcraft_free_bytes(bgraPtr, byteSize);
+  outW = w;
+  outH = h;
+  return true;
+}
+
 // Forward declaration
 static bool ReadFileToVector(LPCWSTR filePath, std::vector<uint8_t> &buffer);
 inline bool ReadFilePrefixToVector(LPCWSTR filePath, std::vector<uint8_t> &buffer, size_t maxBytes = 4 * 1024 * 1024);
@@ -13509,7 +13531,7 @@ static bool TryLoadCdrWithCdrCraft(
   }
 
   const int cdrVer = cdrcraft_get_cdr_version(doc);
-  constexpr uint32_t kNativeLongPx = 4096;
+  constexpr uint32_t kNativeLongPx = 2048;
 
   uint8_t *bgraPtr = nullptr;
   uint32_t w = 0, h = 0;
@@ -13531,19 +13553,19 @@ static bool TryLoadCdrWithCdrCraft(
 
   if (populateCache) {
     ClearCdrPageCache();
-    auto &cache = GetCdrPageCache();
-    cache.resize(pageCount);
-    for (size_t i = 0; i < pageCount; ++i) {
-      cache[i].isNativeRaster = true;
-    }
-    cache[0].nativeBgra.assign(heap, heap + byteSize);
-    cache[0].nativeWidth = w;
-    cache[0].nativeHeight = h;
     if (pageCount > 1) {
-      std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
-      g_cdrNativeDoc = doc;
-      doc = nullptr;
+      auto &cache = GetCdrPageCache();
+      cache.resize(pageCount);
+      for (size_t i = 0; i < pageCount; ++i) {
+        cache[i].isNativeRaster = true;
+      }
+      cache[0].nativeBgra.assign(heap, heap + byteSize);
+      cache[0].nativeWidth = w;
+      cache[0].nativeHeight = h;
     }
+    std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
+    g_cdrNativeDoc = doc;
+    doc = nullptr;
   }
   if (doc) {
     cdrcraft_close_doc(doc);
@@ -13554,7 +13576,21 @@ static bool TryLoadCdrWithCdrCraft(
   outFrame->height = static_cast<int>(h);
   outFrame->stride = static_cast<int>(w * 4);
   outFrame->format = QuickView::PixelFormat::BGRA8888;
-  outFrame->svg.reset();
+  if (populateCache) {
+    outFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>();
+    outFrame->svg->nativeCdrPageIndex = 0;
+    outFrame->svg->viewBoxX = 0.0f;
+    outFrame->svg->viewBoxY = 0.0f;
+    outFrame->svg->viewBoxW = static_cast<float>(w);
+    outFrame->svg->viewBoxH = static_cast<float>(h);
+    outFrame->svg->contentBoxX = 0.0;
+    outFrame->svg->contentBoxY = 0.0;
+    outFrame->svg->contentBoxW = static_cast<double>(w);
+    outFrame->svg->contentBoxH = static_cast<double>(h);
+    outFrame->svg->contentBoxState.store(1, std::memory_order_release);
+  } else {
+    outFrame->svg.reset();
+  }
   outFrame->formatDetails = L"CDR (Native)";
   outFrame->quality = QuickView::DecodeQuality::Full;
   outFrame->pageCount = static_cast<uint32_t>(pageCount);
@@ -18707,7 +18743,32 @@ void AsyncRasterizer::WorkerMain() noexcept {
 
         const bool viewportMode = req.viewW > 0.0 && req.viewH > 0.0 &&
                                   req.targetW > 0 && req.targetH > 0;
-        if (viewportMode && req.svgSrc && !req.svgSrc->xmlData.empty()) {
+        if (viewportMode && req.svgSrc && req.svgSrc->nativeCdrPageIndex >= 0 &&
+            req.svgSrc->viewBoxW > 0.0f && req.svgSrc->viewBoxH > 0.0f) {
+            const double u0 = req.viewX / (double)req.svgSrc->viewBoxW;
+            const double v0 = req.viewY / (double)req.svgSrc->viewBoxH;
+            const double u1 = (req.viewX + req.viewW) / (double)req.svgSrc->viewBoxW;
+            const double v1 = (req.viewY + req.viewH) / (double)req.svgSrc->viewBoxH;
+            std::vector<uint8_t> bgra;
+            uint32_t rW = 0, rH = 0;
+            if (RenderNativeCdrRegion(static_cast<uint32_t>(req.svgSrc->nativeCdrPageIndex),
+                                      u0, v0, u1, v1,
+                                      static_cast<uint32_t>(req.targetW),
+                                      static_cast<uint32_t>(req.targetH),
+                                      bgra, rW, rH) &&
+                rW > 0 && rH > 0 && !bgra.empty()) {
+                result.status = S_OK;
+                result.bgra = std::move(bgra);
+                result.width = rW;
+                result.height = rH;
+                result.viewX = req.viewX;
+                result.viewY = req.viewY;
+                result.viewW = req.viewW;
+                result.viewH = req.viewH;
+            } else {
+                result.status = E_FAIL;
+            }
+        } else if (viewportMode && req.svgSrc && !req.svgSrc->xmlData.empty()) {
             // [Viewport raster] Render only the requested rect. The parsed
             // tree is cached per source buffer: re-parsing a >100MB CDR SVG
             // on every pan/zoom step costs seconds, rendering costs little.

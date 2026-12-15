@@ -141,6 +141,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
 else()
     set(QUICKVIEW_LINK_FLAGS "${QUICKVIEW_LINK_FLAGS} /machine:x64")
 endif()
+set(QUICKVIEW_LINK_FLAGS "${QUICKVIEW_LINK_FLAGS} /DELAYLOAD:cdrcraft_ffi.dll")
 set_target_properties(QuickView PROPERTIES LINK_FLAGS "${QUICKVIEW_LINK_FLAGS}")
 
 # Include paths
@@ -367,6 +368,7 @@ target_link_libraries(QuickView PRIVATE
     libcdr
     resvg_static
     cdrcraft_ffi_shared
+    delayimp.lib
     pdfium
     unofficial::libredwg::libredwg
     # Windows system libraries

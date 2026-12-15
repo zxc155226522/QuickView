@@ -383,7 +383,8 @@ struct RawImageFrame {
         // std::atomic 成员使隐式拷贝失效；手动拷贝数据字段（contentBox 一次性
         // 写入后不变，按发布标志快照拷贝即可）。
         SvgData(const SvgData& o)
-            : xmlData(o.xmlData), viewBoxX(o.viewBoxX), viewBoxW(o.viewBoxW),
+            : xmlData(o.xmlData), nativeCdrPageIndex(o.nativeCdrPageIndex),
+              viewBoxX(o.viewBoxX), viewBoxW(o.viewBoxW),
               viewBoxY(o.viewBoxY), viewBoxH(o.viewBoxH),
               contentBoxState(o.contentBoxState.load(std::memory_order_acquire)),
               contentBoxX(o.contentBoxX), contentBoxY(o.contentBoxY),
@@ -391,6 +392,7 @@ struct RawImageFrame {
         SvgData& operator=(const SvgData&) = delete;
 
         std::vector<uint8_t> xmlData;  // Sanitized SVG Source
+        int nativeCdrPageIndex = -1;   // >= 0 when backed by CDRcraft native doc
         float viewBoxX = 0;            // SVG viewBox origin X (may be < 0 after
                                        // off-page canvas expansion!)
         float viewBoxW = 0;            // SVG Intrinsic Width

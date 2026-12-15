@@ -13306,6 +13306,25 @@ void ProcessEngineEvents(HWND hwnd) {
                          GetPaneContext(PaneSlot::Primary).resource.bitmap = bitmap;
                          g_isImageDirty = false; // [v10.3.1] Force refresh consumed, preventing redundant OnPaint cycle
 
+                         // [CDRcraft Native Vector Zoom] Enable sharp viewport re-rasterization on zoom
+                         if (evt.rawFrame && evt.rawFrame->svg && evt.rawFrame->svg->nativeCdrPageIndex >= 0) {
+                             auto& res = GetPaneContext(PaneSlot::Primary).resource;
+                             res.isMupdf = true;
+                             res.svgW = evt.rawFrame->svg->viewBoxW;
+                             res.svgH = evt.rawFrame->svg->viewBoxH;
+                             res.mupdfSrc = std::shared_ptr<QuickView::RawImageFrame::SvgData>(
+                                 evt.rawFrame, evt.rawFrame->svg.get());
+                             res.svgViewBoxX = 0.0f;
+                             res.svgViewBoxY = 0.0f;
+                             res.mupdfViewX = 0.0;
+                             res.mupdfViewY = 0.0;
+                             res.mupdfViewW = (double)evt.rawFrame->svg->viewBoxW;
+                             res.mupdfViewH = (double)evt.rawFrame->svg->viewBoxH;
+                             res.mupdfRasterW = (uint32_t)evt.rawFrame->width;
+                             res.mupdfRasterH = (uint32_t)evt.rawFrame->height;
+                             ResetMupdfInFlight();
+                         }
+
                          // [PDFium] Detect PDF/AI format and set up re-rasterization data.
                          // PDF is inherently vector — PDFium can re-rasterize at any
                          // resolution. Storing the source path + page dimensions
@@ -16030,7 +16049,7 @@ void HandleCdrPageStep(HWND hwnd, uint32_t targetPage) {
 
     if (pageData.isNativeRaster) {
         if (pageData.nativeBgra.empty() || pageData.nativeWidth == 0 || pageData.nativeHeight == 0) {
-            if (!RenderNativeCdrPage(targetPage, 4096, pageData.nativeBgra,
+            if (!RenderNativeCdrPage(targetPage, 2048, pageData.nativeBgra,
                                      pageData.nativeWidth, pageData.nativeHeight)) {
                 g_osd.Show(hwnd, L"CDR 页面渲染失败", true);
                 return;
@@ -16049,8 +16068,26 @@ void HandleCdrPageStep(HWND hwnd, uint32_t targetPage) {
         }
         pane.resource.Reset();
         pane.resource.bitmap = bmp;
-        pane.resource.isMupdf = false;
+        pane.resource.isMupdf = true;
         pane.resource.isSvg = false;
+        pane.resource.svgW = (float)pageData.nativeWidth;
+        pane.resource.svgH = (float)pageData.nativeHeight;
+        pane.resource.mupdfSrc = std::make_shared<QuickView::RawImageFrame::SvgData>();
+        pane.resource.mupdfSrc->nativeCdrPageIndex = (int)targetPage;
+        pane.resource.mupdfSrc->viewBoxW = (float)pageData.nativeWidth;
+        pane.resource.mupdfSrc->viewBoxH = (float)pageData.nativeHeight;
+        pane.resource.mupdfSrc->contentBoxW = (double)pageData.nativeWidth;
+        pane.resource.mupdfSrc->contentBoxH = (double)pageData.nativeHeight;
+        pane.resource.mupdfSrc->contentBoxState.store(1, std::memory_order_release);
+        pane.resource.svgViewBoxX = 0.0f;
+        pane.resource.svgViewBoxY = 0.0f;
+        pane.resource.mupdfViewX = 0.0;
+        pane.resource.mupdfViewY = 0.0;
+        pane.resource.mupdfViewW = (double)pageData.nativeWidth;
+        pane.resource.mupdfViewH = (double)pageData.nativeHeight;
+        pane.resource.mupdfRasterW = pageData.nativeWidth;
+        pane.resource.mupdfRasterH = pageData.nativeHeight;
+        ResetMupdfInFlight();
         g_pagedDoc.currentPage = targetPage;
         g_toolbar.SetPageIndicator(targetPage, g_pagedDoc.totalPages);
         if (g_pdfThumbPanel.IsVisible()) {
