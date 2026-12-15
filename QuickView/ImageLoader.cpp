@@ -11,6 +11,7 @@
 #include <wincodec.h>
 #include <wincodecsdk.h>
 #include "resvg.h"            // [resvg] Rust/MIT SVG rasterizer (replaces D2D SVG subset)
+#include "cdrcraft_ffi.h"     // [CDRcraft] Rust/TraceDraw CDR parser & renderer (v1-v27)
 
 
 #include "ImageLoader.h"
@@ -13445,6 +13446,171 @@ bool CImageLoader::EmitCdrEmbeddedPreviewFrame(
   return true;
 }
 
+// [CDRcraft] Try parsing & rendering .cdr via TraceDraw/CDRcraft engine (v1-v27).
+// Returns true if handled (either S_OK or E_ABORT); false to fall back to libcdr.
+static bool TryLoadCdrWithCdrCraft(
+    const std::vector<uint8_t> &fileData, bool populateCache,
+    QuickView::RawImageFrame *outFrame, std::wstring *pLoaderName,
+    CImageLoader::ImageMetadata *pMetadata,
+    CImageLoader::CancelPredicate checkCancel, HRESULT *outHr) {
+  *outHr = E_FAIL;
+  CdrCraftDoc *doc = nullptr;
+  if (cdrcraft_open_cdr(fileData.data(), fileData.size(), &doc) != 0 || !doc)
+    return false;
+
+  struct DocGuard {
+    CdrCraftDoc *p;
+    ~DocGuard() { cdrcraft_close_doc(p); }
+  } guard{doc};
+
+  const size_t pageCount = cdrcraft_get_page_count(doc);
+  if (pageCount == 0)
+    return false;
+  if (checkCancel) {
+    *outHr = E_ABORT;
+    return true;
+  }
+
+  const int cdrVer = cdrcraft_get_cdr_version(doc);
+  constexpr size_t kMaxSvgPageBytes = 64u * 1024u * 1024u;
+
+  struct OwnedSvg {
+    char *ptr = nullptr;
+    size_t len = 0;
+    ~OwnedSvg() {
+      if (ptr)
+        cdrcraft_free_bytes(ptr, len);
+    }
+    OwnedSvg() = default;
+    OwnedSvg(const OwnedSvg &) = delete;
+    OwnedSvg &operator=(const OwnedSvg &) = delete;
+    OwnedSvg(OwnedSvg &&o) noexcept : ptr(o.ptr), len(o.len) {
+      o.ptr = nullptr;
+      o.len = 0;
+    }
+  };
+
+  std::vector<OwnedSvg> ownedPages;
+  ownedPages.reserve(pageCount);
+  bool tooLargeForSvg = false;
+
+  for (size_t i = 0; i < pageCount; ++i) {
+    if (checkCancel) {
+      *outHr = E_ABORT;
+      return true;
+    }
+    char *svgPtr = nullptr;
+    size_t svgLen = 0;
+    if (cdrcraft_export_page_svg(doc, i, &svgPtr, &svgLen) != 0 || !svgPtr ||
+        svgLen == 0) {
+      if (i == 0)
+        tooLargeForSvg = true;
+      break;
+    }
+    OwnedSvg item;
+    item.ptr = svgPtr;
+    item.len = svgLen;
+    if (svgLen > kMaxSvgPageBytes && i == 0) {
+      tooLargeForSvg = true;
+      break;
+    }
+    ownedPages.push_back(std::move(item));
+  }
+
+  // Fallback to direct CPU rasterization if SVG is huge or failed on page 0.
+  if (tooLargeForSvg || ownedPages.empty()) {
+    uint8_t *rgbaPtr = nullptr;
+    uint32_t w = 0, h = 0;
+    if (cdrcraft_render_page_rgba(doc, 0, 4096, &rgbaPtr, &w, &h) == 0 &&
+        rgbaPtr && w > 0 && h > 0) {
+      const size_t byteSize = static_cast<size_t>(w) * h * 4;
+      uint8_t *heap = new (std::nothrow) uint8_t[byteSize];
+      if (heap) {
+        memcpy(heap, rgbaPtr, byteSize);
+        cdrcraft_free_bytes(rgbaPtr, byteSize);
+        if (populateCache)
+          GetCdrPageCache().clear();
+        outFrame->pixels = heap;
+        outFrame->width = static_cast<int>(w);
+        outFrame->height = static_cast<int>(h);
+        outFrame->stride = static_cast<int>(w * 4);
+        outFrame->format = QuickView::PixelFormat::RGBA8888;
+        outFrame->svg.reset();
+        outFrame->formatDetails = L"CDR (CDRcraft RGBA)";
+        outFrame->quality = QuickView::DecodeQuality::Full;
+        outFrame->pageCount = static_cast<uint32_t>(pageCount);
+        const wchar_t *loader = L"CDRcraft+tiny-skia (CDR)";
+        if (pLoaderName)
+          *pLoaderName = loader;
+        if (pMetadata) {
+          pMetadata->LoaderName = loader;
+          pMetadata->Format = L"CDR";
+          pMetadata->FormatDetails =
+              cdrVer > 0 ? (L"CDR v" + std::to_wstring(cdrVer) + L" (Raster)")
+                         : L"CDR (Raster)";
+          pMetadata->Width = w;
+          pMetadata->Height = h;
+          pMetadata->pageCount = static_cast<uint32_t>(pageCount);
+        }
+        *outHr = S_OK;
+        return true;
+      }
+      cdrcraft_free_bytes(rgbaPtr, byteSize);
+    }
+    return false;
+  }
+
+  std::vector<std::string_view> rawPages;
+  rawPages.reserve(ownedPages.size());
+  for (const auto &p : ownedPages)
+    rawPages.emplace_back(p.ptr, p.len);
+
+  auto processedPages = ProcessCdrSvgPages(rawPages, true);
+  if (processedPages.empty())
+    return false;
+
+  CdrPageData firstPageLocal;
+  if (populateCache) {
+    GetCdrPageCache() = std::move(processedPages);
+  } else {
+    firstPageLocal = std::move(processedPages[0]);
+  }
+  const CdrPageData &firstPage =
+      populateCache ? GetCdrPageCache()[0] : firstPageLocal;
+
+  outFrame->format = QuickView::PixelFormat::SVG_XML;
+  outFrame->width = static_cast<int>(std::lround(firstPage.viewBoxW));
+  outFrame->height = static_cast<int>(std::lround(firstPage.viewBoxH));
+  outFrame->stride = 0;
+  outFrame->pixels = nullptr;
+  outFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>();
+  outFrame->svg->xmlData = firstPage.xmlData;
+  outFrame->svg->viewBoxX = firstPage.viewBoxX;
+  outFrame->svg->viewBoxY = firstPage.viewBoxY;
+  outFrame->svg->viewBoxW = firstPage.viewBoxW;
+  outFrame->svg->viewBoxH = firstPage.viewBoxH;
+  outFrame->formatDetails = L"CDR";
+  outFrame->quality = QuickView::DecodeQuality::Full;
+  outFrame->pageCount = static_cast<uint32_t>(
+      populateCache ? GetCdrPageCache().size() : ownedPages.size());
+
+  const wchar_t *loader = L"CDRcraft+SVG (CDR)";
+  if (pLoaderName)
+    *pLoaderName = loader;
+  if (pMetadata) {
+    pMetadata->LoaderName = loader;
+    pMetadata->Format = L"CDR";
+    pMetadata->FormatDetails =
+        cdrVer > 0 ? (L"Vector (CDR v" + std::to_wstring(cdrVer) + L" → SVG)")
+                   : L"Vector (CDRcraft → SVG)";
+    pMetadata->Width = static_cast<UINT>(firstPage.viewBoxW);
+    pMetadata->Height = static_cast<UINT>(firstPage.viewBoxH);
+    pMetadata->pageCount = outFrame->pageCount;
+  }
+  *outHr = S_OK;
+  return true;
+}
+
 HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
                                QuickView::RawImageFrame *outFrame,
                                std::wstring *pLoaderName,
@@ -13469,7 +13635,20 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
   if (checkCancel)
     return E_ABORT;
 
-  // Check format support
+  // [CDRcraft] Prefer TraceDraw/CDRcraft for .cdr files (supports v1-v27).
+  // Skip CMX files so they continue using libcdr's mature CMXDocument path.
+  const bool isCmxExt =
+      filePath &&
+      (_wcsicmp(PathFindExtensionW(filePath), L".cmx") == 0);
+  if (!isCmxExt && !libcdr::CMXDocument::isSupported(&input)) {
+    HRESULT craftHr = E_FAIL;
+    if (TryLoadCdrWithCdrCraft(fileData, m_bPopulateCdrCache, outFrame,
+                               pLoaderName, pMetadata, checkCancel, &craftHr)) {
+      return craftHr;
+    }
+  }
+
+  // Check format support (fallback to libcdr)
   bool isCdr = libcdr::CDRDocument::isSupported(&input);
   bool isCmx = false;
   if (!isCdr) {

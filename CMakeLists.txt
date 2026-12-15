@@ -144,7 +144,7 @@ endif()
 set_target_properties(QuickView PROPERTIES LINK_FLAGS "${QUICKVIEW_LINK_FLAGS}")
 
 # Include paths
-target_include_directories(QuickView PRIVATE QuickView third_party/yyjson third_party/resvg/include)
+target_include_directories(QuickView PRIVATE QuickView third_party/yyjson third_party/resvg/include third_party/cdrcraft_ffi/include)
 
 # Precompiled Headers (PCH) - CXX only to avoid conflict with C source (yyjson.c)
 target_precompile_headers(QuickView PRIVATE $<$<COMPILE_LANGUAGE:CXX>:pch.h>)
@@ -314,6 +314,11 @@ add_custom_command(TARGET QuickView POST_BUILD
         "${PDFium_DIR}/bin/pdfium.dll" $<TARGET_FILE_DIR:QuickView>
     COMMENT "Copying pdfium.dll next to QuickView.exe")
 
+add_custom_command(TARGET QuickView POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/third_party/cdrcraft_ffi/lib/cdrcraft_ffi.dll" $<TARGET_FILE_DIR:QuickView>
+    COMMENT "Copying cdrcraft_ffi.dll next to QuickView.exe")
+
 # libredwg (DXF/DWG vector format support, GNU LibreDWG)
 find_package(unofficial-libredwg CONFIG REQUIRED)
 
@@ -337,6 +342,11 @@ set_property(TARGET dav1d::dav1d PROPERTY IMPORTED_LOCATION_DEBUG "${DAV1D_LIB_D
 add_library(resvg_static STATIC IMPORTED)
 set_property(TARGET resvg_static PROPERTY IMPORTED_LOCATION "${CMAKE_SOURCE_DIR}/third_party/resvg/lib/resvg.lib")
 
+# cdrcraft_ffi：TraceDraw/CDRcraft Rust 动态库（避免与 resvg.lib 的 Rust std 符号冲突）
+add_library(cdrcraft_ffi_shared SHARED IMPORTED)
+set_property(TARGET cdrcraft_ffi_shared PROPERTY IMPORTED_LOCATION "${CMAKE_SOURCE_DIR}/third_party/cdrcraft_ffi/lib/cdrcraft_ffi.dll")
+set_property(TARGET cdrcraft_ffi_shared PROPERTY IMPORTED_IMPLIB "${CMAKE_SOURCE_DIR}/third_party/cdrcraft_ffi/lib/cdrcraft_ffi.dll.lib")
+
 target_link_libraries(QuickView PRIVATE
     avif
     libjpeg-turbo::turbojpeg-static
@@ -356,6 +366,7 @@ target_link_libraries(QuickView PRIVATE
     librevenge
     libcdr
     resvg_static
+    cdrcraft_ffi_shared
     pdfium
     unofficial::libredwg::libredwg
     # Windows system libraries

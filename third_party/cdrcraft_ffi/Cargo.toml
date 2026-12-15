@@ -1,0 +1,21 @@
+[package]
+name = "cdrcraft_ffi"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[lib]
+name = "cdrcraft_ffi"
+crate-type = ["cdylib"]
+
+[dependencies]
+tracedraw-core = { path = "../cdrcraft_src/crates/core" }
+tracedraw-cdr = { path = "../cdrcraft_src/crates/cdr" }
+tracedraw-io = { path = "../cdrcraft_src/crates/io" }
+tracedraw-render = { path = "../cdrcraft_src/crates/render" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
