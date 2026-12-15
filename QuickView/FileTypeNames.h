@@ -52,6 +52,7 @@ inline constexpr FileTypeEntry kFileTypeNames[] = {
     { L".cmx",   L"CMX 文件" },
     { L".pdf",   L"PDF 文件" },
     { L".ai",    L"AI 文件" },
+    { L".eps",   L"EPS 文件" },
     { L".plt",   L"PLT 文件" },
     { L".dxf",   L"DXF 文件" },
     { L".dwg",   L"DWG 文件" },

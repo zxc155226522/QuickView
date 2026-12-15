@@ -13507,16 +13507,16 @@ bool CImageLoader::EmitCdrEmbeddedPreviewFrame(
   return true;
 }
 
-// [CDRcraft] Native direct BGRA8888 rasterization (v1-v27), bypassing SVG/tiling.
-// Returns true if handled (either S_OK or E_ABORT); false to fall back to libcdr.
-static bool TryLoadCdrWithCdrCraft(
-    const std::vector<uint8_t> &fileData, bool populateCache,
+// [CDRcraft] Shared native BGRA8888 renderer for an opened CdrCraftDoc (CDR/EPS/legacy AI).
+static bool TryLoadCdrCraftDoc(
+    CdrCraftDoc *doc, bool populateCache,
+    const wchar_t *fmtName, const wchar_t *fmtDetails,
+    const wchar_t *loaderName,
     QuickView::RawImageFrame *outFrame, std::wstring *pLoaderName,
     CImageLoader::ImageMetadata *pMetadata,
     CImageLoader::CancelPredicate checkCancel, HRESULT *outHr) {
   *outHr = E_FAIL;
-  CdrCraftDoc *doc = nullptr;
-  if (cdrcraft_open_cdr(fileData.data(), fileData.size(), &doc) != 0 || !doc)
+  if (!doc)
     return false;
 
   const size_t pageCount = cdrcraft_get_page_count(doc);
@@ -13530,7 +13530,6 @@ static bool TryLoadCdrWithCdrCraft(
     return true;
   }
 
-  const int cdrVer = cdrcraft_get_cdr_version(doc);
   constexpr uint32_t kNativeLongPx = 2048;
 
   uint8_t *bgraPtr = nullptr;
@@ -13591,25 +13590,63 @@ static bool TryLoadCdrWithCdrCraft(
   } else {
     outFrame->svg.reset();
   }
-  outFrame->formatDetails = L"CDR (Native)";
+  outFrame->formatDetails = fmtDetails;
   outFrame->quality = QuickView::DecodeQuality::Full;
   outFrame->pageCount = static_cast<uint32_t>(pageCount);
 
-  const wchar_t *loader = L"CDRcraft Native (tiny-skia)";
   if (pLoaderName)
-    *pLoaderName = loader;
+    *pLoaderName = loaderName;
   if (pMetadata) {
-    pMetadata->LoaderName = loader;
-    pMetadata->Format = L"CDR";
-    pMetadata->FormatDetails =
-        cdrVer > 0 ? (L"CDR v" + std::to_wstring(cdrVer) + L" (Native)")
-                   : L"CDR (Native)";
+    pMetadata->LoaderName = loaderName;
+    pMetadata->Format = fmtName;
+    pMetadata->FormatDetails = fmtDetails;
     pMetadata->Width = w;
     pMetadata->Height = h;
     pMetadata->pageCount = static_cast<uint32_t>(pageCount);
   }
   *outHr = S_OK;
   return true;
+}
+
+// [CDRcraft] Native direct BGRA8888 rasterization (v1-v27), bypassing SVG/tiling.
+// Returns true if handled (either S_OK or E_ABORT); false to fall back to libcdr.
+static bool TryLoadCdrWithCdrCraft(
+    const std::vector<uint8_t> &fileData, bool populateCache,
+    QuickView::RawImageFrame *outFrame, std::wstring *pLoaderName,
+    CImageLoader::ImageMetadata *pMetadata,
+    CImageLoader::CancelPredicate checkCancel, HRESULT *outHr) {
+  *outHr = E_FAIL;
+  CdrCraftDoc *doc = nullptr;
+  if (cdrcraft_open_cdr(fileData.data(), fileData.size(), &doc) != 0 || !doc)
+    return false;
+  const int cdrVer = cdrcraft_get_cdr_version(doc);
+  const std::wstring details =
+      cdrVer > 0 ? (L"CDR v" + std::to_wstring(cdrVer) + L" (Native)")
+                 : L"CDR (Native)";
+  return TryLoadCdrCraftDoc(doc, populateCache, L"CDR", details.c_str(),
+                            L"CDRcraft Native (tiny-skia)", outFrame,
+                            pLoaderName, pMetadata, checkCancel, outHr);
+}
+
+// [CDRcraft] Native EPS / legacy PostScript .ai loader.
+static bool TryLoadEpsWithCdrCraft(
+    LPCWSTR filePath, bool populateCache,
+    QuickView::RawImageFrame *outFrame, std::wstring *pLoaderName,
+    CImageLoader::ImageMetadata *pMetadata,
+    CImageLoader::CancelPredicate checkCancel, HRESULT *outHr,
+    bool isAiExt) {
+  *outHr = E_FAIL;
+  std::vector<uint8_t> fileData;
+  if (!ReadFileToVector(filePath, fileData) || fileData.empty())
+    return false;
+  CdrCraftDoc *doc = nullptr;
+  if (cdrcraft_open_eps(fileData.data(), fileData.size(), &doc) != 0 || !doc)
+    return false;
+  const wchar_t *fmt = isAiExt ? L"AI" : L"EPS";
+  const wchar_t *details = isAiExt ? L"AI PostScript (CDRcraft)" : L"EPS (CDRcraft)";
+  const wchar_t *loader = isAiExt ? L"CDRcraft Native (AI)" : L"CDRcraft Native (EPS)";
+  return TryLoadCdrCraftDoc(doc, populateCache, fmt, details, loader, outFrame,
+                            pLoaderName, pMetadata, checkCancel, outHr);
 }
 
 HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
@@ -17470,15 +17507,37 @@ HRESULT CImageLoader::LoadToFrame(
     // engine) to BGRA pixels. Multi-page documents: first page is rendered
     // here; page navigation is handled by DocumentRenderController in main.cpp.
     // ========================================================================
+    if (QuickView::ExtEqualsIgnoreCase(ext, L".eps")) {
+      HRESULT epsHr = E_FAIL;
+      if (TryLoadEpsWithCdrCraft(filePath, m_bPopulateCdrCache, outFrame,
+                                 pLoaderName, pMetadata, checkCancel, &epsHr,
+                                 false)) {
+        return epsHr;
+      }
+      if (pMetadata)
+        pMetadata->Format = L"EPS (Parse Failed)";
+      return E_FAIL;
+    }
+
     if (QuickView::ExtEqualsIgnoreCase(ext, L".pdf") ||
         QuickView::ExtEqualsIgnoreCase(ext, L".ai") ||
         format == L"PDF") {
+      const bool isAi = QuickView::ExtEqualsIgnoreCase(ext, L".ai");
       QuickView::PdfiumDocument doc;
       std::wstring errorMessage;
       HRESULT hr = doc.Open(filePath, errorMessage);
       if (FAILED(hr)) {
+        // Fallback for legacy PostScript-based .ai files that PDFium cannot open.
+        if (isAi) {
+          HRESULT aiHr = E_FAIL;
+          if (TryLoadEpsWithCdrCraft(filePath, m_bPopulateCdrCache, outFrame,
+                                     pLoaderName, pMetadata, checkCancel,
+                                     &aiHr, true)) {
+            return aiHr;
+          }
+        }
         if (pMetadata)
-          pMetadata->Format = L"PDF (Parse Failed)";
+          pMetadata->Format = isAi ? L"AI (Parse Failed)" : L"PDF (Parse Failed)";
         return hr;
       }
 

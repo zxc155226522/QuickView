@@ -13,6 +13,10 @@ typedef struct CdrCraftDoc CdrCraftDoc;
 /// Returns 0 on success, non-zero on failure.
 int cdrcraft_open_cdr(const uint8_t* data, size_t len, CdrCraftDoc** out_doc);
 
+/// Parse an EPS / PostScript / legacy .ai file from an in-memory buffer.
+/// Returns 0 on success, non-zero on failure.
+int cdrcraft_open_eps(const uint8_t* data, size_t len, CdrCraftDoc** out_doc);
+
 /// Return the number of pages in the parsed document.
 size_t cdrcraft_get_page_count(const CdrCraftDoc* doc);
 

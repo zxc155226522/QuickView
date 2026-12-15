@@ -64,6 +64,59 @@ pub unsafe extern "C" fn cdrcraft_open_cdr(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn cdrcraft_open_eps(
+    data: *const u8,
+    len: usize,
+    out_doc: *mut *mut CdrCraftDoc,
+) -> i32 {
+    if data.is_null() || len == 0 || out_doc.is_null() {
+        return -1;
+    }
+    *out_doc = std::ptr::null_mut();
+
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        ensure_text_installed();
+        let bytes = slice::from_raw_parts(data, len);
+        let mut id_src = tracedraw_core::id::IdSource::default();
+        let Ok(imported) = tracedraw_io::eps_import::parse(bytes, &mut id_src) else {
+            return -2;
+        };
+        let pages = imported.pages();
+        if pages.is_empty() {
+            return -3;
+        }
+        let first = pages[0].1;
+        let mut doc = Document::new("QuickView", first);
+        let mut ids = doc.ids().clone();
+        for (i, (shapes, size)) in pages.into_iter().enumerate() {
+            if i == 0 {
+                doc.pages[0].layers[0].shapes = shapes;
+            } else {
+                let mut layer = tracedraw_core::Layer::new(ids.layer(), "Layer 1");
+                layer.shapes = shapes;
+                let mut page = tracedraw_core::Page {
+                    id: ids.page(),
+                    name: format!("Page {}", i + 1),
+                    size,
+                    layers: vec![layer],
+                    guides: Vec::new(),
+                    background: None,
+                };
+                doc.pages.push(page);
+            }
+        }
+        if !doc.fonts.is_empty() {
+            tracedraw_text::fonts().add_document_fonts(&doc.fonts);
+        }
+        let boxed = Box::new(CdrCraftDoc { doc, version: 0 });
+        *out_doc = Box::into_raw(boxed);
+        0
+    }));
+
+    res.unwrap_or(-99)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn cdrcraft_get_page_count(doc: *const CdrCraftDoc) -> usize {
     if doc.is_null() {
         return 0;
