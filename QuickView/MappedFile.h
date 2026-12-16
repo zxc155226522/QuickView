@@ -30,6 +30,7 @@ namespace QuickView {
                     wchar_t root[4] = { path[0], L':', L'\\', L'\0' };
                     isRemotePath = (GetDriveTypeW(root) == DRIVE_REMOTE);
                 }
+                m_isRemote = isRemotePath;
 
                 // [Stability Optimization] For local files under 128MB (99.9% of normal PNGs/JPEGs),
                 // we load them entirely into memory vector to prevent STATUS_IN_PAGE_ERROR (0xc0000006)
@@ -67,14 +68,16 @@ namespace QuickView {
         MappedFile& operator=(const MappedFile&) = delete;
 
         bool IsValid() const { return m_ptr != nullptr; }
+        bool IsRemote() const { return m_isRemote; }
         const uint8_t* data() const { return m_ptr; }
         size_t size() const { return m_size; }
         const std::wstring& GetPath() const { return m_path; }
 
     public:
         void Prefetch(size_t offset, size_t length) {
-            // If already fully in memory, prefetch is a no-op
-            if (!m_buffer.empty()) return;
+            // If already fully in memory or on a remote SMB share, skip full-range virtual prefetch
+            // so we don't saturate network bandwidth with unused trailing metadata.
+            if (!m_buffer.empty() || m_isRemote) return;
             
             if (!m_ptr || m_size == 0) return;
             if (offset >= m_size) return;
@@ -106,6 +109,7 @@ namespace QuickView {
         HANDLE m_hMap = nullptr;
         const uint8_t* m_ptr = nullptr;
         size_t m_size = 0;
+        bool m_isRemote = false;
         std::wstring m_path;
         std::vector<uint8_t> m_buffer; // Buffered content for small files
     };

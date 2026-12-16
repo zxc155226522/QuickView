@@ -1448,8 +1448,10 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                            // Fallback to file if MMF decode fails
                            hr = m_loader->LoadToFrame(job.path.c_str(), &rawFrame, &arena, targetW, targetH, &loaderName, cancelPred, &meta, !job.isFullDecode, m_isTitanMode, job.targetHdrHeadroomStops);
                        } else {
-                           // MMF Decode Success -> Trigger Touch-Up Prefetch!
-                           TriggerPrefetch(job.mmf);
+                           // MMF Decode Success -> Trigger Touch-Up Prefetch (skip remote SMB & TIFF)
+                           if (!job.mmf->IsRemote() && fmt != QuickView::TitanFormat::TIFF) {
+                               TriggerPrefetch(job.mmf);
+                           }
                        }
                    }
               } else {
@@ -2070,7 +2072,7 @@ bool HeavyLanePool::IsIdle() const {
 // ============================================================================
 
 void HeavyLanePool::TriggerPrefetch(std::shared_ptr<QuickView::MappedFile> mmf) {
-    if (!mmf || !mmf->IsValid()) return;
+    if (!mmf || !mmf->IsValid() || mmf->IsRemote()) return;
     
     // [Touch-Up] Async Prefetch
     // This brings the REST of the file into valid RAM

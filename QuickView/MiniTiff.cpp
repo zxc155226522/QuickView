@@ -1332,7 +1332,7 @@ static HRESULT LoadUncompressedPreview(const uint8_t* data, size_t size,
 
     // Validate every sampled row's source offset BEFORE allocating.
     const uint32_t kGridX = (desc.photometric == 5) ? 2u : 4u;
-    const uint32_t kGridY = (desc.photometric == 5) ? 1u : 4u;
+    const uint32_t kGridY = (desc.photometric == 5) ? 2u : 4u;
     for (uint32_t oy = 0; oy < outH; ++oy) {
         uint32_t syBase = oy * step;
         if (syBase >= h) break;
