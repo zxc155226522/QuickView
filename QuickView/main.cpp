@@ -15907,15 +15907,21 @@ void HandleAnimFrameStep(HWND hwnd, bool forward) {
 // [PDF/AI] Request rendering of a specific page (step forward/backward)
 void HandlePdfPageStep(HWND hwnd, bool forward) {
     if (!g_pagedDoc.active || g_pagedDoc.totalPages <= 1) return;
+
+    // Determine target page
+    uint32_t targetPage = forward ? g_pagedDoc.currentPage + 1 : g_pagedDoc.currentPage - 1;
+    if (targetPage >= g_pagedDoc.totalPages) return;
+
+    if (g_pagedDoc.isVector) {
+        HandleCdrPageStep(hwnd, targetPage);
+        return;
+    }
+
     // [Lazy Init] Create DocumentRenderController on first use
     if (!g_docRenderCtrl) {
         g_docRenderCtrl = std::make_unique<QuickView::DocumentRenderController>();
     }
     if (!g_docRenderCtrl->IsAvailable()) return;
-
-    // Determine target page
-    uint32_t targetPage = forward ? g_pagedDoc.currentPage + 1 : g_pagedDoc.currentPage - 1;
-    if (targetPage >= g_pagedDoc.totalPages) return;
 
     // Build render request
     QuickView::DocumentRenderRequest req;
@@ -15942,6 +15948,12 @@ void HandlePdfPageStep(HWND hwnd, bool forward) {
 void HandlePdfPageJump(HWND hwnd, uint32_t targetPage) {
     if (!g_pagedDoc.active || g_pagedDoc.totalPages <= 1) return;
     if (targetPage >= g_pagedDoc.totalPages || targetPage == g_pagedDoc.currentPage) return;
+
+    if (g_pagedDoc.isVector) {
+        HandleCdrPageStep(hwnd, targetPage);
+        return;
+    }
+
     // [Lazy Init] Create DocumentRenderController on first use
     if (!g_docRenderCtrl) {
         g_docRenderCtrl = std::make_unique<QuickView::DocumentRenderController>();
