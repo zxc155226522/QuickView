@@ -14051,7 +14051,6 @@ void ProcessEngineEvents(HWND hwnd) {
 namespace {
 
 constexpr DWORD kPhase1WicBudgetMs = 50;
-constexpr int kPhase1ShellRequestEdge = 1024;
 constexpr DWORD kPhase2DebounceWindowMs = 75;
 constexpr DWORD kPhase2WaitSliceMs = 8;
 
@@ -14137,46 +14136,6 @@ static bool CopyWicSourceToRawFrame(IWICBitmapSource* source, std::shared_ptr<Qu
     frame->memoryDeleter = QuickView::MemoryDeleter::FromFree();
     *outFrame = std::move(frame);
     return true;
-}
-
-// Multi-level Shell thumbnail extraction helper.
-// Tries GetImage with the given flags; on success converts HBITMAP -> RawImageFrame.
-static bool TryShellGetImage(IShellItemImageFactory* factory, SIZE size, SIIGBF flags,
-                             std::shared_ptr<QuickView::RawImageFrame>* outFrame) {
-    HBITMAP hBitmap = nullptr;
-    HRESULT hr = factory->GetImage(size, flags, &hBitmap);
-    if (FAILED(hr) || !hBitmap) return false;
-
-    IWICImagingFactory* wicFactory = g_renderEngine->GetWICFactory();
-    if (!wicFactory) { DeleteObject(hBitmap); return false; }
-
-    ComPtr<IWICBitmap> wicBitmap;
-    hr = wicFactory->CreateBitmapFromHBITMAP(hBitmap, nullptr, WICBitmapUsePremultipliedAlpha, &wicBitmap);
-    DeleteObject(hBitmap);
-    if (FAILED(hr) || !wicBitmap) return false;
-
-    return CopyWicSourceToRawFrame(wicBitmap.Get(), outFrame);
-}
-
-static bool TryBuildPhase1ShellCachedFrame(const std::wstring& path, std::shared_ptr<QuickView::RawImageFrame>* outFrame) {
-    if (!outFrame || !g_renderEngine) return false;
-    ComPtr<IShellItemImageFactory> imageFactory;
-    HRESULT hr = SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&imageFactory));
-    if (FAILED(hr) || !imageFactory) return false;
-
-    // Level 1: 1024px cache-only thumbnail (no icon fallback)
-    SIZE large = { kPhase1ShellRequestEdge, kPhase1ShellRequestEdge };
-    if (TryShellGetImage(imageFactory.Get(), large,
-            static_cast<SIIGBF>(SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY), outFrame))
-        return true;
-
-    // Level 2: 256px cache-only thumbnail (Explorer default cache size)
-    SIZE fallbackSize = { 256, 256 };
-    if (TryShellGetImage(imageFactory.Get(), fallbackSize,
-            static_cast<SIIGBF>(SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY), outFrame))
-        return true;
-
-    return false;
 }
 
 static bool TryBuildPhase1WicEmbeddedFrame(const std::wstring& path, std::shared_ptr<QuickView::RawImageFrame>* outFrame) {
@@ -14290,39 +14249,19 @@ static void PrimePhase1Placeholder(HWND hwnd, const std::wstring& path, ImageID 
     UINT sourceH = 0;
     TryReadPhase1DimensionsFromHeader(path, &sourceW, &sourceH);
 
-    // [Phase 1 Optimization]
-    // Non-Titan decoding is fast enough (<100ms typical) that showing a ~256px
-    // Shell cached thumbnail as placeholder causes visible flicker instead of
-    // helping perception. Only use skeleton placeholder so the full decode
-    // (>8192px or >50MP) still benefit
-    // from the placeholder chain because their decode can take 1-5 seconds.
-    {
-        bool isTitan = g_isNavigatingToTitan;
-        if (!isTitan) {
-            // [加载环] 普通图：复用系统已有的缓存缩略图作为即时占位（没有则跳过，不闪、不阻塞）
-            std::shared_ptr<QuickView::RawImageFrame> shellFrame;
-            if (TryBuildPhase1ShellCachedFrame(path, &shellFrame)) {
-                ApplyPhase1PlaceholderFrame(hwnd, path, imageId, shellFrame, sourceW, sourceH, L"Shell Cache Thumbnail");
-            }
-            return; // 不套用骨架 / 不异步 WIC，避免额外闪烁
-        }
+    // Non-Titan decoding is fast enough that showing a Shell cached thumbnail
+    // (which may carry Explorer format banners like "TIF") causes flicker/confusion.
+    if (!g_isNavigatingToTitan) {
+        return;
     }
 
-    // Shell thumbnail: multi-level cache-only extraction (no disk decode, safe for UI thread)
-    std::shared_ptr<QuickView::RawImageFrame> shellFrame;
-    if (TryBuildPhase1ShellCachedFrame(path, &shellFrame)) {
-        if (ApplyPhase1PlaceholderFrame(hwnd, path, imageId, shellFrame, sourceW, sourceH, L"Shell Cache Thumbnail")) {
-            return;
-        }
-    }
-
-    // Skeleton fallback (4x4 transparent)
+    // Skeleton fallback (4x4 transparent) while waiting for real Base Layer preview.
     auto skeleton = MakePhase1SkeletonFrame();
     if (skeleton) {
         ApplyPhase1PlaceholderFrame(hwnd, path, imageId, skeleton, sourceW, sourceH, L"Skeleton");
     }
 
-    // WIC async fallback: startTick AFTER Shell path to give WIC its own full 50ms budget
+    // WIC async fallback: startTick AFTER Skeleton path to give WIC its own full 50ms budget
     const DWORD wicStartTick = GetTickCount();
     LoadPhase1WicFallbackAsync(hwnd, path, imageId, sourceW, sourceH, wicStartTick);
 }
