@@ -1338,15 +1338,20 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                    }
 
                    if (!warmupResolved) {
-                        QV_LOG("Worker_Route", TraceLoggingString("Phase3 TitanBaseLayer DecodeWorker", "Action"));
-                       hr = LaunchDecodeWorker(self, job, targetW, targetH, rawFrame, meta, cancelPred);
-                       if (SUCCEEDED(hr)) {
-                           loaderName = L"DecodeWorker";
-                       } else if (hr == E_ABORT) {
-                           // Cancelled by user switching — normal flow
-                           return;
+                       const bool bypassWorkerForTiff =
+                           (m_titanFormat.load() == QuickView::TitanFormat::TIFF) &&
+                           job.mmf && job.mmf->IsValid();
+                       if (!bypassWorkerForTiff) {
+                           QV_LOG("Worker_Route", TraceLoggingString("Phase3 TitanBaseLayer DecodeWorker", "Action"));
+                           hr = LaunchDecodeWorker(self, job, targetW, targetH, rawFrame, meta, cancelPred);
+                           if (SUCCEEDED(hr)) {
+                               loaderName = L"DecodeWorker";
+                           } else if (hr == E_ABORT) {
+                               // Cancelled by user switching — normal flow
+                               return;
+                           }
                        }
-                       // On failure, fall through to inline decode below
+                       // On failure or TIFF MMF bypass, fall through to inline MMF decode below
                    }
               }
 

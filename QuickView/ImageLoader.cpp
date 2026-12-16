@@ -1524,8 +1524,8 @@ HRESULT CImageLoader::LoadToFrameFromMemory(const uint8_t *data, size_t size,
              TraceLoggingWideString(fmt.c_str(), "Format"));
 
       if (pMetadata && result.width > 0) {
-        pMetadata->Width = result.width;
-        pMetadata->Height = result.height;
+        pMetadata->Width = (result.metadata.Width > 0) ? result.metadata.Width : result.width;
+        pMetadata->Height = (result.metadata.Height > 0) ? result.metadata.Height : result.height;
         pMetadata->Format = fmt;
         pMetadata->colorInfo = result.metadata.colorInfo;
         pMetadata->hdrMetadata = result.metadata.hdrMetadata;
