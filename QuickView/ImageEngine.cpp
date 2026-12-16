@@ -1331,10 +1331,7 @@ void ImageEngine::FastLane::QueueWorker() {
                     safeFrame->formatDetails = rawFrame.formatDetails;
                     safeFrame->width = rawFrame.width;
                     safeFrame->height = rawFrame.height;
-                    safeFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>();
-                    safeFrame->svg->xmlData = rawFrame.svg->xmlData;
-                    safeFrame->svg->viewBoxW = rawFrame.svg->viewBoxW;
-                    safeFrame->svg->viewBoxH = rawFrame.svg->viewBoxH;
+                    safeFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>(*rawFrame.svg);
                     safeFrame->pageCount = rawFrame.pageCount; // [PDF/AI/CDR] Preserve page count
                 } else {
                     size_t bufferSize = rawFrame.GetBufferSize();
@@ -1344,6 +1341,9 @@ void ImageEngine::FastLane::QueueWorker() {
                     safeFrame->pixels = heapPixels;
                     safeFrame->width = rawFrame.width;
                     safeFrame->height = rawFrame.height;
+                    if (rawFrame.svg) {
+                        safeFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>(*rawFrame.svg);
+                    }
                     safeFrame->stride = rawFrame.stride;
                     safeFrame->format = rawFrame.format;
                     safeFrame->formatDetails = rawFrame.formatDetails;
@@ -1746,10 +1746,7 @@ void ImageEngine::AddToCache(int index, const std::wstring& path, std::shared_pt
             cachedFrame->formatDetails = frame->formatDetails;
             cachedFrame->width = frame->width;
             cachedFrame->height = frame->height;
-            cachedFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>();
-            cachedFrame->svg->xmlData = frame->svg->xmlData; // Vector copy
-            cachedFrame->svg->viewBoxW = frame->svg->viewBoxW;
-            cachedFrame->svg->viewBoxH = frame->svg->viewBoxH;
+            cachedFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>(*frame->svg);
             cachedFrame->srcWidth = frame->srcWidth;
             cachedFrame->srcHeight = frame->srcHeight;
             cachedFrame->pageCount = frame->pageCount; // [PDF/AI/CDR] Preserve page count for cache
@@ -1758,6 +1755,9 @@ void ImageEngine::AddToCache(int index, const std::wstring& path, std::shared_pt
             cachedFrame->iccProfile = frame->iccProfile;
             cachedFrame->colorInfo = frame->colorInfo;
             cachedFrame->hdrMetadata = frame->hdrMetadata;
+            if (frame->svg) {
+                cachedFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>(*frame->svg);
+            }
         } else {
             // Raster: Deep copy pixels to heap
             size_t bufferSize = frame->GetBufferSize();
@@ -1781,6 +1781,9 @@ void ImageEngine::AddToCache(int index, const std::wstring& path, std::shared_pt
             cachedFrame->iccProfile = frame->iccProfile;
             cachedFrame->colorInfo = frame->colorInfo;
             cachedFrame->hdrMetadata = frame->hdrMetadata;
+            if (frame->svg) {
+                cachedFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>(*frame->svg);
+            }
 
             // [GPU Pipeline] Deep copy blend operation and payload
             cachedFrame->blendOp = frame->blendOp;

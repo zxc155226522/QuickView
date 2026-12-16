@@ -1831,10 +1831,7 @@ tile_decode_done: ; // [P14] Jump target for fast path (skip legacy TJ decode)
                     safeFrame->formatDetails = rawFrame.formatDetails; // 主视图据此选 D2D 矢量/MuPDF 通道
                     safeFrame->width = rawFrame.width;
                     safeFrame->height = rawFrame.height;
-                    safeFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>();
-                    safeFrame->svg->xmlData = std::move(rawFrame.svg->xmlData);
-                    safeFrame->svg->viewBoxW = rawFrame.svg->viewBoxW;
-                    safeFrame->svg->viewBoxH = rawFrame.svg->viewBoxH;
+                    safeFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>(*rawFrame.svg);
                 } else {
                     bufferSize = rawFrame.GetBufferSize();
                     uint8_t* heapPixels = new uint8_t[bufferSize];
@@ -1846,6 +1843,9 @@ tile_decode_done: ; // [P14] Jump target for fast path (skip legacy TJ decode)
                     safeFrame->format = rawFrame.format;
                     safeFrame->formatDetails = rawFrame.formatDetails;
                     safeFrame->srcWidth = rawFrame.srcWidth;   // [v10.1] Preserve original resolution
+                    if (rawFrame.svg) {
+                        safeFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>(*rawFrame.svg);
+                    }
                     safeFrame->srcHeight = rawFrame.srcHeight;
                     safeFrame->pageCount = rawFrame.pageCount;  // [PDF/AI/CDR] Preserve page count for cache
                     safeFrame->exifOrientation = rawFrame.exifOrientation; // [Fix] Propagate Orientation to cache
