@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>胶卷类型角标 · 每格式独立色 · QuickView</title>
+<style>
+:root{
+  /* 每格式独立色：色相环均匀分布，玻璃磨砂下仍可辨 */
+  --f-jpg:#2dd4a7;    /* 翠绿 */
+  --f-raw:#a78bfa;    /* 紫 */
+  --f-svg:#60a5fa;    /* 蓝 */
+  --f-png:#fbbf24;    /* 琥珀 */
+  --f-pdf:#fb7185;    /* 玫红 */
+  --f-webp:#22d3ee;   /* 青 */
+  --f-psd:#94a3b8;    /* 石板灰 */
+  --cell:140px;--gap:14px;--radius:12px;--sel:#5eead4;
+  --page-bg:#0b0d12;--surface:#141821;--line:rgba(255,255,255,.08);
+  --text:#eef1f6;--dim:#98a2b3;--accent:#34d399;
+  --stage-1:#1c2432;--stage-2:#0f131c;
+  --card-bg:rgba(255,255,255,.055);--card-line:rgba(255,255,255,.16);
+  --thumb-bg:linear-gradient(160deg,rgba(255,255,255,.07),rgba(0,0,0,.16));
+  --strip-bg:linear-gradient(180deg,rgba(8,11,18,.24),rgba(8,11,18,.52));
+  --chip-fg:#fff;
+}
+html[data-theme="light"]{
+  --page-bg:#eef1f6;--surface:#fff;--line:rgba(15,23,42,.10);
+  --text:#1b2230;--dim:#5c6675;--accent:#0f9b72;--sel:#0d9488;
+  --stage-1:#e4ebf5;--stage-2:#cfd7e4;
+  --card-bg:rgba(255,255,255,.5);--card-line:rgba(255,255,255,.75);
+  --thumb-bg:linear-gradient(160deg,rgba(255,255,255,.5),rgba(210,220,235,.4));
+  --strip-bg:linear-gradient(180deg,rgba(255,255,255,.34),rgba(255,255,255,.58));
+  --chip-fg:#fff;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--page-bg);color:var(--text);font-family:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;font-size:14px;line-height:1.6;-webkit-font-smoothing:antialiased;padding:42px 28px 60px}
+.page{max-width:1180px;margin:0 auto}
+.eyebrow{font-size:11px;font-weight:700;letter-spacing:.18em;color:var(--accent);text-transform:uppercase}
+h1{font-size:27px;font-weight:650;letter-spacing:.01em;margin:6px 0 8px}
+.lede{color:var(--dim);max-width:86ch;font-size:13.5px}
+.lede b{color:var(--text);font-weight:600}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:20px;flex-wrap:wrap}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--surface)}
+.seg button{appearance:none;border:0;background:transparent;color:var(--dim);font:inherit;font-size:12.5px;padding:6px 15px;cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--accent);color:#04120e;font-weight:600}
+/* 格式色板 */
+.palette{display:flex;gap:9px;flex-wrap:wrap;margin-top:18px}
+.pal{display:flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:7px 12px 7px 9px;font-size:12px}
+.pal .dot{width:22px;height:22px;border-radius:6px;background:var(--c);box-shadow:inset 0 1px 0 rgba(255,255,255,.4),0 2px 6px rgba(0,0,0,.3)}
+.pal b{font-weight:650;color:var(--text)}
+.pal span{color:var(--dim)}
+section{margin-top:30px}
+.vhead{display:flex;align-items:baseline;gap:11px;flex-wrap:wrap;margin-bottom:3px}
+.vhead h2{font-size:16.5px;font-weight:650}
+.vtag{font-size:11px;font-weight:700;letter-spacing:.05em;border:1px solid var(--line);border-radius:999px;padding:2px 10px;color:var(--dim)}
+.vtag.reco{background:var(--accent);border-color:transparent;color:#04120e}
+.vdesc{color:var(--dim);font-size:13px;max-width:88ch}
+.vdesc b{color:var(--text);font-weight:600}
+.stage{margin-top:14px;border-radius:13px;overflow:hidden;position:relative;background:linear-gradient(180deg,var(--stage-1),var(--stage-2));border:1px solid var(--line)}
+.glow{position:absolute;border-radius:50%;filter:blur(72px);opacity:.55;pointer-events:none;z-index:0}
+.g-a{width:460px;height:240px;left:-60px;top:60px;background:var(--f-jpg)}
+.g-b{width:420px;height:230px;left:32%;top:40px;background:var(--f-raw)}
+.g-c{width:420px;height:240px;right:-40px;top:70px;background:var(--f-pdf)}
+.g-d{width:340px;height:180px;left:18%;bottom:-70px;background:var(--f-svg);opacity:.35}
+html[data-theme="light"] .glow{opacity:.30}
+.stagewin{position:relative;z-index:1;padding:14px 22px 6px;min-height:90px;display:flex;align-items:center;justify-content:center}
+.stagewin img{max-width:100%;max-height:110px;border-radius:6px;opacity:.32;display:block}
+.stagewin .viewhint{position:absolute;top:8px;left:14px;font-size:11.5px;color:var(--dim);letter-spacing:.05em}
+.strip{position:relative;z-index:1;display:flex;gap:var(--gap);align-items:flex-start;padding:14px 22px 24px;background:var(--strip-bg);border-top:1px solid var(--line);backdrop-filter:blur(16px)}
+.cellwrap{position:relative;flex:0 0 auto}
+.cell{width:var(--cell);height:var(--cell);position:relative;display:flex;flex-direction:column;border-radius:var(--radius);overflow:hidden;background:var(--card-bg);border:1px solid var(--card-line);box-shadow:inset 0 1px 0 rgba(255,255,255,.20),0 10px 28px rgba(0,0,0,.38);transition:transform .15s ease-out,box-shadow .15s ease-out}
+html[data-theme="light"] .cell{box-shadow:inset 0 1px 0 rgba(255,255,255,.9),0 8px 22px rgba(15,23,42,.18)}
+.cellwrap.hov .cell{transform:translateY(-5px) scale(1.05);z-index:2;box-shadow:inset 0 1px 0 rgba(255,255,255,.28),0 18px 38px rgba(0,0,0,.5)}
+.cellwrap.hov{z-index:3}
+.cell.sel{border-color:var(--sel);box-shadow:0 0 0 2px var(--sel),0 0 20px color-mix(in srgb,var(--sel) 45%,transparent),inset 0 1px 0 rgba(255,255,255,.24)}
+.thumb{flex:1;min-height:0;background:var(--thumb-bg);padding:3px}
+.thumb img,.thumb svg{width:100%;height:100%;object-fit:contain;display:block;border-radius:5px}
+.thumb.loading{display:flex;align-items:center;justify-content:center}
+.thumb.loading span{font-size:12px;color:var(--dim)}
+.chip{flex:0 0 28px;height:28px;display:flex;align-items:center;gap:7px;padding:0 10px;position:relative;overflow:hidden;color:var(--chip-fg);font-size:11.5px;font-weight:650;letter-spacing:.03em;background:linear-gradient(180deg,color-mix(in srgb,var(--cat) 94%,transparent),color-mix(in srgb,var(--cat) 80%,rgba(8,12,20,.35)));border-bottom:1px solid rgba(0,0,0,.18);box-shadow:inset 0 1px 0 rgba(255,255,255,.38)}
+.chip .ic{width:14px;height:14px;flex:0 0 14px;opacity:.95}
+.chip span{position:relative;z-index:2;white-space:nowrap;text-shadow:0 1px 2px rgba(0,0,0,.22)}
+html[data-theme="light"] .chip span{text-shadow:none}
+.chip::after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,rgba(255,255,255,.28),transparent 62%);pointer-events:none}
+.tip{position:absolute;top:calc(100% + 9px);left:0;z-index:6;min-width:224px;padding:8px 11px;border-radius:7px;background:var(--surface);border:1px solid var(--line);box-shadow:0 10px 26px rgba(0,0,0,.38);font-size:12px;color:var(--text)}
+.tip strong{display:block;font-weight:650}
+.tip .tipstats{display:block;margin-top:1px;color:var(--dim);font-size:11.5px}
+.stripcaption{padding:8px 22px 12px;font-size:12px;color:var(--dim);border-top:1px dashed var(--line)}
+.stripcaption b{color:var(--text)}
+footer{margin-top:38px;padding-top:16px;border-top:1px solid var(--line);color:var(--dim);font-size:12.5px}
+footer b{color:var(--text)}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="ic-raster" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5L5 20"/></symbol>
+  <symbol id="ic-raw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h4l2-3h4l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="3.5"/></symbol>
+  <symbol id="ic-vector" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 3l6 17 3-7 7-3z"/><circle cx="4" cy="3" r="2" fill="currentColor"/><circle cx="10" cy="20" r="2" fill="currentColor"/><circle cx="20" cy="10" r="2" fill="currentColor"/></symbol>
+  <symbol id="ic-doc" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8"/></symbol>
+  <symbol id="ic-layer" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5M2 12l10 5 10-5"/></symbol>
+</svg>
+
+<div class="page">
+  <header>
+    <div class="eyebrow">QuickView · 看图软件</div>
+    <h1>胶卷类型角标 · 彩色磨砂玻璃 + 图标 · 每格式独立色</h1>
+    <p class="lede">在选定的 <b>G1 彩色磨砂玻璃 + 图标</b> 方案上，把配色从「按类别共用」改为 <b>每个格式一个独立颜色</b>，7 色在色相环上均匀分布，磨砂玻璃下依旧一眼可辨。</p>
+  </header>
+
+  <div class="topbar">
+    <div class="seg" role="group" aria-label="主题切换">
+      <button type="button" data-t="dark" aria-pressed="true">深色</button>
+      <button type="button" data-t="light" aria-pressed="false">浅色</button>
+    </div>
+    <div class="vtag reco">每格式独立色 · 7 色</div>
+  </div>
+
+  <div class="palette">
+    <div class="pal" style="--c:var(--f-jpg)"><i class="dot"></i><b>JPG</b><span>翠绿</span></div>
+    <div class="pal" style="--c:var(--f-raw)"><i class="dot"></i><b>CR3+RAW</b><span>紫</span></div>
+    <div class="pal" style="--c:var(--f-svg)"><i class="dot"></i><b>SVG</b><span>蓝</span></div>
+    <div class="pal" style="--c:var(--f-png)"><i class="dot"></i><b>PNG</b><span>琥珀</span></div>
+    <div class="pal" style="--c:var(--f-pdf)"><i class="dot"></i><b>PDF</b><span>玫红</span></div>
+    <div class="pal" style="--c:var(--f-webp)"><i class="dot"></i><b>WEBP</b><span>青</span></div>
+    <div class="pal" style="--c:var(--f-psd)"><i class="dot"></i><b>PSD</b><span>石板灰</span></div>
+  </div>
+
+  <section>
+    <div class="vhead"><h2>最终方案 · 彩色磨砂玻璃 + 图标 + 每格式独立色</h2><span class="vtag reco">确认版</span></div>
+    <p class="vdesc">保留整宽顶部类型条与类别图标，<b>JPG/RAW/SVG/PNG/PDF/WEBP/PSD 各自一色</b>，玻璃高光 + 背后光晕透射。选中态用同色系青绿，悬停提示沿用文件名/尺寸/体积。</p>
+    <div class="stage">
+      <div class="glow g-a"></div><div class="glow g-b"></div><div class="glow g-c"></div><div class="glow g-d"></div>
+      <div class="stagewin"><span class="viewhint">主视图（当前大图）</span><img src="assets/qv-louvre.jpg" alt="当前查看的大图"></div>
+      <div class="strip">
+        <div class="cellwrap"><figure class="cell sel" style="--cat:var(--f-jpg)"><div class="chip"><svg class="ic"><use href="#ic-raster"/></svg><span>JPG</span></div><div class="thumb"><img src="assets/qv-louvre.jpg" alt="JPG 缩略图"></div></figure></div>
+        <div class="cellwrap"><figure class="cell" style="--cat:var(--f-raw)"><div class="chip"><svg class="ic"><use href="#ic-raw"/></svg><span>CR3+RAW</span></div><div class="thumb"><img src="assets/qv-palace.jpg" alt="RAW 缩略图"></div></figure></div>
+        <div class="cellwrap"><figure class="cell" style="--cat:var(--f-svg)"><div class="chip"><svg class="ic"><use href="#ic-vector"/></svg><span>SVG</span></div><div class="thumb"><svg viewBox="0 0 880 620" preserveAspectRatio="xMidYMid meet"><defs><linearGradient id="fsky" x2="0" y2="1"><stop offset="0" stop-color="#0e2a4a"/><stop offset="1" stop-color="#3fa0c9"/></linearGradient><linearGradient id="fsun" x2="0" y2="1"><stop offset="0" stop-color="#ffd77a"/><stop offset="1" stop-color="#ff9d4d"/></linearGradient></defs><rect width="880" height="620" fill="url(#fsky)"/><circle cx="640" cy="300" r="130" fill="url(#fsun)"/><g fill="#0b1f36"><path d="M0 620 L210 300 L330 470 L430 380 L620 620 Z"/><path d="M180 620 L430 250 L560 430 L700 300 L880 620 Z" opacity=".88"/></g><g fill="#081527"><path d="M0 620 L140 470 L260 620 Z"/><path d="M520 620 L700 430 L880 620 Z"/></g></svg></div></figure></div>
+        <div class="cellwrap"><figure class="cell" style="--cat:var(--f-png)"><div class="chip"><svg class="ic"><use href="#ic-raster"/></svg><span>PNG</span></div><div class="thumb"><img src="assets/qv-mooncat.jpg" alt="PNG 缩略图"></div></figure></div>
+        <div class="cellwrap"><figure class="cell" style="--cat:var(--f-pdf)"><div class="chip"><svg class="ic"><use href="#ic-doc"/></svg><span>PDF</span></div><div class="thumb"><svg viewBox="0 0 620 840" preserveAspectRatio="xMidYMid meet"><rect width="620" height="840" fill="#c9d3de"/><rect x="60" y="50" width="500" height="740" rx="8" fill="#fff"/><rect x="60" y="50" width="500" height="96" rx="8" fill="#e8403c"/><rect x="100" y="82" width="230" height="30" rx="4" fill="#fff"/><g fill="#8a97a6"><rect x="100" y="180" width="420" height="10" rx="5"/><rect x="100" y="210" width="360" height="10" rx="5"/><rect x="100" y="240" width="400" height="10" rx="5"/></g><rect x="100" y="300" width="200" height="150" rx="6" fill="#dfe7ee"/><rect x="320" y="300" width="200" height="150" rx="6" fill="#dfe7ee"/><g stroke="#b9c6d3" stroke-width="3"><path d="M100 300 L320 450 M320 300 L100 450 M320 300 L520 450 M520 300 L320 450"/></g><g fill="#8a97a6"><rect x="100" y="500" width="420" height="12" rx="6"/><rect x="100" y="530" width="420" height="12" rx="6"/><rect x="100" y="560" width="300" height="12" rx="6"/></g><rect x="100" y="620" width="180" height="44" rx="22" fill="#e8403c"/></svg></div></figure></div>
+        <div class="cellwrap hov"><figure class="cell" style="--cat:var(--f-webp)"><div class="chip"><svg class="ic"><use href="#ic-raster"/></svg><span>WEBP</span></div><div class="thumb"><img src="assets/qv-welcome.jpg" alt="WEBP 缩略图"></div></figure><div class="tip"><strong>IMG_20251120_184512.webp</strong><span class="tipstats">5999 × 3999 • 16.9 MB</span></div></div>
+        <div class="cellwrap"><figure class="cell" style="--cat:var(--f-psd)"><div class="chip"><svg class="ic"><use href="#ic-layer"/></svg><span>PSD</span></div><div class="thumb loading"><span>加载中…</span></div></figure></div>
+      </div>
+      <div class="stripcaption"><b>最终版</b> · 7 张卡片 7 种颜色，一眼区分格式；玻璃质感 + 图标 + 悬停提示完整保留</div>
+    </div>
+  </section>
+
+  <footer><b>说明</b>：本页仅为配色提案，未改动 QuickView 产品代码。确认后按规范先 Git 备份，再把每格式独立色落到 FormatIcons.h / GalleryOverlay.cpp / ThumbnailProvider.cpp。</footer>
+</div>
+<script>
+(function(){
+  var segs=document.querySelectorAll('.seg button');
+  segs.forEach(function(b){b.addEventListener('click',function(){
+    document.documentElement.setAttribute('data-theme',b.getAttribute('data-t'));
+    segs.forEach(function(x){x.setAttribute('aria-pressed',x===b?'true':'false')});
+  })});
+})();
+</script>
+</body>
+</html>

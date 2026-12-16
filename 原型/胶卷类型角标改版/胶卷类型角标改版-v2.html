@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark" data-zcode-design>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>胶卷类型条 · 鲜艳玻璃 · 每格式一色 · QuickView 效果图 v2</title>
+<style>
+/* ========== 设计令牌 ========== */
+:root{
+  /* 每格式一色的鲜艳档（对齐参考图；渐变到底部深档保证白字可读） */
+  --pc-jpg:#14b8a6;   /* JPG  青绿   */
+  --pc-png:#3b82f6;   /* PNG  蓝     */
+  --pc-webp:#f59e0b;  /* WEBP 琥珀   */
+  --pc-raw:#8b5cf6;   /* RAW  紫     */
+  --pc-svg:#ec4899;   /* SVG  品红   */
+  --pc-pdf:#ef4444;   /* PDF  红     */
+  --pc-psd:#64748b;   /* PSD  蓝灰   */
+  /* 上一稿对照用柔和色 */
+  --soft-raster:#5fbf9b; --soft-raw:#9d8cec; --soft-vector:#6f9fe8;
+  --soft-doc:#e08e8e; --soft-cad:#5fc4d8; --soft-neutral:#97a3b5;
+  --cell:140px; --gap:14px; --radius:6px;
+  --sel:#1e90ff;
+  /* 页面骨架 */
+  --page-bg:#0f1115; --surface:#15181e; --line:rgba(255,255,255,.08);
+  --text:#e8ebf1; --dim:#9aa3b2; --seg-dim:#b9c1cd; --accent:#1d5fd0;
+  /* 应用窗口（深色主题实测值） */
+  --win-bg-1:#191c22; --win-bg-2:#101116;
+  --cellbg-1:#3e3e44; --cellbg-2:#35353a;
+  --glass-tint:rgba(16,18,24,.66);   /* 磨砂基底 */
+  --chip-fg:#f2f5f9;
+  --stripbg:rgba(16,17,22,.74); --stripline:rgba(255,255,255,.07);
+  --tip-bg:rgba(24,26,32,.97); --tip-line:rgba(255,255,255,.14);
+  --tip-text:#e8ebf1; --tip-dim:#9aa3b2;
+}
+html[data-theme="light"]{
+  --page-bg:#eef0f4; --surface:#ffffff; --line:rgba(15,23,42,.10);
+  --text:#1c2430; --dim:#5b6472; --seg-dim:#465062;
+  --win-bg-1:#f7f8fb; --win-bg-2:#eceef3;
+  --cellbg-1:#e7e7ec; --cellbg-2:#dcdce2;
+  --glass-tint:rgba(255,255,255,.72);
+  --chip-fg:#14181f;
+  --stripbg:rgba(248,249,252,.82); --stripline:rgba(15,23,42,.08);
+  --tip-bg:rgba(255,255,255,.98); --tip-line:rgba(15,23,42,.16);
+  --tip-text:#1c2430; --tip-dim:#5b6472;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  background:var(--page-bg); color:var(--text);
+  font-family:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;
+  font-size:14px; line-height:1.6;
+  -webkit-font-smoothing:antialiased; padding:48px 24px 72px;
+}
+.page{max-width:1200px;margin:0 auto}
+.eyebrow{font-size:12px;font-weight:600;letter-spacing:.14em;color:var(--dim);text-transform:uppercase}
+h1{font-size:28px;font-weight:600;letter-spacing:.01em;margin:6px 0 10px}
+.lede{color:var(--dim);max-width:70ch;font-size:14px}
+.lede b{color:var(--text);font-weight:600}
+.meta{margin-top:10px;font-size:14px;color:var(--dim)}
+.meta code{font-family:Consolas,"Cascadia Mono",monospace;font-size:12px;background:var(--surface);border:1px solid var(--line);border-radius:4px;padding:1px 6px}
+/* 顶部工具行 */
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:26px;flex-wrap:wrap}
+.legend{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:12.5px;color:var(--dim)}
+.legend .dotsw{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;vertical-align:-1px}
+.theme-seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.theme-seg button{appearance:none;border:0;background:transparent;color:var(--seg-dim);font:inherit;font-size:12.5px;padding:6px 14px;cursor:pointer}
+.theme-seg button[aria-pressed="true"]{background:var(--accent);color:#fff}
+.secnav{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+.secnav a{color:var(--text);text-decoration:none;font-size:12.5px;border:1px solid var(--line);border-radius:999px;padding:4px 14px;background:var(--surface)}
+.secnav a:hover{border-color:var(--accent);color:var(--accent)}
+/* ========== 分区 ========== */
+section.variant{margin-top:40px}
+.vhead{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:4px}
+.vhead h2{font-size:17px;font-weight:600}
+.vtag{font-size:12px;font-weight:600;letter-spacing:.06em;border-radius:999px;padding:2px 10px;border:1px solid var(--line);color:var(--seg-dim)}
+.vtag.selected{background:var(--accent);border-color:transparent;color:#fff}
+.vdesc{color:var(--dim);font-size:14px;max-width:78ch}
+.vdesc b{color:var(--text);font-weight:600}
+/* ========== 舞台 ========== */
+.stage{
+  margin-top:16px;border-radius:12px;overflow:hidden;
+  background:linear-gradient(180deg,var(--win-bg-1),var(--win-bg-2));
+  border:1px solid var(--line);
+}
+.stagewin{position:relative;padding:26px 26px 6px;min-height:88px;display:flex;align-items:center;justify-content:center}
+.stagewin img{max-width:100%;max-height:150px;border-radius:6px;opacity:.28;display:block}
+html[data-theme="light"] .stagewin img{opacity:.30}
+.stagewin .viewhint{position:absolute;top:10px;left:14px;font-size:12px;color:var(--dim);letter-spacing:.04em}
+.strip{
+  display:flex;gap:var(--gap);align-items:flex-start;
+  padding:18px 24px 30px;background:var(--stripbg);
+  border-top:1px solid var(--stripline);
+}
+.stripcaption{padding:8px 24px 12px;font-size:12px;color:var(--dim);border-top:1px dashed var(--line)}
+.cellwrap{position:relative;flex:0 0 auto}
+.cell{
+  width:var(--cell);height:var(--cell);position:relative;
+  border-radius:var(--radius);overflow:hidden;
+  background:linear-gradient(180deg,var(--cellbg-1),var(--cellbg-2));
+  transition:transform .14s ease-out;
+}
+.cellwrap.hov .cell{transform:scale(1.05);z-index:2}
+.cellwrap.hov{z-index:3}
+.cell.sel{outline:2px solid var(--sel);outline-offset:1.5px}
+.thumb{position:absolute;inset:0;top:20px;padding:3px}
+.thumb img{width:100%;height:100%;object-fit:contain;display:block}
+.thumb svg.art{width:100%;height:100%;display:block}
+.thumb.loading{display:flex;align-items:center;justify-content:center}
+.thumb.loading span{font-size:12px;color:var(--dim)}
+/* ===== 实色玻璃类型条：图标 + 名字，左对齐，纯白字 ===== */
+.chip{
+  position:absolute;top:0;left:0;width:100%;height:20px;
+  display:inline-flex;align-items:center;justify-content:flex-start;
+  padding:0 10px;
+  background:
+    /* 斜向反光光带（顶层） */
+    linear-gradient(112deg,
+      rgba(255,255,255,0) 30%,
+      rgba(255,255,255,.30) 44%,
+      rgba(255,255,255,.10) 53%,
+      rgba(255,255,255,0) 66%),
+    /* 上半光泽 → 下半轻压暗（玻璃顶面） */
+    linear-gradient(180deg,
+      rgba(255,255,255,.36) 0%,
+      rgba(255,255,255,.10) 42%,
+      rgba(255,255,255,0) 54%,
+      rgba(0,0,0,.08) 80%,
+      rgba(0,0,0,.15) 100%),
+    /* 底色：平滑过渡，不再骤然变深 */
+    linear-gradient(180deg,
+      color-mix(in srgb, var(--pc) 84%, #fff) 0%,
+      var(--pc) 50%,
+      color-mix(in srgb, var(--pc) 86%, #000) 100%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.5),
+             inset 0 0 0 1px rgba(255,255,255,.25);
+  color:#ffffff;
+  font-size:12px;font-weight:600;letter-spacing:.05em;line-height:1;
+  text-shadow:0 1px 2px rgba(0,0,0,.35);
+  white-space:nowrap;
+}
+.chip .cicon{flex:0 0 auto;width:11px;height:11px;margin-right:7px}
+/* 上一稿对照：玻璃圆点（薄染） */
+.chip.gd{
+  background:color-mix(in srgb, var(--soft) 13%, var(--glass-tint));
+  border-bottom:1px solid color-mix(in srgb, var(--soft) 26%, transparent);
+  color:var(--chip-fg);
+  backdrop-filter:blur(8px);
+  box-shadow:none;
+  text-shadow:none;
+}
+.chip.gd::before{
+  content:"";flex:0 0 auto;width:6px;height:6px;border-radius:50%;
+  background:var(--soft);margin-right:8px;
+  box-shadow:0 0 6px color-mix(in srgb, var(--soft) 55%, transparent);
+}
+/* 悬停提示 */
+.tip{
+  position:absolute;top:calc(100% + 8px);left:0;z-index:6;
+  min-width:220px;padding:8px 11px;border-radius:6px;
+  background:var(--tip-bg);border:1px solid var(--tip-line);
+  font-size:12px;color:var(--tip-text);box-shadow:0 6px 18px rgba(0,0,0,.35);
+}
+.tip strong{font-weight:600;display:block}
+.tip .tipstats{display:block;margin-top:2px;color:var(--tip-dim);font-size:12px}
+/* ========== 小尺寸 ========== */
+.sizerow{display:flex;gap:22px;align-items:flex-start;flex-wrap:wrap;margin-top:12px}
+.sizecol{flex:1 1 420px;min-width:300px}
+.sizelabel{font-size:12px;color:var(--dim);margin:8px 0 6px}
+.strip.mini{padding:12px 14px 14px;--gap:10px}
+/* ========== 放大 + 规格 ========== */
+.specgrid{display:flex;gap:28px;margin-top:20px;align-items:flex-start;flex-wrap:wrap}
+.zoombox{
+  width:368px;height:368px;flex:0 0 auto;border-radius:12px;
+  background:linear-gradient(180deg,var(--win-bg-1),var(--win-bg-2));
+  border:1px solid var(--line);position:relative;overflow:hidden;
+}
+.zoominner{position:absolute;left:14px;top:14px;transform:scale(2.4);transform-origin:top left}
+.zoombox .zoomlabel{position:absolute;left:14px;bottom:8px;font-size:12px;color:var(--dim)}
+.strip.zoomflat{padding:0;background:transparent;border:0}
+.specs{flex:1;min-width:320px;max-width:560px}
+.specs dt{font-size:12.5px;color:var(--dim);letter-spacing:.05em;margin-top:12px}
+.specs dt:first-child{margin-top:0}
+.specs dd{font-size:14px;margin-top:2px}
+.specs dd b{font-weight:600}
+.verdict{margin-top:14px;font-size:14px;border-left:3px solid var(--c-vector);padding-left:12px;color:var(--dim)}
+.verdict b{color:var(--text)}
+footer{margin-top:56px;padding-top:18px;border-top:1px solid var(--line);color:var(--dim);font-size:14px}
+footer b{color:var(--text)}
+@media (max-width:1180px){ .strip{overflow-x:auto;padding-bottom:76px} }
+@media (prefers-reduced-motion: reduce){ *{transition:none !important} }
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header>
+    <div class="eyebrow">QuickView · 看图软件</div>
+    <h1>胶卷类型条 · 鲜艳玻璃 · 每格式一色（v2）</h1>
+    <p class="lede">顶部整宽<b>鲜艳玻璃条</b>：<b>每个格式一种颜色</b>，渐变平滑过渡（不再骤然变深），叠<b>斜向反光光带</b>——真玻璃的反光效果；
+    名字前<b>白描边图标</b>、纯白字左对齐（带投影增强可读）；图片在条下方完整显示。条高 20px、单元格 140×140、图片区 114px。</p>
+    <p class="meta">深浅主题各自校准过对比度；圆点同时是色盲友好的位置编码。胶卷与画廊网格共用绘制路径，选定后两处同步生效。下图为演示数据。</p>
+  </header>
+
+  <div class="topbar">
+    <div class="legend" aria-label="每格式配色对照"><span><span class="dotsw" style="background:var(--pc-jpg)"></span>JPG 青绿</span><span><span class="dotsw" style="background:var(--pc-png)"></span>PNG 蓝</span><span><span class="dotsw" style="background:var(--pc-webp)"></span>WEBP 琥珀</span><span><span class="dotsw" style="background:var(--pc-raw)"></span>CR3/ARW 紫</span><span><span class="dotsw" style="background:var(--pc-svg)"></span>SVG 品红</span><span><span class="dotsw" style="background:var(--pc-pdf)"></span>PDF 红</span><span><span class="dotsw" style="background:var(--pc-psd)"></span>PSD 蓝灰</span></div>
+    <div class="theme-seg" role="group" aria-label="主题切换">
+      <button type="button" data-t="dark" aria-pressed="true">深色</button>
+      <button type="button" data-t="light" aria-pressed="false">浅色</button>
+    </div>
+  </div>
+
+  <nav class="secnav" aria-label="页面导航">
+    <a href="#sec-main">整体效果</a>
+    <a href="#sec-prev">对照 · 上一稿</a>
+    <a href="#sec-small">小尺寸表现</a>
+    <a href="#sec-spec">细节规格</a>
+  </nav>
+
+  <!-- ======== 整体效果 ======== -->
+  <section class="variant" id="sec-main" data-variant="glass-dot">
+    <div class="vhead"><h2>整体效果 · 鲜艳玻璃条（每格式一色）</h2><span class="vtag selected">候选定稿</span></div>
+    <p class="vdesc">鲜艳玻璃条：<b>每格式一色</b>（JPG 青绿 / PNG 蓝 / WEBP 琥珀 / RAW 紫 / SVG 品红 / PDF 红 / PSD 蓝灰），色相鲜明区分度高；
+    玻璃拱面 + 纯白字 + 投影。</p>
+    <div class="stage">
+      <div class="stagewin"><span class="viewhint">主视图（当前大图）</span><img src="assets/qv-louvre.jpg" alt="当前查看的大图：卢浮宫金字塔日景"></div>
+      <div class="strip" data-variant="glass-dot" id="stripMain">
+        <div class="cellwrap">
+          <figure class="cell sel"><div class="thumb"><img src="assets/qv-louvre.jpg" alt="卢浮宫金字塔日景缩略图"></div><span class="chip" style="--pc:var(--pc-jpg)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>JPG</span><figcaption class="visually-hidden">JPG 缩略图，选中态</figcaption></figure>
+        </div>
+        <div class="cellwrap">
+          <figure class="cell"><div class="thumb"><img src="assets/qv-palace.jpg" alt="黄昏宫殿竖幅缩略图"></div><span class="chip" style="--pc:var(--pc-raw)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>CR3+RAW</span><figcaption class="visually-hidden">CR3 原片与直出图配对缩略图</figcaption></figure>
+        </div>
+        <div class="cellwrap">
+          <figure class="cell"><div class="thumb"><svg class="art" viewBox="0 0 880 620" preserveAspectRatio="xMidYMid meet" role="img" aria-label="几何山脉矢量插画缩略图"><defs><linearGradient id="sky201" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0e2a4a"/><stop offset="0.55" stop-color="#1c5d8f"/><stop offset="1" stop-color="#3fa0c9"/></linearGradient><linearGradient id="sun201" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd77a"/><stop offset="1" stop-color="#ff9d4d"/></linearGradient></defs><rect width="880" height="620" fill="url(#sky201)"/><circle cx="640" cy="300" r="130" fill="url(#sun201)" opacity="0.92"/><g fill="#0b1f36"><path d="M0 620 L210 300 L330 470 L430 380 L620 620 Z"/><path d="M180 620 L430 250 L560 430 L700 300 L880 620 Z" opacity="0.88"/></g><g fill="#081527"><path d="M0 620 L140 470 L260 620 Z"/><path d="M520 620 L700 430 L880 620 Z"/></g><g stroke="#dff1ff" stroke-width="3" fill="none" opacity="0.7"><path d="M60 130 L240 130"/><path d="M60 150 L300 150"/><path d="M120 170 L220 170"/></g><g fill="#dff1ff" opacity="0.55"><circle cx="700" cy="90" r="4"/><circle cx="760" cy="140" r="3"/><circle cx="820" cy="70" r="3"/></g></svg></div><span class="chip" style="--pc:var(--pc-svg)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>SVG</span><figcaption class="visually-hidden">SVG 矢量图缩略图</figcaption></figure>
+        </div>
+        <div class="cellwrap">
+          <figure class="cell"><div class="thumb"><img src="assets/qv-mooncat.jpg" alt="月夜飞猫插画缩略图"></div><span class="chip" style="--pc:var(--pc-png)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>PNG</span><figcaption class="visually-hidden">PNG 缩略图</figcaption></figure>
+        </div>
+        <div class="cellwrap">
+          <figure class="cell"><div class="thumb"><svg class="art" viewBox="0 0 620 840" preserveAspectRatio="xMidYMid meet" role="img" aria-label="文档页面缩略图"><rect width="620" height="840" fill="#c9d3de"/><rect x="60" y="50" width="500" height="740" rx="8" fill="#ffffff"/><rect x="60" y="50" width="500" height="96" rx="8" fill="#e8403c"/><rect x="60" y="120" width="500" height="26" fill="#e8403c"/><rect x="100" y="82" width="230" height="30" rx="4" fill="#ffffff"/><rect x="100" y="180" width="420" height="14" rx="7" fill="#2c3540" opacity="0.85"/><rect x="100" y="212" width="420" height="10" rx="5" fill="#8a97a6"/><rect x="100" y="234" width="360" height="10" rx="5" fill="#8a97a6"/><rect x="100" y="256" width="400" height="10" rx="5" fill="#8a97a6"/><rect x="100" y="300" width="200" height="150" rx="6" fill="#dfe7ee"/><rect x="320" y="300" width="200" height="150" rx="6" fill="#dfe7ee"/><g stroke="#b9c6d3" stroke-width="3" fill="none"><path d="M100 300 L320 450 M320 300 L100 450"/><path d="M320 300 L520 450 M520 300 L320 450"/></g><rect x="100" y="490" width="420" height="12" rx="6" fill="#8a97a6"/><rect x="100" y="516" width="420" height="12" rx="6" fill="#8a97a6"/><rect x="100" y="542" width="300" height="12" rx="6" fill="#8a97a6"/><rect x="100" y="600" width="180" height="44" rx="22" fill="#e8403c"/><rect x="100" y="676" width="240" height="12" rx="6" fill="#c3ced9"/><rect x="100" y="702" width="200" height="12" rx="6" fill="#c3ced9"/></svg></div><span class="chip" style="--pc:var(--pc-pdf)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>PDF</span><figcaption class="visually-hidden">PDF 文档缩略图</figcaption></figure>
+        </div>
+        <div class="cellwrap hov">
+          <figure class="cell"><div class="thumb"><img src="assets/qv-welcome.jpg" alt="QuickView 品牌横幅缩略图"></div><span class="chip" style="--pc:var(--pc-webp)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>WEBP</span><figcaption class="visually-hidden">WEBP 缩略图，悬停态</figcaption></figure>
+          <div class="tip"><strong>IMG_20251120_184512.webp</strong><span class="tipstats">5999 × 3999 • 16.9 MB</span></div>
+        </div>
+        <div class="cellwrap">
+          <figure class="cell"><div class="thumb loading"><span>加载中…</span></div><span class="chip" style="--pc:var(--pc-psd)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>PSD</span><figcaption class="visually-hidden">PSD 缩略图加载中占位</figcaption></figure>
+        </div>
+      </div>
+      <div class="stripcaption">第 1 张选中态 · 第 6 张悬停态（信息提示）· 图标 + 文字 9pt SemiBold 左对齐</div>
+    </div>
+  </section>
+
+
+  <section class="variant" id="sec-prev" data-variant="glass-dot">
+    <div class="vhead"><h2>对照 · 上一稿玻璃圆点</h2><span class="vtag">薄染版</span></div>
+    <div class="stage">
+      <div class="strip" data-variant="glass-dot">
+        <div class="cellwrap">
+          <figure class="cell sel"><div class="thumb"><img src="assets/qv-louvre.jpg" alt="卢浮宫金字塔日景缩略图"></div><span class="chip gd" style="--soft:var(--soft-raster)">JPG</span><figcaption class="visually-hidden">JPG 缩略图，选中态</figcaption></figure>
+        </div>
+        <div class="cellwrap">
+          <figure class="cell"><div class="thumb"><img src="assets/qv-palace.jpg" alt="黄昏宫殿竖幅缩略图"></div><span class="chip gd" style="--soft:var(--soft-raw)">CR3+RAW</span><figcaption class="visually-hidden">CR3 原片与直出图配对缩略图</figcaption></figure>
+        </div>
+        <div class="cellwrap">
+          <figure class="cell"><div class="thumb"><svg class="art" viewBox="0 0 880 620" preserveAspectRatio="xMidYMid meet" role="img" aria-label="几何山脉矢量插画缩略图"><defs><linearGradient id="sky201" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0e2a4a"/><stop offset="0.55" stop-color="#1c5d8f"/><stop offset="1" stop-color="#3fa0c9"/></linearGradient><linearGradient id="sun201" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd77a"/><stop offset="1" stop-color="#ff9d4d"/></linearGradient></defs><rect width="880" height="620" fill="url(#sky201)"/><circle cx="640" cy="300" r="130" fill="url(#sun201)" opacity="0.92"/><g fill="#0b1f36"><path d="M0 620 L210 300 L330 470 L430 380 L620 620 Z"/><path d="M180 620 L430 250 L560 430 L700 300 L880 620 Z" opacity="0.88"/></g><g fill="#081527"><path d="M0 620 L140 470 L260 620 Z"/><path d="M520 620 L700 430 L880 620 Z"/></g><g stroke="#dff1ff" stroke-width="3" fill="none" opacity="0.7"><path d="M60 130 L240 130"/><path d="M60 150 L300 150"/><path d="M120 170 L220 170"/></g><g fill="#dff1ff" opacity="0.55"><circle cx="700" cy="90" r="4"/><circle cx="760" cy="140" r="3"/><circle cx="820" cy="70" r="3"/></g></svg></div><span class="chip gd" style="--soft:var(--soft-vector)">SVG</span><figcaption class="visually-hidden">SVG 矢量图缩略图</figcaption></figure>
+        </div>
+        <div class="cellwrap">
+          <figure class="cell"><div class="thumb"><img src="assets/qv-mooncat.jpg" alt="月夜飞猫插画缩略图"></div><span class="chip gd" style="--soft:var(--soft-raster)">PNG</span><figcaption class="visually-hidden">PNG 缩略图</figcaption></figure>
+        </div>
+        <div class="cellwrap">
+          <figure class="cell"><div class="thumb"><svg class="art" viewBox="0 0 620 840" preserveAspectRatio="xMidYMid meet" role="img" aria-label="文档页面缩略图"><rect width="620" height="840" fill="#c9d3de"/><rect x="60" y="50" width="500" height="740" rx="8" fill="#ffffff"/><rect x="60" y="50" width="500" height="96" rx="8" fill="#e8403c"/><rect x="60" y="120" width="500" height="26" fill="#e8403c"/><rect x="100" y="82" width="230" height="30" rx="4" fill="#ffffff"/><rect x="100" y="180" width="420" height="14" rx="7" fill="#2c3540" opacity="0.85"/><rect x="100" y="212" width="420" height="10" rx="5" fill="#8a97a6"/><rect x="100" y="234" width="360" height="10" rx="5" fill="#8a97a6"/><rect x="100" y="256" width="400" height="10" rx="5" fill="#8a97a6"/><rect x="100" y="300" width="200" height="150" rx="6" fill="#dfe7ee"/><rect x="320" y="300" width="200" height="150" rx="6" fill="#dfe7ee"/><g stroke="#b9c6d3" stroke-width="3" fill="none"><path d="M100 300 L320 450 M320 300 L100 450"/><path d="M320 300 L520 450 M520 300 L320 450"/></g><rect x="100" y="490" width="420" height="12" rx="6" fill="#8a97a6"/><rect x="100" y="516" width="420" height="12" rx="6" fill="#8a97a6"/><rect x="100" y="542" width="300" height="12" rx="6" fill="#8a97a6"/><rect x="100" y="600" width="180" height="44" rx="22" fill="#e8403c"/><rect x="100" y="676" width="240" height="12" rx="6" fill="#c3ced9"/><rect x="100" y="702" width="200" height="12" rx="6" fill="#c3ced9"/></svg></div><span class="chip gd" style="--soft:var(--soft-doc)">PDF</span><figcaption class="visually-hidden">PDF 文档缩略图</figcaption></figure>
+        </div>
+        <div class="cellwrap hov">
+          <figure class="cell"><div class="thumb"><img src="assets/qv-welcome.jpg" alt="QuickView 品牌横幅缩略图"></div><span class="chip gd" style="--soft:var(--soft-raster)">WEBP</span><figcaption class="visually-hidden">WEBP 缩略图，悬停态</figcaption></figure>
+          <div class="tip"><strong>IMG_20251120_184512.webp</strong><span class="tipstats">5999 × 3999 • 16.9 MB</span></div>
+        </div>
+        <div class="cellwrap">
+          <figure class="cell"><div class="thumb loading"><span>加载中…</span></div><span class="chip gd" style="--soft:var(--soft-neutral)">PSD</span><figcaption class="visually-hidden">PSD 缩略图加载中占位</figcaption></figure>
+        </div>
+      
+      </div>
+      <div class="stripcaption">薄染玻璃 + 圆点（无实色底），供对比</div>
+    </div>
+  </section>
+
+  <!-- ======== 小尺寸 ======== -->
+  <section class="variant" id="sec-small" data-variant="glass-dot">
+    <div class="vhead"><h2>小尺寸表现</h2><span class="vtag">胶卷高度 80–300 可调</span></div>
+    <p class="vdesc">文字与条高按应用实际行为固定（9pt / 20px），不随单元格缩放。实色玻璃条颜色鲜艳，小尺寸下类型依旧一眼可辨；低于 110px 建议按既定策略收窄条高（20→16px）保证图片空间。</p>
+    <div class="sizerow">
+      <div class="sizecol">
+        <div class="sizelabel">140px（默认）</div>
+        <div class="strip mini" data-variant="glass-dot" style="--cell:140px">
+          <div class="cellwrap"><figure class="cell sel"><div class="thumb"><img src="assets/qv-louvre.jpg" alt="卢浮宫金字塔日景缩略图"></div><span class="chip" style="--pc:var(--pc-jpg)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>JPG</span><figcaption class="visually-hidden">JPG 缩略图</figcaption></figure></div>
+          <div class="cellwrap"><figure class="cell"><div class="thumb"><img src="assets/qv-palace.jpg" alt="黄昏宫殿竖幅缩略图"></div><span class="chip" style="--pc:var(--pc-raw)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>CR3+RAW</span><figcaption class="visually-hidden">CR3 原片与直出图配对缩略图</figcaption></figure></div>
+          <div class="cellwrap"><figure class="cell"><div class="thumb"><svg class="art" viewBox="0 0 880 620" preserveAspectRatio="xMidYMid meet" role="img" aria-label="几何山脉矢量插画缩略图"><defs><linearGradient id="sky202" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0e2a4a"/><stop offset="0.55" stop-color="#1c5d8f"/><stop offset="1" stop-color="#3fa0c9"/></linearGradient><linearGradient id="sun202" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd77a"/><stop offset="1" stop-color="#ff9d4d"/></linearGradient></defs><rect width="880" height="620" fill="url(#sky202)"/><circle cx="640" cy="300" r="130" fill="url(#sun202)" opacity="0.92"/><g fill="#0b1f36"><path d="M0 620 L210 300 L330 470 L430 380 L620 620 Z"/><path d="M180 620 L430 250 L560 430 L700 300 L880 620 Z" opacity="0.88"/></g><g fill="#081527"><path d="M0 620 L140 470 L260 620 Z"/><path d="M520 620 L700 430 L880 620 Z"/></g><g stroke="#dff1ff" stroke-width="3" fill="none" opacity="0.7"><path d="M60 130 L240 130"/><path d="M60 150 L300 150"/><path d="M120 170 L220 170"/></g><g fill="#dff1ff" opacity="0.55"><circle cx="700" cy="90" r="4"/><circle cx="760" cy="140" r="3"/><circle cx="820" cy="70" r="3"/></g></svg></div><span class="chip" style="--pc:var(--pc-svg)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>SVG</span><figcaption class="visually-hidden">SVG 矢量图缩略图</figcaption></figure></div>
+          <div class="cellwrap"><figure class="cell"><div class="thumb"><svg class="art" viewBox="0 0 620 840" preserveAspectRatio="xMidYMid meet" role="img" aria-label="文档页面缩略图"><rect width="620" height="840" fill="#c9d3de"/><rect x="60" y="50" width="500" height="740" rx="8" fill="#ffffff"/><rect x="60" y="50" width="500" height="96" rx="8" fill="#e8403c"/><rect x="60" y="120" width="500" height="26" fill="#e8403c"/><rect x="100" y="82" width="230" height="30" rx="4" fill="#ffffff"/><rect x="100" y="180" width="420" height="14" rx="7" fill="#2c3540" opacity="0.85"/><rect x="100" y="212" width="420" height="10" rx="5" fill="#8a97a6"/><rect x="100" y="234" width="360" height="10" rx="5" fill="#8a97a6"/><rect x="100" y="256" width="400" height="10" rx="5" fill="#8a97a6"/><rect x="100" y="300" width="200" height="150" rx="6" fill="#dfe7ee"/><rect x="320" y="300" width="200" height="150" rx="6" fill="#dfe7ee"/><g stroke="#b9c6d3" stroke-width="3" fill="none"><path d="M100 300 L320 450 M320 300 L100 450"/><path d="M320 300 L520 450 M520 300 L320 450"/></g><rect x="100" y="490" width="420" height="12" rx="6" fill="#8a97a6"/><rect x="100" y="516" width="420" height="12" rx="6" fill="#8a97a6"/><rect x="100" y="542" width="300" height="12" rx="6" fill="#8a97a6"/><rect x="100" y="600" width="180" height="44" rx="22" fill="#e8403c"/><rect x="100" y="676" width="240" height="12" rx="6" fill="#c3ced9"/><rect x="100" y="702" width="200" height="12" rx="6" fill="#c3ced9"/></svg></div><span class="chip" style="--pc:var(--pc-pdf)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>PDF</span><figcaption class="visually-hidden">PDF 文档缩略图</figcaption></figure></div>
+          <div class="cellwrap"><figure class="cell"><div class="thumb loading"><span>加载中…</span></div><span class="chip" style="--pc:var(--pc-psd)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>PSD</span><figcaption class="visually-hidden">PSD 缩略图加载中占位</figcaption></figure></div>
+        </div>
+      </div>
+    </div>
+    <div class="sizerow">
+      <div class="sizecol">
+        <div class="sizelabel">96px</div>
+        <div class="strip mini" data-variant="glass-dot" style="--cell:96px">
+          <div class="cellwrap"><figure class="cell"><div class="thumb"><img src="assets/qv-louvre.jpg" alt="卢浮宫金字塔日景缩略图"></div><span class="chip" style="--pc:var(--pc-jpg)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>JPG</span><figcaption class="visually-hidden">JPG 缩略图</figcaption></figure></div>
+          <div class="cellwrap"><figure class="cell"><div class="thumb"><img src="assets/qv-palace.jpg" alt="黄昏宫殿竖幅缩略图"></div><span class="chip" style="--pc:var(--pc-raw)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>CR3+RAW</span><figcaption class="visually-hidden">CR3 原片与直出图配对缩略图</figcaption></figure></div>
+          <div class="cellwrap"><figure class="cell"><div class="thumb loading"><span>加载中…</span></div><span class="chip" style="--pc:var(--pc-psd)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>PSD</span><figcaption class="visually-hidden">PSD 缩略图加载中占位</figcaption></figure></div>
+        </div>
+      </div>
+      <div class="sizecol">
+        <div class="sizelabel">80px（最小）</div>
+        <div class="strip mini" data-variant="glass-dot" style="--cell:80px">
+          <div class="cellwrap"><figure class="cell"><div class="thumb"><img src="assets/qv-louvre.jpg" alt="卢浮宫金字塔日景缩略图"></div><span class="chip" style="--pc:var(--pc-jpg)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>JPG</span><figcaption class="visually-hidden">JPG 缩略图</figcaption></figure></div>
+          <div class="cellwrap"><figure class="cell"><div class="thumb"><img src="assets/qv-palace.jpg" alt="黄昏宫殿竖幅缩略图"></div><span class="chip" style="--pc:var(--pc-raw)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>CR3+RAW</span><figcaption class="visually-hidden">CR3 原片与直出图配对缩略图</figcaption></figure></div>
+          <div class="cellwrap"><figure class="cell"><div class="thumb loading"><span>加载中…</span></div><span class="chip" style="--pc:var(--pc-psd)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>PSD</span><figcaption class="visually-hidden">PSD 缩略图加载中占位</figcaption></figure></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======== 细节规格 ======== -->
+  <section class="variant" id="sec-spec" data-variant="glass-dot">
+    <div class="vhead"><h2>细节规格</h2></div>
+    <div class="specgrid">
+      <div class="zoombox"><div class="zoominner"><div class="strip zoomflat" data-variant="glass-dot" style="padding:0;background:transparent;border:0;--cell:140px">
+        <div class="cellwrap"><figure class="cell"><div class="thumb"><img src="assets/qv-louvre.jpg" alt=""></div><span class="chip" style="--pc:var(--pc-jpg)"><svg class="cicon" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1.5" width="10" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="4.1" cy="4.5" r="1.05" fill="#fff"/><path d="M2.2 9.3 L5 6.5 L6.6 8 L8.2 6.3 L9.9 8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>JPG</span></figure></div>
+      </div></div><span class="zoomlabel">2.4× 放大 · JPG</span></div>
+      <dl class="specs">
+        <dt>几何</dt><dd><b>整宽玻璃条 20px</b>（直角随卡片顶部圆角 6px）；文字 9pt SemiBold <b>左对齐</b>；图片区 140−20−3×2 = <b>114px</b> contain 适配</dd>
+        <dt>图标</dt><dd>名字前 11px 白描边图片图标（实现可用 FormatIcons 或 Segoe MDL2 字形，随文字同色）</dd>
+        <dt>玻璃</dt><dd>三层结构：斜向反光光带 + 上半白色光泽（到条高一半淡出）+ 平滑底色（顶 +16% / 底 −14%，过渡自然）；1px 边缘高光。反光做法抄自业界 glossy button 分层渐变</dd>
+        <dt>配色</dt><dd><b>每格式一色</b>（见顶部图例，七种鲜艳色相两两可分）；条内渐变到深档兜住白字可读；实现为「扩展名 → 颜色」映射表，替代按类别的 BadgeColorFor</dd>
+        <dt>小尺寸</dt><dd>单元格 &lt;110px 时条高 20→16px、字号不变，保证图片空间；白字 + 投影在任何尺寸都可读</dd>
+        <dd class="verdict"><b>实现要点：</b>drawItem 画整宽条（线性渐变笔刷：亮顶 → 基色 → 深底，白字加投影），fitRect 从条下开始；图标 = FormatIcons 白描版或 MDL2 字形；颜色表改为「扩展名 → 颜色」映射（每格式一色，替代按类别的 BadgeColorFor）。</dd>
+      </dl>
+    </div>
+  </section>
+
+  <footer>
+    <p><b>下一步：</b>确认本方案（实色玻璃 + 图标 + 左对齐），我就改 <code>GalleryOverlay.cpp</code>：drawItem 顶部整宽实色玻璃条 + 图标，fitRect 下移，BadgeColorFor 两处换鲜艳档色；小尺寸收窄条高的策略一并实现。胶卷与画廊网格同步生效。</p>
+    <p style="margin-top:6px">缩略图取自工作区样图与自绘插画；几何参数取自当前源码实现。上一版对比稿保留在 <code>胶卷类型角标改版.html</code>。</p>
+  </footer>
+
+</div>
+<script>
+(function(){
+  var root = document.documentElement;
+  var btns = document.querySelectorAll('.theme-seg button[data-t]');
+  btns.forEach(function(b){
+    b.addEventListener('click', function(){
+      root.setAttribute('data-theme', b.getAttribute('data-t'));
+      btns.forEach(function(x){ x.setAttribute('aria-pressed', String(x === b)); });
+    });
+  });
+})();
+</script>
+</body>
+</html>
