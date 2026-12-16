@@ -20,6 +20,7 @@
 
 #include "ImageLoader.h"
 #include <cstdint>
+#include <memory>
 #include <lcms2.h>
 
 namespace QuickView::MiniTiff {
@@ -51,22 +52,30 @@ HRESULT LoadRegion(const uint8_t* data, size_t size,
 // Used by ConvertCmykToBgra so CMYK TIFFs (e.g. Corel heat-transfer exports)
 // decode with accurate device color instead of the naive (255-C)*(255-K)
 // approximation. Stays nullptr (naive fallback) when no suitable ICC exists.
+struct CmykLut;
+
 struct CmykIccXform {
     cmsHPROFILE   hIn   = nullptr;
     cmsHPROFILE   hOut  = nullptr;
     cmsHTRANSFORM xform = nullptr;
+    std::shared_ptr<const CmykLut> lut;
     bool Build(const uint8_t* icc, size_t iccLen);
     ~CmykIccXform();
-    explicit operator bool() const { return xform != nullptr; }
+    explicit operator bool() const { return lut != nullptr || xform != nullptr; }
     CmykIccXform() = default;
     CmykIccXform(const CmykIccXform&) = delete;
     CmykIccXform& operator=(const CmykIccXform&) = delete;
 };
 
 // Internal helper for Phase 3 CMYK to BGRA conversion.
-// When xform != nullptr (embedded CMYK ICC available), converts via lcms2
-// (CMYK -> sRGB, accurate). Otherwise falls back to the naive formula.
-void ConvertCmykToBgra(const uint8_t* src, uint8_t* dst, int width, int samples, bool hasAlpha, bool premultiply, cmsHTRANSFORM xform = nullptr);
+// When lut or xform != nullptr, converts via cached ICC 4D LUT or lcms2.
+// Otherwise falls back to the naive formula.
+void ConvertCmykToBgra(const uint8_t* src, uint8_t* dst, int width, int samples, bool hasAlpha, bool premultiply, cmsHTRANSFORM xform = nullptr, const CmykLut* lut = nullptr);
+
+// Single-pixel helper for box-filtered downsampling of CMYK+Alpha images.
+// Outputs premultiplied BGRA directly so RGB averaging stays color-accurate.
+void SampleCmykPixelToBgra(const CmykLut* lut, cmsHTRANSFORM xform, const uint8_t* sp, int samples, bool hasAlpha,
+                           uint8_t& outB, uint8_t& outG, uint8_t& outR, uint8_t& outA);
 
 // Internal helper for Phase 1 LZW decompression
 bool DecompressLzw(const uint8_t* src, size_t srcLen, uint8_t* dst, size_t dstLen);

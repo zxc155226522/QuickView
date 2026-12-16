@@ -440,7 +440,115 @@ bool GetDimensions(const uint8_t* data, size_t size, uint32_t* outWidth, uint32_
     return true;
 }
 
-// Fast strided-row subsampled region decode for uncompressed 8-bit stripped TIFFs
+// Prefetch only the memory pages needed for sampled rows to minimize SMB round-trips
+// and skip trailing PSD/layer metadata at the end of large prepress TIFF files.
+static void PrefetchSampledRows(const uint8_t* data, const TiffImageDesc& desc,
+                                uint64_t rowBytes, uint32_t rowsPerStrip,
+                                uint32_t cropY, uint32_t cropH,
+                                uint32_t outH, uint32_t step, uint32_t grid) {
+    using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static PrefetchFn pPrefetch = reinterpret_cast<PrefetchFn>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory"));
+    if (!pPrefetch || outH == 0) return;
+
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+    ranges.reserve(static_cast<size_t>(outH) * grid);
+    const uint32_t maxY = cropY + cropH;
+    for (uint32_t oy = 0; oy < outH; ++oy) {
+        uint32_t syBase = cropY + oy * step;
+        for (uint32_t gy = 0; gy < grid; ++gy) {
+            uint32_t sy = syBase + (gy * step) / grid;
+            if (sy >= maxY) sy = maxY - 1;
+            uint32_t strip = sy / rowsPerStrip;
+            uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
+            const void* ptr = data + rowOff;
+            if (!ranges.empty()) {
+                auto& back = ranges.back();
+                const uintptr_t prevEnd = reinterpret_cast<uintptr_t>(back.VirtualAddress) + back.NumberOfBytes;
+                const uintptr_t curStart = reinterpret_cast<uintptr_t>(ptr);
+                // Merge adjacent or nearby rows within 64KB to issue large sequential SMB reads
+                if (curStart >= prevEnd && (curStart - prevEnd) <= 65536ULL) {
+                    back.NumberOfBytes = (curStart + rowBytes) - reinterpret_cast<uintptr_t>(back.VirtualAddress);
+                    continue;
+                }
+            }
+            ranges.push_back({ const_cast<void*>(ptr), static_cast<SIZE_T>(rowBytes) });
+        }
+    }
+    if (!ranges.empty()) {
+        pPrefetch(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
+    }
+}
+
+// Shared box-filtered row sampler for uncompressed 8-bit stripped TIFFs (RGB, Grayscale, CMYK+Alpha).
+static void BoxSampleUncompressedRow(
+    const uint8_t* data, const TiffImageDesc& desc,
+    uint64_t rowBytes, uint32_t rowsPerStrip,
+    uint32_t cropX, uint32_t cropY, uint32_t cropW, uint32_t cropH,
+    uint32_t oy, uint32_t outW, uint32_t step, uint32_t grid,
+    const CmykIccXform& cmykXform, bool cmykHasAlpha, uint8_t* dstRow) {
+    const uint32_t samples = desc.samples;
+    const uint32_t pixelStride = samples;
+    const uint16_t photometric = desc.photometric;
+    const uint32_t maxX = cropX + cropW;
+    const uint32_t maxY = cropY + cropH;
+    const uint32_t syBase = cropY + oy * step;
+    if (syBase >= maxY) return;
+
+    const unsigned totalSamples = grid * grid;
+    const CmykLut* lut = cmykXform.lut.get();
+
+    for (uint32_t ox = 0; ox < outW; ++ox) {
+        const uint32_t sxBase = cropX + ox * step;
+        if (sxBase >= maxX) break;
+
+        unsigned sumB = 0, sumG = 0, sumR = 0, sumA = 0;
+        for (uint32_t gy = 0; gy < grid; ++gy) {
+            uint32_t sy = syBase + (gy * step) / grid;
+            if (sy >= maxY) sy = maxY - 1;
+            uint32_t strip = sy / rowsPerStrip;
+            uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
+            const uint8_t* gridRow = data + rowOff;
+
+            for (uint32_t gx = 0; gx < grid; ++gx) {
+                uint32_t sx = sxBase + (gx * step) / grid;
+                if (sx >= maxX) sx = maxX - 1;
+                const uint8_t* sp = gridRow + static_cast<size_t>(sx) * pixelStride;
+
+                if (photometric == 5) {
+                    uint8_t pb = 0, pg = 0, pr = 0, pa = 255;
+                    SampleCmykPixelToBgra(lut, cmykXform.xform, sp, samples, cmykHasAlpha, pb, pg, pr, pa);
+                    sumB += pb; sumG += pg; sumR += pr; sumA += pa;
+                } else if (photometric == 2) {
+                    uint8_t r = sp[0], g = sp[1], b = sp[2];
+                    uint8_t a = (samples >= 4) ? sp[3] : 255;
+                    if (samples >= 4 && desc.extraSamples != 1) {
+                        r = static_cast<uint8_t>((r * a + 127) / 255);
+                        g = static_cast<uint8_t>((g * a + 127) / 255);
+                        b = static_cast<uint8_t>((b * a + 127) / 255);
+                    }
+                    sumB += b; sumG += g; sumR += r; sumA += a;
+                } else {
+                    uint8_t v = sp[0];
+                    if (photometric == 0) v = static_cast<uint8_t>(255 - v);
+                    uint8_t a = (samples > 1) ? sp[1] : 255;
+                    if (samples > 1 && desc.extraSamples != 1) {
+                        v = static_cast<uint8_t>((v * a + 127) / 255);
+                    }
+                    sumB += v; sumG += v; sumR += v; sumA += a;
+                }
+            }
+        }
+
+        const size_t o = static_cast<size_t>(ox) * 4;
+        dstRow[o + 0] = static_cast<uint8_t>(sumB / totalSamples);
+        dstRow[o + 1] = static_cast<uint8_t>(sumG / totalSamples);
+        dstRow[o + 2] = static_cast<uint8_t>(sumR / totalSamples);
+        dstRow[o + 3] = static_cast<uint8_t>(sumA / totalSamples);
+    }
+}
+
+// Fast box-filtered region decode for uncompressed 8-bit stripped TIFFs
 // when the caller requests a downscaled output (e.g. Titan LOD > 0 tiles).
 static HRESULT LoadUncompressedRegionSampled(
     const uint8_t* data, size_t size,
@@ -461,12 +569,17 @@ static HRESULT LoadUncompressedRegionSampled(
     const uint64_t stripsCount = (desc.height + rowsPerStrip - 1) / rowsPerStrip;
     if (desc.offsets.size() < stripsCount) return E_FAIL;
 
+    const uint32_t grid = (step <= 2) ? 2u : 4u;
+    const uint32_t maxY = static_cast<uint32_t>(cropY + cropH);
     for (uint32_t oy = 0; oy < outH; ++oy) {
-        uint32_t sy = static_cast<uint32_t>(cropY) + oy * step + step / 2;
-        if (sy >= static_cast<uint32_t>(cropY + cropH)) sy = static_cast<uint32_t>(cropY + cropH - 1);
-        uint32_t strip = sy / rowsPerStrip;
-        uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
-        if (rowOff + rowBytes > size) return E_FAIL;
+        uint32_t syBase = static_cast<uint32_t>(cropY) + oy * step;
+        for (uint32_t gy = 0; gy < grid; ++gy) {
+            uint32_t sy = syBase + (gy * step) / grid;
+            if (sy >= maxY) sy = maxY - 1;
+            uint32_t strip = sy / rowsPerStrip;
+            uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
+            if (rowOff + rowBytes > size) return E_FAIL;
+        }
     }
 
     int outStride = ((outW * 4) + 63) & ~63;
@@ -484,54 +597,18 @@ static HRESULT LoadUncompressedRegionSampled(
     }
 
     const bool cmykHasAlpha = (desc.samples >= 5) && (desc.extraSamples == 1 || desc.extraSamples == 2);
-    const bool cmykPremultiply = (desc.extraSamples == 1);
+
+    PrefetchSampledRows(data, desc, rowBytes, rowsPerStrip,
+                        static_cast<uint32_t>(cropY), static_cast<uint32_t>(cropH),
+                        outH, step, grid);
 
     auto processRow = [&](uint32_t oy) {
         if (ctx.checkCancel && ctx.checkCancel()) return;
-        uint32_t sy = static_cast<uint32_t>(cropY) + oy * step + step / 2;
-        if (sy >= static_cast<uint32_t>(cropY + cropH)) sy = static_cast<uint32_t>(cropY + cropH - 1);
-        uint32_t strip = sy / rowsPerStrip;
-        uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
-        const uint8_t* srcRow = data + rowOff;
         uint8_t* dstRow = pixels + static_cast<size_t>(oy) * outStride;
-
-        if (photometric == 5) {
-            std::vector<uint8_t> cmykRow(static_cast<size_t>(outW) * samples);
-            for (uint32_t ox = 0; ox < outW; ++ox) {
-                uint32_t sx = static_cast<uint32_t>(cropX) + ox * step + step / 2;
-                if (sx >= static_cast<uint32_t>(cropX + cropW)) sx = static_cast<uint32_t>(cropX + cropW - 1);
-                std::memcpy(cmykRow.data() + static_cast<size_t>(ox) * samples,
-                            srcRow + static_cast<size_t>(sx) * pixelStride, samples);
-            }
-            ConvertCmykToBgra(cmykRow.data(), dstRow, static_cast<int>(outW),
-                              samples, cmykHasAlpha, cmykPremultiply, cmykXform.xform);
-            return;
-        }
-
-        for (uint32_t ox = 0; ox < outW; ++ox) {
-            uint32_t sx = static_cast<uint32_t>(cropX) + ox * step + step / 2;
-            if (sx >= static_cast<uint32_t>(cropX + cropW)) sx = static_cast<uint32_t>(cropX + cropW - 1);
-            const uint8_t* sp = srcRow + static_cast<size_t>(sx) * pixelStride;
-            uint8_t* dp = dstRow + static_cast<size_t>(ox) * 4;
-            if (photometric == 2) {
-                uint8_t r = sp[0], g = sp[1], b = sp[2];
-                uint8_t a = (samples >= 4) ? sp[3] : 255;
-                if (samples >= 4 && desc.extraSamples != 1) {
-                    r = static_cast<uint8_t>((r * a + 127) / 255);
-                    g = static_cast<uint8_t>((g * a + 127) / 255);
-                    b = static_cast<uint8_t>((b * a + 127) / 255);
-                }
-                dp[0] = b; dp[1] = g; dp[2] = r; dp[3] = a;
-            } else {
-                uint8_t v = sp[0];
-                if (photometric == 0) v = static_cast<uint8_t>(255 - v);
-                uint8_t a = (samples > 1) ? sp[1] : 255;
-                if (samples > 1 && desc.extraSamples != 1) {
-                    v = static_cast<uint8_t>((v * a + 127) / 255);
-                }
-                dp[0] = v; dp[1] = v; dp[2] = v; dp[3] = a;
-            }
-        }
+        BoxSampleUncompressedRow(data, desc, rowBytes, rowsPerStrip,
+                                 static_cast<uint32_t>(cropX), static_cast<uint32_t>(cropY),
+                                 static_cast<uint32_t>(cropW), static_cast<uint32_t>(cropH),
+                                 oy, outW, step, grid, cmykXform, cmykHasAlpha, dstRow);
     };
 
     unsigned hw = std::thread::hardware_concurrency();
@@ -838,7 +915,7 @@ int runWidth = intersectEndX - intersectX;
 bool cmykHasAlpha = (desc.samples >= 5) && (desc.extraSamples == 1 || desc.extraSamples == 2);
 bool cmykPremultiply = (desc.extraSamples == 1);
 if (bytesPerSample == 1) {
-ConvertCmykToBgra(srcRow + localXStart * pixelStride, dstRow + outXStart * 4, runWidth, samples, cmykHasAlpha, cmykPremultiply, cmykXform.xform);
+ConvertCmykToBgra(srcRow + localXStart * pixelStride, dstRow + outXStart * 4, runWidth, samples, cmykHasAlpha, cmykPremultiply, cmykXform.xform, cmykXform.lut.get());
 } else {
 for (int dx = 0; dx < runWidth; ++dx) {
 uint8_t c = srcRow[(localXStart + dx) * pixelStride + 0 * bytesPerSample + highByteOffset];
@@ -1027,7 +1104,7 @@ dstRow[(outXStart + dx) * 4 + 3] = a;
 bool cmykHasAlpha = (desc.samples >= 5) && (desc.extraSamples == 1 || desc.extraSamples == 2);
 bool cmykPremultiply = (desc.extraSamples == 1);
 if (bytesPerSample == 1) {
-ConvertCmykToBgra(srcRow + cropX * pixelStride, dstRow, cropW, samples, cmykHasAlpha, cmykPremultiply, cmykXform.xform);
+ConvertCmykToBgra(srcRow + cropX * pixelStride, dstRow, cropW, samples, cmykHasAlpha, cmykPremultiply, cmykXform.xform, cmykXform.lut.get());
 } else {
 for (int dx = 0; dx < cropW; ++dx) {
 uint8_t c = srcRow[(cropX + dx) * pixelStride + 0 * bytesPerSample + highByteOffset];
@@ -1297,12 +1374,17 @@ static HRESULT LoadUncompressedPreview(const uint8_t* data, size_t size,
     if (desc.offsets.size() < stripsCount) return E_FAIL;
 
     // Validate every sampled row's source offset BEFORE allocating.
+    const uint32_t kGrid = (step <= 2) ? 2u : 4u;
     for (uint32_t oy = 0; oy < outH; ++oy) {
-        uint32_t sy = oy * step;
-        if (sy >= h) break;
-        uint32_t strip = sy / rowsPerStrip;
-        uint64_t rowOff = desc.offsets[strip] + (sy - strip * rowsPerStrip) * rowBytes;
-        if (rowOff + rowBytes > size) return E_FAIL;
+        uint32_t syBase = oy * step;
+        if (syBase >= h) break;
+        for (uint32_t gy = 0; gy < kGrid; ++gy) {
+            uint32_t sy = syBase + (gy * step) / kGrid;
+            if (sy >= h) sy = h - 1;
+            uint32_t strip = sy / rowsPerStrip;
+            uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
+            if (rowOff + rowBytes > size) return E_FAIL;
+        }
     }
 
     int outStride = ((outW * 4) + 63) & ~63;          // 64-byte aligned, like LoadRegion
@@ -1320,87 +1402,21 @@ static HRESULT LoadUncompressedPreview(const uint8_t* data, size_t size,
         const uint8_t* profData = desc.iccProfile.empty() ? nullptr : desc.iccProfile.data();
         size_t profLen = desc.iccProfile.empty() ? 0 : desc.iccProfile.size();
         if (cmykXform.Build(profData, profLen))
-            QvCmykDbg(profData ? "QV: CMYK(preview) decoded via embedded ICC (lcms2)\n"
-                               : "QV: CMYK(preview) decoded via Adobe standard ICC (lcms2)\n");
+            QvCmykDbg(profData ? "QV: CMYK(preview) decoded via embedded ICC LUT\n"
+                               : "QV: CMYK(preview) decoded via Adobe standard ICC LUT\n");
         else
             QvCmykDbg("QV: CMYK(preview) ICC build failed -> naive fallback\n");
     }
 
-    // 4×4 网格超采样（Box 滤波抗锯齿）：对每个输出像素，
-    // 在 step×step 源区域内均匀取 4×4=16 个采样点取平均。
-    // 比纯最近邻(1点)平滑得多，比完整区域平均(step²点)快 ~20 倍。
-    static constexpr uint32_t kGrid = 4;              // 4×4 采样网格
+    const bool cmykHasAlpha = (desc.samples >= 5) && (desc.extraSamples == 1 || desc.extraSamples == 2);
 
-    // One output row is self-contained (disjoint dstRow, read-only xform) so
-    // rows run on a small strided thread pool: scattered page faults over SMB
-    // overlap instead of serializing (~RTT per cold row otherwise).
+    PrefetchSampledRows(data, desc, rowBytes, rowsPerStrip, 0, h, outH, step, kGrid);
+
     auto processRow = [&](uint32_t oy) {
-        const uint32_t syBase = oy * step;
-        if (syBase >= h) return;
         uint8_t* dstRow = pixels + static_cast<size_t>(oy) * outStride;
-
-        if (photometric == 5) {
-            // CMYK 不能简单平均后再转 RGB（非线性），直接取中心采样行并整行批量转换，
-            // 减少 4x4 网格的 SMB 缺页中断与 lcms2 调用次数。
-            uint32_t sy = syBase + step / 2;
-            if (sy >= h) sy = h - 1;
-            uint32_t strip = sy / rowsPerStrip;
-            uint64_t rowOff = desc.offsets[strip]
-                              + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
-            const uint8_t* centerRow = data + rowOff;
-
-            std::vector<uint8_t> cmykRow(static_cast<size_t>(outW) * samples);
-            for (uint32_t ox = 0; ox < outW; ++ox) {
-                uint32_t sx = ox * step + step / 2;
-                if (sx >= w) sx = w - 1;
-                std::memcpy(cmykRow.data() + static_cast<size_t>(ox) * samples,
-                            centerRow + static_cast<size_t>(sx) * pixelStride, samples);
-            }
-            const bool cmykHasAlpha = (desc.samples >= 5) && (desc.extraSamples == 1 || desc.extraSamples == 2);
-            const bool cmykPremultiply = (desc.extraSamples == 1);
-            ConvertCmykToBgra(cmykRow.data(), dstRow, static_cast<int>(outW),
-                              samples, cmykHasAlpha, cmykPremultiply, cmykXform.xform);
-            return;
-        }
-
-        for (uint32_t ox = 0; ox < outW; ++ox) {
-            const uint32_t sxBase = ox * step;
-            if (sxBase >= w) break;
-
-            // 在 [sxBase, sxBase+step) × [syBase, syBase+step) 区域内采 kGrid×kGrid 个点
-            unsigned sumB = 0, sumG = 0, sumR = 0, sumA = 0;
-            for (uint32_t gy = 0; gy < kGrid; ++gy) {
-                uint32_t sy = syBase + (gy * step) / kGrid;
-                if (sy >= h) sy = h - 1;
-                uint32_t strip = sy / rowsPerStrip;
-                uint64_t rowOff = desc.offsets[strip]
-                                  + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
-                const uint8_t* gridRow = data + rowOff;
-
-                for (uint32_t gx = 0; gx < kGrid; ++gx) {
-                    uint32_t sx = sxBase + (gx * step) / kGrid;
-                    if (sx >= w) sx = w - 1;
-                    const uint8_t* sp = gridRow + static_cast<size_t>(sx) * pixelStride;
-
-                    if (photometric == 2) {                   // RGB / RGBA
-                        sumB += sp[2]; sumG += sp[1]; sumR += sp[0];
-                        sumA += (samples >= 4) ? sp[3] : 255;
-                    } else {                                   // Grayscale
-                        uint8_t v = sp[0];
-                        if (photometric == 0) v = static_cast<uint8_t>(255 - v);
-                        sumR += v; sumG += v; sumB += v;
-                        sumA += 255;
-                    }
-                }
-            }
-
-            static constexpr unsigned kTotal = kGrid * kGrid; // 16
-            int o = static_cast<int>(ox) * 4;
-            dstRow[o + 0] = static_cast<uint8_t>(sumB / kTotal);
-            dstRow[o + 1] = static_cast<uint8_t>(sumG / kTotal);
-            dstRow[o + 2] = static_cast<uint8_t>(sumR / kTotal);
-            dstRow[o + 3] = static_cast<uint8_t>(sumA / kTotal);
-        }
+        BoxSampleUncompressedRow(data, desc, rowBytes, rowsPerStrip,
+                                 0, 0, w, h, oy, outW, step, kGrid,
+                                 cmykXform, cmykHasAlpha, dstRow);
     };
 
     {
@@ -1611,7 +1627,7 @@ static HRESULT LoadCompressedSampledPreview(const uint8_t* data, size_t size,
                            samples);
                 }
                 ConvertCmykToBgra(cmykRow.data(), dstRow, static_cast<int>(outW),
-                                  samples, cmykHasAlpha, cmykPremultiply, cmykXform.xform);
+                                  samples, cmykHasAlpha, cmykPremultiply, cmykXform.xform, cmykXform.lut.get());
                 continue;
             }
 
