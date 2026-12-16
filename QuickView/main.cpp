@@ -769,6 +769,24 @@ static constexpr UINT_PTR IDT_SMOOTH_ZOOM = 1003; // Drive transform-only smooth
 static constexpr UINT_PTR IDT_CURSOR_BLINK = 1004; // [PDF] Cursor blink timer for page input
 static constexpr UINT_PTR IDT_NAV_THROTTLE = 1005;  // [Scroll Fix] Navigation throttle timer (50ms debounce)
 static constexpr UINT_PTR IDT_IMG_THUMB_BATCH = 990; // [Image Panel] Coalesce WM_IMAGE_THUMB_READY into one repaint (8ms)
+static constexpr UINT_PTR IDT_THUMB_RESUME_DELAY = 991; // [IO Priority] Defer thumbnail storm after Titan/network load
+
+static bool IsNetworkOrRemotePath(const std::wstring& path) {
+    if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\') return true;
+    if (path.size() >= 3 && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/')) {
+        wchar_t root[4] = { path[0], L':', L'\\', L'\0' };
+        return GetDriveTypeW(root) == DRIVE_REMOTE;
+    }
+    return false;
+}
+
+static void ResumeThumbnailsSmart(HWND hwnd, const std::wstring& path) {
+    if (g_isNavigatingToTitan || IsNetworkOrRemotePath(path)) {
+        SetTimer(hwnd, IDT_THUMB_RESUME_DELAY, 800, nullptr);
+    } else {
+        g_thumbMgr.SetSuspended(false);
+    }
+}
 
 
 // Phase 2: Queue Drop Debounce (single-slot sliding window)
@@ -8015,6 +8033,13 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd, UINT message, WPARAM wParam, LPA
             RequestRepaint(PaintLayer::Static);
             return 0;
         }
+        if (wParam == IDT_THUMB_RESUME_DELAY) {
+            KillTimer(hwnd, IDT_THUMB_RESUME_DELAY);
+            if (!g_isLoading) {
+                g_thumbMgr.SetSuspended(false);
+            }
+            return 0;
+        }
         if (wParam == IDT_IMG_THUMB_BATCH) {
             // [Image Panel] Several WM_IMAGE_THUMB_READY merged into one repaint
             KillTimer(hwnd, IDT_IMG_THUMB_BATCH);
@@ -13684,7 +13709,7 @@ void ProcessEngineEvents(HWND hwnd) {
 
                 // Cleanup
                 g_isLoading = false;
-                g_thumbMgr.SetSuspended(false); // [防冲突] 加载结束，恢复缩略图生成
+                ResumeThumbnailsSmart(hwnd, evt.filePath); // [防冲突] Titan/网络盘延迟恢复缩略图，让出首屏IO与UI响应
                 ResetLoadProgress(); // [加载环] 隐藏转圈环
 
                 // [Fix] Titan 图像可以仅靠 DComp 提交完整上屏(底图渲染/窗口同步都不经过
@@ -14525,6 +14550,7 @@ void StartNavigation(HWND hwnd, std::wstring path, [[maybe_unused]] bool showOSD
         dbgLast = nowMs;
     };
     g_isLoading = true; // [Fix] Start loading state machine
+    KillTimer(hwnd, IDT_THUMB_RESUME_DELAY);
     g_thumbMgr.SetSuspended(true); // [防冲突] 加载期间暂停缩略图生成，把磁盘 I/O 让给主图解码
     SetTimer(hwnd, 995, 16, nullptr); // [Fix] ~60 FPS UI Heartbeat for progress bar (runs for ALL loads to avoid WM_PAINT starvation)
 
