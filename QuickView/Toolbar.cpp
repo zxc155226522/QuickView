@@ -1753,12 +1753,7 @@ void Toolbar::SetPdfThumbPanelState(int side) {
   for (auto &btn : m_buttons) {
     if (btn.id == ToolbarButtonID::PdfThumbPanelToggle) {
       btn.isToggled = (side != 2);
-      switch (side) {
-        case 0: btn.iconGlyph = Icons::SidebarRight; break;
-        case 1: btn.iconGlyph = Icons::SidebarLeft; break;
-        case 3: btn.iconGlyph = Icons::SidebarBottom; break;
-        case 2: btn.iconGlyph = Icons::SidebarOff; break;
-      }
+      btn.iconGlyph = Icons::Layout;
     }
   }
 }
@@ -1786,12 +1781,7 @@ void Toolbar::SetImageThumbPanelState(int side) {
   for (auto &btn : m_buttons) {
     if (btn.id == ToolbarButtonID::ImageThumbPanelToggle) {
       btn.isToggled = (side != 2);
-      switch (side) {
-        case 0: btn.iconGlyph = Icons::SidebarRight; break;
-        case 1: btn.iconGlyph = Icons::SidebarLeft; break;
-        case 3: btn.iconGlyph = Icons::SidebarBottom; break;
-        case 2: btn.iconGlyph = Icons::SidebarOff; break;
-      }
+      btn.iconGlyph = Icons::Image;
     }
   }
 }

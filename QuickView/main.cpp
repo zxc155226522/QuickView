@@ -7256,10 +7256,7 @@ g_toolbar.SetImageThumbPanelState(g_config.ImageThumbPanelSide);
     g_toolbar.SetExifState(g_runtime.ShowInfoPanel);
     g_toolbar.SetPinned(true); // [A块] Toolbar always pinned
     
-    ShowWindow(hwnd, nCmdShow); UpdateWindow(hwnd);
-    ForceForegroundWindow(hwnd); // Ensure window takes focus
-    
-    // Initialize Toolbar layout with window size (fixes initial rendering issue)
+    // Initialize Toolbar layout with window size before first paint
     {
         RECT rc; GetClientRect(hwnd, &rc);
         g_toolbar.UpdateLayout((float)rc.right, (float)rc.bottom);
@@ -7268,6 +7265,9 @@ g_toolbar.SetImageThumbPanelState(g_config.ImageThumbPanelSide);
         // Force initial render of all UI layers
         RequestRepaint(PaintLayer::All);
     }
+
+    ShowWindow(hwnd, nCmdShow); UpdateWindow(hwnd);
+    ForceForegroundWindow(hwnd); // Ensure window takes focus
 
 
     // [TEMP DEBUG] 启动参数路径与打开结果
@@ -9746,41 +9746,39 @@ RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);  // OSD and Border ind
             }
             // [异步目录扫描] 初始化扫描结果到达后，文件总数从快速状态的 1
             // 变为全量列表，同步页面指示器与胶片条
+            auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
+            int idx = nav.Index();
             if (!g_isLoading) {
-                auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
-                int idx = nav.Index();
                 if (nav.Count() > 1 && idx >= 0 && (size_t)idx < nav.Count()) {
                     g_toolbar.SetImageMode(true);
                     g_toolbar.SetPageIndicator((uint32_t)idx, (uint32_t)nav.Count());
                 }
                 SyncThumbPanelsWithToolbar(hwnd);
-                // [渐进扫描] 面板刷新策略：
-                // - 最终结果（wParam==0）：始终刷新；
-                // - 中间快照（wParam==1，前缀稳定）：面板已显示且当前项索引
-                //   未变化时跳过，避免反复重载；当前文件还在快照尾部
-                //   （临时追加态）时也跳过，等枚举越过它或最终结果到达。
-                const bool scanPartial = (wParam != 0);
-                const int tailGuard = idx < 0 ? 0 : idx;
-                const bool currentInTail =
-                    nav.Count() < 8 || (size_t)tailGuard + 8 >= nav.Count();
-                const bool shouldRefreshPanel =
-                    !g_imageThumbPanel.IsVisible() || !scanPartial ||
-                    (!currentInTail &&
-                     g_imageThumbPanel.GetCurrentImageIndex() != idx);
-                // [异步目录扫描] 全量列表到达后同步缩略图栏：
-                // - 主图加载完成时列表仍是快速状态而跳过显示的，在此补显示
-                // - 面板已显示快速状态（仅当前文件）的，换入全量列表并重新居中
-                if ((!g_pagedDoc.active || g_pagedDoc.totalPages <= 1) && !g_imagePath.empty() &&
-                    g_config.ImageThumbPanelSide != 2 && shouldRefreshPanel &&
-                    nav.Count() >= 1 && idx >= 0 && (size_t)idx < nav.Count()) {
-                    g_imageThumbPanel.SetPanelSide(g_config.ImageThumbPanelSide);
-                    g_imageThumbPanel.ShowImageThumbnails(&nav, nav.Index(), (uint32_t)nav.Count());
-                    RECT rcClient; GetClientRect(hwnd, &rcClient);
-                    g_imageThumbPanel.UpdateLayout(D2D1::RectF(0.0f, 0.0f,
-                        (float)(rcClient.right - rcClient.left),
-                        (float)(rcClient.bottom - rcClient.top)));
-                    RequestRepaint(PaintLayer::Static);
-                }
+            }
+            // [渐进扫描] 面板刷新策略：
+            // - 最终结果（wParam==0）：始终刷新；
+            // - 中间快照（wParam==1，前缀稳定）：面板已显示且当前项索引
+            //   未变化时跳过，避免反复重载；当前文件还在快照尾部
+            //   （临时追加态）时也跳过，等枚举越过它或最终结果到达。
+            const bool scanPartial = (wParam != 0);
+            const int tailGuard = idx < 0 ? 0 : idx;
+            const bool currentInTail =
+                nav.Count() < 8 || (size_t)tailGuard + 8 >= nav.Count();
+            const bool shouldRefreshPanel =
+                !g_imageThumbPanel.IsVisible() || !scanPartial ||
+                (!currentInTail &&
+                 g_imageThumbPanel.GetCurrentImageIndex() != idx);
+            // [异步目录扫描] 全量列表到达后同步缩略图栏（不等待主图加载完成）：
+            if ((!g_pagedDoc.active || g_pagedDoc.totalPages <= 1) && !g_imagePath.empty() &&
+                g_config.ImageThumbPanelSide != 2 && shouldRefreshPanel &&
+                nav.Count() >= 1 && idx >= 0 && (size_t)idx < nav.Count()) {
+                g_imageThumbPanel.SetPanelSide(g_config.ImageThumbPanelSide);
+                g_imageThumbPanel.ShowImageThumbnails(&nav, nav.Index(), (uint32_t)nav.Count());
+                RECT rcClient; GetClientRect(hwnd, &rcClient);
+                g_imageThumbPanel.UpdateLayout(D2D1::RectF(0.0f, 0.0f,
+                    (float)(rcClient.right - rcClient.left),
+                    (float)(rcClient.bottom - rcClient.top)));
+                RequestRepaint(PaintLayer::Static);
             }
         }
         return 0;
@@ -13706,6 +13704,7 @@ void ProcessEngineEvents(HWND hwnd) {
                         }
                     }
                     if (pages > 1) {
+                        if (g_imageThumbPanel.IsVisible()) g_imageThumbPanel.OnDocumentClosed();
                         g_pagedDoc.active = true;
                         g_pagedDoc.currentPage = 0;
                         g_pagedDoc.totalPages = pages;
@@ -14333,25 +14332,13 @@ static bool ShouldUsePhase2TitanDebounce(const std::wstring& path, uintmax_t fil
 
     CImageLoader::ImageHeaderInfo info = g_imageLoader->PeekHeader(path.c_str());
 
-    // Keep this fallback chain aligned with ImageEngine::DispatchImageLoad.
-    if (info.width <= 0 || info.height <= 0 || info.format == L"Unknown") {
-        CImageLoader::ImageInfo fastInfo{};
-        if (SUCCEEDED(g_imageLoader->GetImageInfoFast(path.c_str(), &fastInfo))) {
-            if (info.width <= 0 && fastInfo.width > 0) info.width = (int)fastInfo.width;
-            if (info.height <= 0 && fastInfo.height > 0) info.height = (int)fastInfo.height;
-            if (info.format == L"Unknown" && !fastInfo.format.empty()) info.format = fastInfo.format;
-            if (info.fileSize == 0 && fastInfo.fileSize > 0) info.fileSize = fastInfo.fileSize;
-        }
-        if (info.width <= 0 || info.height <= 0) {
-            UINT w = 0, h = 0;
-            if (SUCCEEDED(g_imageLoader->GetImageSize(path.c_str(), &w, &h))) {
-                info.width = (int)w;
-                info.height = (int)h;
-            }
+    std::wstring fmtUpper = info.format;
+    if (fmtUpper.empty() || fmtUpper == L"Unknown") {
+        const size_t dotPos = path.find_last_of(L'.');
+        if (dotPos != std::wstring::npos) {
+            fmtUpper = path.substr(dotPos + 1);
         }
     }
-
-    std::wstring fmtUpper = info.format;
     std::transform(fmtUpper.begin(), fmtUpper.end(), fmtUpper.begin(), ::towupper);
 
     const bool isSupportedFormat =
@@ -14360,6 +14347,7 @@ static bool ShouldUsePhase2TitanDebounce(const std::wstring& path, uintmax_t fil
          fmtUpper == L"JXL" || fmtUpper == L"TIF" ||
          fmtUpper == L"TIFF" || fmtUpper == L"AVIF" ||
          fmtUpper == L"HEIC" || fmtUpper == L"HIF");
+    if (!isSupportedFormat) return false;
 
     const bool sizeTrigger = (info.width > 8192 || info.height > 8192);
     const size_t pixelCount = (size_t)info.width * (size_t)info.height;
@@ -14368,7 +14356,7 @@ static bool ShouldUsePhase2TitanDebounce(const std::wstring& path, uintmax_t fil
     const uintmax_t observedFileSize = (info.fileSize > 0) ? info.fileSize : fileSize;
     const bool fallbackFileTrigger = unknownDims && observedFileSize >= (32ull * 1024ull * 1024ull);
 
-    return (sizeTrigger || pixelTrigger || fallbackFileTrigger) && isSupportedFormat;
+    return sizeTrigger || pixelTrigger || fallbackFileTrigger;
 }
 
 static void DispatchNavigationToEngine(
@@ -14562,9 +14550,22 @@ void StartNavigation(HWND hwnd, std::wstring path, [[maybe_unused]] bool showOSD
     }
     RECT rcClear; GetClientRect(hwnd, &rcClear);
     g_toolbar.UpdateLayout((float)rcClear.right, (float)rcClear.bottom);
+    // [Thumbnail Panel] Immediately show bottom image strip on navigation instead of waiting for full decode
+    if (g_config.ImageThumbPanelSide != 2) {
+        auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
+        int idx = nav.Index();
+        if (nav.Count() >= 1 && idx >= 0 && (size_t)idx < nav.Count()) {
+            g_imageThumbPanel.SetPanelSide(g_config.ImageThumbPanelSide);
+            g_imageThumbPanel.ShowImageThumbnails(&nav, idx, (uint32_t)nav.Count());
+            g_imageThumbPanel.UpdateLayout(D2D1::RectF(0.0f, 0.0f,
+                (float)(rcClear.right - rcClear.left),
+                (float)(rcClear.bottom - rcClear.top)));
+        }
+    }
     // Page-turn bar strip disappeared (paged → image mode) — re-sync panels
     SyncThumbPanelsWithToolbar(hwnd);
     RequestRepaint(PaintLayer::Static);
+    UpdateWindow(hwnd);
     if (g_docRenderCtrl) {
         g_docRenderCtrl->Cancel();
     }
