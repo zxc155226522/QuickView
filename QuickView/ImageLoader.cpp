@@ -92,29 +92,48 @@ using namespace QuickView;
 
 extern FileNavigator& g_navigator;
 
+namespace QuickView {
+struct CdrCraftDocHolder {
+  CdrCraftDoc* doc = nullptr;
+  std::mutex mutex;
+  explicit CdrCraftDocHolder(CdrCraftDoc* d) : doc(d) {}
+  ~CdrCraftDocHolder() {
+    if (doc) {
+      cdrcraft_close_doc(doc);
+      doc = nullptr;
+    }
+  }
+  CdrCraftDocHolder(const CdrCraftDocHolder&) = delete;
+  CdrCraftDocHolder& operator=(const CdrCraftDocHolder&) = delete;
+};
+}  // namespace QuickView
+
 // [CDR/CMX Multi-page] Global page cache
 static std::vector<CdrPageData> g_cdrPageCache;
 static std::mutex g_cdrNativeDocMutex;
-static CdrCraftDoc* g_cdrNativeDoc = nullptr;
+static std::shared_ptr<QuickView::CdrCraftDocHolder> g_cdrNativeDoc;
 
 std::vector<CdrPageData>& GetCdrPageCache() { return g_cdrPageCache; }
 void ClearCdrPageCache() {
   g_cdrPageCache.clear();
   std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
-  if (g_cdrNativeDoc) {
-    cdrcraft_close_doc(g_cdrNativeDoc);
-    g_cdrNativeDoc = nullptr;
-  }
+  g_cdrNativeDoc.reset();
 }
 
 bool RenderNativeCdrPage(uint32_t pageIndex, uint32_t maxLongPx,
                          std::vector<uint8_t>& outBgra,
-                         uint32_t& outW, uint32_t& outH) {
-  std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
-  if (!g_cdrNativeDoc) return false;
+                         uint32_t& outW, uint32_t& outH,
+                         const std::shared_ptr<QuickView::CdrCraftDocHolder>& docHolder) {
+  std::shared_ptr<QuickView::CdrCraftDocHolder> holder = docHolder;
+  if (!holder) {
+    std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
+    holder = g_cdrNativeDoc;
+  }
+  if (!holder || !holder->doc) return false;
+  std::lock_guard<std::mutex> docLock(holder->mutex);
   uint8_t* bgraPtr = nullptr;
   uint32_t w = 0, h = 0;
-  if (cdrcraft_render_page_bgra(g_cdrNativeDoc, pageIndex, maxLongPx,
+  if (cdrcraft_render_page_bgra(holder->doc, pageIndex, maxLongPx,
                                 &bgraPtr, &w, &h) != 0 ||
       !bgraPtr || w == 0 || h == 0) {
     return false;
@@ -127,16 +146,22 @@ bool RenderNativeCdrPage(uint32_t pageIndex, uint32_t maxLongPx,
   return true;
 }
 
-bool RenderNativeCdrRegion(uint32_t pageIndex,
+bool RenderNativeCdrRegion(const std::shared_ptr<QuickView::CdrCraftDocHolder>& docHolder,
+                           uint32_t pageIndex,
                            double u0, double v0, double u1, double v1,
                            uint32_t targetW, uint32_t targetH,
                            std::vector<uint8_t>& outBgra,
                            uint32_t& outW, uint32_t& outH) {
-  std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
-  if (!g_cdrNativeDoc) return false;
+  std::shared_ptr<QuickView::CdrCraftDocHolder> holder = docHolder;
+  if (!holder) {
+    std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
+    holder = g_cdrNativeDoc;
+  }
+  if (!holder || !holder->doc) return false;
+  std::lock_guard<std::mutex> docLock(holder->mutex);
   uint8_t* bgraPtr = nullptr;
   uint32_t w = 0, h = 0;
-  if (cdrcraft_render_region_bgra(g_cdrNativeDoc, pageIndex, u0, v0, u1, v1,
+  if (cdrcraft_render_region_bgra(holder->doc, pageIndex, u0, v0, u1, v1,
                                   targetW, targetH, &bgraPtr, &w, &h) != 0 ||
       !bgraPtr || w == 0 || h == 0) {
     return false;
@@ -13558,21 +13583,24 @@ static bool TryLoadCdrCraftDoc(
   memcpy(heap, bgraPtr, byteSize);
   cdrcraft_free_bytes(bgraPtr, byteSize);
 
+  std::shared_ptr<QuickView::CdrCraftDocHolder> docHolder;
   if (populateCache) {
+    docHolder = std::make_shared<QuickView::CdrCraftDocHolder>(doc);
+    doc = nullptr;
     ClearCdrPageCache();
     if (pageCount > 1) {
       auto &cache = GetCdrPageCache();
       cache.resize(pageCount);
       for (size_t i = 0; i < pageCount; ++i) {
         cache[i].isNativeRaster = true;
+        cache[i].nativeDoc = docHolder;
       }
       cache[0].nativeBgra.assign(heap, heap + byteSize);
       cache[0].nativeWidth = w;
       cache[0].nativeHeight = h;
     }
     std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
-    g_cdrNativeDoc = doc;
-    doc = nullptr;
+    g_cdrNativeDoc = docHolder;
   }
   if (doc) {
     cdrcraft_close_doc(doc);
@@ -13586,6 +13614,7 @@ static bool TryLoadCdrCraftDoc(
   if (populateCache) {
     outFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>();
     outFrame->svg->nativeCdrPageIndex = 0;
+    outFrame->svg->nativeCdrDoc = std::move(docHolder);
     outFrame->svg->viewBoxX = 0.0f;
     outFrame->svg->viewBoxY = 0.0f;
     outFrame->svg->viewBoxW = static_cast<float>(w);
@@ -18811,6 +18840,7 @@ void AsyncRasterizer::WorkerMain() noexcept {
         const bool viewportMode = req.viewW > 0.0 && req.viewH > 0.0 &&
                                   req.targetW > 0 && req.targetH > 0;
         if (viewportMode && req.svgSrc && req.svgSrc->nativeCdrPageIndex >= 0 &&
+            req.svgSrc->nativeCdrDoc &&
             req.svgSrc->viewBoxW > 0.0f && req.svgSrc->viewBoxH > 0.0f) {
             const double u0 = req.viewX / (double)req.svgSrc->viewBoxW;
             const double v0 = req.viewY / (double)req.svgSrc->viewBoxH;
@@ -18818,7 +18848,8 @@ void AsyncRasterizer::WorkerMain() noexcept {
             const double v1 = (req.viewY + req.viewH) / (double)req.svgSrc->viewBoxH;
             std::vector<uint8_t> bgra;
             uint32_t rW = 0, rH = 0;
-            if (RenderNativeCdrRegion(static_cast<uint32_t>(req.svgSrc->nativeCdrPageIndex),
+            if (RenderNativeCdrRegion(req.svgSrc->nativeCdrDoc,
+                                      static_cast<uint32_t>(req.svgSrc->nativeCdrPageIndex),
                                       u0, v0, u1, v1,
                                       static_cast<uint32_t>(req.targetW),
                                       static_cast<uint32_t>(req.targetH),

@@ -16047,7 +16047,8 @@ void HandleCdrPageStep(HWND hwnd, uint32_t targetPage) {
     if (pageData.isNativeRaster) {
         if (pageData.nativeBgra.empty() || pageData.nativeWidth == 0 || pageData.nativeHeight == 0) {
             if (!RenderNativeCdrPage(targetPage, 2048, pageData.nativeBgra,
-                                     pageData.nativeWidth, pageData.nativeHeight)) {
+                                     pageData.nativeWidth, pageData.nativeHeight,
+                                     pageData.nativeDoc)) {
                 g_osd.Show(hwnd, L"CDR 页面渲染失败", true);
                 return;
             }
@@ -16071,6 +16072,7 @@ void HandleCdrPageStep(HWND hwnd, uint32_t targetPage) {
         pane.resource.svgH = (float)pageData.nativeHeight;
         pane.resource.mupdfSrc = std::make_shared<QuickView::RawImageFrame::SvgData>();
         pane.resource.mupdfSrc->nativeCdrPageIndex = (int)targetPage;
+        pane.resource.mupdfSrc->nativeCdrDoc = pageData.nativeDoc;
         pane.resource.mupdfSrc->viewBoxW = (float)pageData.nativeWidth;
         pane.resource.mupdfSrc->viewBoxH = (float)pageData.nativeHeight;
         pane.resource.mupdfSrc->contentBoxW = (double)pageData.nativeWidth;

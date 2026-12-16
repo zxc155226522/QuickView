@@ -19,6 +19,8 @@
 
 namespace QuickView {
 
+struct CdrCraftDocHolder;
+
 // ============================================================================
 // Lightweight Callbacks (Zero-Exceptions, C-Style Context Passing)
 // ============================================================================
@@ -384,6 +386,7 @@ struct RawImageFrame {
         // 写入后不变，按发布标志快照拷贝即可）。
         SvgData(const SvgData& o)
             : xmlData(o.xmlData), nativeCdrPageIndex(o.nativeCdrPageIndex),
+              nativeCdrDoc(o.nativeCdrDoc),
               viewBoxX(o.viewBoxX), viewBoxW(o.viewBoxW),
               viewBoxY(o.viewBoxY), viewBoxH(o.viewBoxH),
               contentBoxState(o.contentBoxState.load(std::memory_order_acquire)),
@@ -393,6 +396,7 @@ struct RawImageFrame {
 
         std::vector<uint8_t> xmlData;  // Sanitized SVG Source
         int nativeCdrPageIndex = -1;   // >= 0 when backed by CDRcraft native doc
+        std::shared_ptr<CdrCraftDocHolder> nativeCdrDoc;  // Per-frame doc handle (avoids global overwrite)
         float viewBoxX = 0;            // SVG viewBox origin X (may be < 0 after
                                        // off-page canvas expansion!)
         float viewBoxW = 0;            // SVG Intrinsic Width

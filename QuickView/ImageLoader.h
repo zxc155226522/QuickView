@@ -792,6 +792,7 @@ struct CdrPageData {
   std::vector<uint8_t> nativeBgra;   // Cached BGRA8888 pixels for this page
   uint32_t nativeWidth = 0;
   uint32_t nativeHeight = 0;
+  std::shared_ptr<QuickView::CdrCraftDocHolder> nativeDoc;
 };
 
 // Access the global CDR page cache (populated by LoadCDR, consumed by main.cpp)
@@ -800,8 +801,10 @@ void ClearCdrPageCache();
 // [CDRcraft] On-demand native BGRA rasterization for cached multi-page CDR documents.
 bool RenderNativeCdrPage(uint32_t pageIndex, uint32_t maxLongPx,
                          std::vector<uint8_t>& outBgra,
-                         uint32_t& outW, uint32_t& outH);
-bool RenderNativeCdrRegion(uint32_t pageIndex,
+                         uint32_t& outW, uint32_t& outH,
+                         const std::shared_ptr<QuickView::CdrCraftDocHolder>& docHolder = nullptr);
+bool RenderNativeCdrRegion(const std::shared_ptr<QuickView::CdrCraftDocHolder>& docHolder,
+                           uint32_t pageIndex,
                            double u0, double v0, double u1, double v1,
                            uint32_t targetW, uint32_t targetH,
                            std::vector<uint8_t>& outBgra,
