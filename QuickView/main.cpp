@@ -13871,6 +13871,14 @@ void ProcessEngineEvents(HWND hwnd) {
             g_isLoading = false;
             g_thumbMgr.SetSuspended(false); // [防冲突] 加载结束，恢复缩略图生成
             ResetLoadProgress(); // [加载环] 隐藏转圈环
+            KillTimer(hwnd, 995); // 停止加载心跳定时器
+            pane.valid = false; // 清除占位骨架状态
+            const wchar_t* errMsg = (evt.hr == HRESULT_FROM_WIN32(ERROR_EMPTY))
+                ? AppStrings::OSD_FileEmpty
+                : AppStrings::OSD_LoadFailed;
+            if (errMsg) {
+                g_osd.Show(hwnd, errMsg, true, false, D2D1::ColorF(D2D1::ColorF::Red), OSDPosition::Bottom, 4000);
+            }
             needsRepaint = true;
             break;
         }

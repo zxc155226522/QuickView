@@ -11,6 +11,8 @@ namespace AppStrings {
 // ----------------------------------------------------------------
 const wchar_t *CurrentLocale = L"en-us";
 const wchar_t *OSD_NoImage = nullptr;
+const wchar_t *OSD_FileEmpty = nullptr;
+const wchar_t *OSD_LoadFailed = nullptr;
 const wchar_t *OSD_Lossless = nullptr;
 const wchar_t *OSD_ReencodedLossless = nullptr;
 const wchar_t *OSD_EdgeAdapted = nullptr;
@@ -582,6 +584,8 @@ const wchar_t *Settings_Text_License = L"Licensed under GNU GPL v3.0";
 // ----------------------------------------------------------------
 struct LanguageTable {
     const wchar_t *OSD_NoImage;
+    const wchar_t *OSD_FileEmpty;
+    const wchar_t *OSD_LoadFailed;
     const wchar_t *OSD_Lossless;
     const wchar_t *OSD_ReencodedLossless;
     const wchar_t *OSD_EdgeAdapted;
@@ -1140,6 +1144,8 @@ struct LanguageTable {
 // ----------------------------------------------------------------
 static const LanguageTable Table_EN = {
     L"No image loaded", // OSD_NoImage
+    L"File is empty (0 bytes) and cannot be loaded", // OSD_FileEmpty
+    L"Failed to load image; file may be corrupted", // OSD_LoadFailed
     L"Lossless", // OSD_Lossless
     L"Re-encoded (Lossless)", // OSD_ReencodedLossless
     L"Cropped", // OSD_EdgeAdapted
@@ -1698,6 +1704,8 @@ L"Enable Debug HUD (F12)", // Settings_Label_DebugHUD
 // ----------------------------------------------------------------
 static const LanguageTable Table_CN = {
     L"没有加载图片", // OSD_NoImage
+    L"文件为空 (0 字节)，无法加载", // OSD_FileEmpty
+    L"图像加载失败，文件可能已损坏", // OSD_LoadFailed
     L"无损", // OSD_Lossless
     L"重编码 (无损)", // OSD_ReencodedLossless
     L"边缘优化", // OSD_EdgeAdapted
@@ -2256,6 +2264,8 @@ L"启用调试 HUD (F12)", // Settings_Label_DebugHUD
 // ----------------------------------------------------------------
 static const LanguageTable Table_TW = {
     L"沒有載入圖片", // OSD_NoImage
+    L"檔案為空 (0 位元組)，無法載入", // OSD_FileEmpty
+    L"圖片載入失敗，檔案可能已損毀", // OSD_LoadFailed
     L"無損", // OSD_Lossless
     L"重新編碼 (無損)", // OSD_ReencodedLossless
     L"剪裁", // OSD_EdgeAdapted
@@ -2814,6 +2824,8 @@ L"啟用偵錯 HUD (F12)", // Settings_Label_DebugHUD
 // ----------------------------------------------------------------
 static const LanguageTable Table_JA = {
     L"画像が読み込まれていません", // OSD_NoImage
+    L"ファイルが空 (0 バイト) のため読み込めません", // OSD_FileEmpty
+    L"画像の読み込みに失敗しました。ファイルが破損している可能性があります", // OSD_LoadFailed
     L"ロスレス", // OSD_Lossless
     L"再エンコード (ロスレス)", // OSD_ReencodedLossless
     L"クロップ済み", // OSD_EdgeAdapted
@@ -3372,6 +3384,8 @@ L"デバッグ HUD を有効化 (F12)", // Settings_Label_DebugHUD
 // ----------------------------------------------------------------
 static const LanguageTable Table_RU = {
     L"Изображение не загружено", // OSD_NoImage
+    L"Файл пуст (0 байт) и не может быть загружен", // OSD_FileEmpty
+    L"Не удалось загрузить изображение; возможно, файл повреждён", // OSD_LoadFailed
     L"Без потерь", // OSD_Lossless
     L"Перекодировано (без потерь)", // OSD_ReencodedLossless
     L"Оптимизация краёв", // OSD_EdgeAdapted
@@ -3930,6 +3944,8 @@ L"Включить отладочный HUD (F12)", // Settings_Label_DebugHUD
 // ----------------------------------------------------------------
 static const LanguageTable Table_DE = {
     L"Kein Bild geladen", // OSD_NoImage
+    L"Datei ist leer (0 Bytes) und kann nicht geladen werden", // OSD_FileEmpty
+    L"Bild konnte nicht geladen werden; Datei ist möglicherweise beschädigt", // OSD_LoadFailed
     L"Verlustfrei", // OSD_Lossless
     L"Neu kodiert (verlustfrei)", // OSD_ReencodedLossless
     L"Kantenoptimiert", // OSD_EdgeAdapted
@@ -4488,6 +4504,8 @@ L"Debug-HUD aktivieren (F12)", // Settings_Label_DebugHUD
 // ----------------------------------------------------------------
 static const LanguageTable Table_ES = {
     L"No hay imagen cargada", // OSD_NoImage
+    L"El archivo está vacío (0 bytes) y no se puede cargar", // OSD_FileEmpty
+    L"Error al cargar la imagen; el archivo puede estar dañado", // OSD_LoadFailed
     L"Sin pérdida", // OSD_Lossless
     L"Recodificado (sin pérdida)", // OSD_ReencodedLossless
     L"Bordes optimizados", // OSD_EdgeAdapted
@@ -5046,6 +5064,8 @@ L"Habilitar HUD de depuración (F12)", // Settings_Label_DebugHUD
 // ----------------------------------------------------------------
 static const LanguageTable Table_FR = {
     L"No image loaded", // OSD_NoImage
+    L"File is empty (0 bytes) and cannot be loaded", // OSD_FileEmpty
+    L"Failed to load image; file may be corrupted", // OSD_LoadFailed
     L"Lossless", // OSD_Lossless
     L"Re-encoded (Lossless)", // OSD_ReencodedLossless
     L"Cropped", // OSD_EdgeAdapted
@@ -5604,6 +5624,8 @@ L"Activer le HUD de débogage (F12)", // Settings_Label_DebugHUD
 // ----------------------------------------------------------------
 void Apply(const LanguageTable& t) {
   OSD_NoImage = t.OSD_NoImage;
+  OSD_FileEmpty = t.OSD_FileEmpty;
+  OSD_LoadFailed = t.OSD_LoadFailed;
   OSD_Lossless = t.OSD_Lossless;
   OSD_ReencodedLossless = t.OSD_ReencodedLossless;
   OSD_EdgeAdapted = t.OSD_EdgeAdapted;

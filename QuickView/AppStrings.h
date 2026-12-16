@@ -28,6 +28,8 @@ namespace AppStrings {
 
     // OSD Messages
     extern const wchar_t* OSD_NoImage;
+    extern const wchar_t* OSD_FileEmpty;
+    extern const wchar_t* OSD_LoadFailed;
     extern const wchar_t* OSD_Lossless;
     extern const wchar_t* OSD_ReencodedLossless;
     extern const wchar_t* OSD_EdgeAdapted;

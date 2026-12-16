@@ -200,6 +200,24 @@ void ImageEngine::RequestFullDecode(const std::wstring& path, ImageID imageId, P
 
 // [Phase 2] Dispatcher Implementation
 void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, uintmax_t fileSize, PaneSlot targetSlot, uint64_t generationId) {
+    // 0. Fast-fail on 0-byte empty files before header probing / HeavyLane dispatch
+    if (fileSize == 0) {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) &&
+            !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 0) {
+            EngineEvent e;
+            e.type = EventType::LoadError;
+            e.filePath = path;
+            e.imageId = imageId;
+            e.targetSlot = targetSlot;
+            e.generationId = generationId;
+            e.hr = HRESULT_FROM_WIN32(ERROR_EMPTY);
+            QueueEvent(std::move(e));
+            return;
+        }
+    }
+
     // 1. Peek Header
     CImageLoader::ImageHeaderInfo info = m_loader->PeekHeader(path.c_str());
 
