@@ -7852,8 +7852,16 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd, UINT message, WPARAM wParam, LPA
                 QV_JXG_LOG("[JXG-DBG] result status=0x%08lX %ux%u view=(%.0f,%.0f %.0fx%.0f)\n",
                         (unsigned long)result.status, result.width, result.height,
                         result.viewX, result.viewY, result.viewW, result.viewH);
-                g_isImageDirty = true;
-                ::InvalidateRect(hwnd, nullptr, FALSE);
+                // Force DComp surface rebuild regardless of whether the new
+                // viewport crop is smaller or larger than the previous surface.
+                RenderImageToDComp(hwnd, res, true);
+                if (g_compEngine && g_compEngine->IsInitialized()) {
+                    RECT rcUpd{}; GetClientRect(hwnd, &rcUpd);
+                    SyncDCompState(hwnd, (float)rcUpd.right, (float)rcUpd.bottom, false);
+                    g_compEngine->Commit();
+                }
+                g_isImageDirty = false;
+                RequestRepaint(PaintLayer::Image | PaintLayer::Dynamic);
             }
             // Drain: loop to consume any additional results (rare, but possible
             // if multiple zooms completed before the main thread processed them).
