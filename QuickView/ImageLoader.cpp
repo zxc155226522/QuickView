@@ -5194,10 +5194,22 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
   std::unique_ptr<QuickView::MappedFile> mapping;
 
   std::wstring pathStr(filePath);
+  std::wstring pathLower = filePath;
+  std::transform(pathLower.begin(), pathLower.end(), pathLower.begin(),
+                 ::towlower);
 
-  // [Opt] 优先读取系统 Shell 缓存缩略图（INCACHEONLY）。
-  // 资源管理器已生成的缓存可直接复用，毫秒级返回。
-  {
+  // [Opt] 快格式（JPEG 1/8 DCT 降采样、RAW/DWG/CDR 内嵌预览）本地直解仅需 1~3ms，
+  // 跳过 Shell INCACHEONLY 的两次 COM/IPC 查找开销，仅对慢格式优先复用系统缓存。
+  const bool skipShellCache =
+      (headerInfo.format == L"JPEG" || headerInfo.format == L"RAW" ||
+       headerInfo.format == L"DWG" || headerInfo.format == L"CDR" ||
+       headerInfo.format == L"CMX" ||
+       pathLower.ends_with(L".jpg") || pathLower.ends_with(L".jpeg") ||
+       pathLower.ends_with(L".jpe") || pathLower.ends_with(L".jfif") ||
+       pathLower.ends_with(L".dwg") || pathLower.ends_with(L".cdr") ||
+       pathLower.ends_with(L".cmx"));
+
+  if (!skipShellCache) {
     HRESULT shellHr = LoadShellThumbnail(filePath, targetSize, pData,
                                          /*cacheOnly=*/true);
     if (SUCCEEDED(shellHr) && pData->isValid) {
@@ -5224,10 +5236,6 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
     else
       format = DetectFormatFromContent(filePath);
   }
-
-  std::wstring pathLower = filePath;
-  std::transform(pathLower.begin(), pathLower.end(), pathLower.begin(),
-                 ::towlower);
 
   auto tryEmbeddedPreview = [&](const wchar_t *loaderName,
                                 auto extractor,

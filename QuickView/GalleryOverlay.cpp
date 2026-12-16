@@ -712,7 +712,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
     
     // [v6.0.7] Per-frame queue throttle: limit new QueueRequest calls to avoid
     // lock contention storms while scrolling through thousands of uncached files.
-    int frameQueueBudget = 8;
+    int frameQueueBudget = 32;
 
     // [v6.0.8] Pre-compute extension badges for visible range to avoid per-item
     // per-frame string operations (rfind + substr + towupper + BadgeColorFor).
@@ -914,6 +914,25 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
     // Phase 3: Draw the hovered (enlarged) item on TOP of everything to guarantee it overlaps adjacent items without cutoff
     if (m_hoverIndex >= 0 && m_hoverIndex < (int)count) {
         drawItem(m_hoverIndex);
+    }
+
+    // Prefetch adjacent items just outside the visible viewport when budget remains
+    if (!m_isZooming && frameQueueBudget > 0 && m_pThumbMgr) {
+        constexpr int kPrefetchCount = 8;
+        for (int offset = 1; offset <= kPrefetchCount && frameQueueBudget > 0; ++offset) {
+            const int afterIdx = visEnd + offset;
+            if (afterIdx < static_cast<int>(count)) {
+                m_pThumbMgr->QueueRequest(m_pNav->GetImageID(afterIdx), m_pNav->GetFile(afterIdx).c_str(),
+                                          std::abs(afterIdx - centerIdx) + 100);
+                --frameQueueBudget;
+            }
+            const int beforeIdx = visStart - offset;
+            if (beforeIdx >= 0 && frameQueueBudget > 0) {
+                m_pThumbMgr->QueueRequest(m_pNav->GetImageID(beforeIdx), m_pNav->GetFile(beforeIdx).c_str(),
+                                          std::abs(beforeIdx - centerIdx) + 100);
+                --frameQueueBudget;
+            }
+        }
     }
     
     pDC->PopAxisAlignedClip(); // Pop thumbsClip

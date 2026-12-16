@@ -17,8 +17,17 @@ void ThumbnailManager::Initialize(HWND hwnd, CImageLoader* pLoader) {
     m_hwnd = hwnd;
     m_pLoader = pLoader;
     m_running = true;
-    m_workerThreadFast = std::thread(&ThumbnailManager::WorkerLoopFast, this);
-    m_workerThreadSlow = std::thread(&ThumbnailManager::WorkerLoopSlow, this);
+    const unsigned int hw = std::thread::hardware_concurrency();
+    const int fastCount = std::clamp(static_cast<int>(hw > 0 ? hw / 2 : 2), 2, 4);
+    constexpr int slowCount = 2;
+    m_fastWorkers.reserve(fastCount);
+    for (int i = 0; i < fastCount; ++i) {
+        m_fastWorkers.emplace_back(&ThumbnailManager::WorkerLoop, this, true);
+    }
+    m_slowWorkers.reserve(slowCount);
+    for (int i = 0; i < slowCount; ++i) {
+        m_slowWorkers.emplace_back(&ThumbnailManager::WorkerLoop, this, false);
+    }
 }
 
 void ThumbnailManager::Shutdown() {
@@ -26,8 +35,14 @@ void ThumbnailManager::Shutdown() {
     m_suspendCv.notify_all();
     m_cvFast.notify_all();
     m_cvSlow.notify_all();
-    if (m_workerThreadFast.joinable()) m_workerThreadFast.join();
-    if (m_workerThreadSlow.joinable()) m_workerThreadSlow.join();
+    for (auto& t : m_fastWorkers) {
+        if (t.joinable()) t.join();
+    }
+    m_fastWorkers.clear();
+    for (auto& t : m_slowWorkers) {
+        if (t.joinable()) t.join();
+    }
+    m_slowWorkers.clear();
     ClearCache();
 }
 
@@ -164,10 +179,29 @@ void ThumbnailManager::SetSuspended(bool suspended) {
     }
 }
 
-void ThumbnailManager::WorkerLoopFast() {
+void ThumbnailManager::WorkerLoop(bool isFastLane) {
     // Thumbnail extraction (especially via WIC/Shell) relies on COM components
     HRESULT coInitHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    
+
+    // Per-thread CImageLoader instance to allow lock-free parallel decoding across workers
+    CImageLoader localLoader;
+    localLoader.m_bPopulateCdrCache = false;
+    bool localReady = false;
+    {
+        IWICImagingFactory* wf = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                       CLSCTX_INPROC_SERVER, IID_IWICImagingFactory,
+                                       reinterpret_cast<void**>(&wf)))) {
+            localLoader.Initialize(wf);
+            wf->Release();
+            localReady = true;
+        }
+    }
+    CImageLoader* activeLoader = localReady ? &localLoader : m_pLoader;
+
+    auto& queue = isFastLane ? m_fastQueue : m_slowQueue;
+    auto& cv = isFastLane ? m_cvFast : m_cvSlow;
+
     while (m_running) {
         // [防冲突] 主图解码期间挂起，不取新任务（已在解码的任务让它自然完成）
         {
@@ -178,17 +212,16 @@ void ThumbnailManager::WorkerLoopFast() {
         Task task;
         {
             std::unique_lock<std::mutex> lock(m_queueMutex);
-            m_cvFast.wait(lock, [this] {
-                return !m_running || (!m_suspended.load() && !m_fastQueue.empty());
+            cv.wait(lock, [this, &queue] {
+                return !m_running || (!m_suspended.load() && !queue.empty());
             });
             if (!m_running) break;
-            if (m_fastQueue.empty()) continue;
+            if (queue.empty()) continue;
 
-            task = m_fastQueue.top();
-            m_fastQueue.pop();
-            
+            task = queue.top();
+            queue.pop();
         }
-        
+
         // [Fix] Check if task is still valid for current view state
         if (task.generation != m_currentGeneration) {
             std::lock_guard<std::mutex> lock(m_queueMutex);
@@ -196,25 +229,26 @@ void ThumbnailManager::WorkerLoopFast() {
             continue;
         }
 
-        int targetSize = 300; 
         CImageLoader::ThumbData data;
         const bool wantTrans = QuickView::WantsTransparentBackground(task.path);
         const double dbgThumbT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
-        HRESULT hr = m_pLoader->LoadThumbnail(task.path.c_str(), targetSize, &data, true, wantTrans);
+        HRESULT hr = activeLoader
+            ? activeLoader->LoadThumbnail(task.path.c_str(), kThumbTargetSize, &data, true, wantTrans)
+            : E_FAIL;
         if (QvNavDiag::On()) {
             const double dbgThumbMs = QvNavDiag::Ms() - dbgThumbT0;
             if (dbgThumbMs >= 200.0) {
                 QvNavDiag::LogW(L"THUMB %.1fms lane=%hs hr=0x%08X valid=%d %ls",
-                                dbgThumbMs, task.isFastLane ? "fast" : "slow",
+                                dbgThumbMs, isFastLane ? "fast" : "slow",
                                 (unsigned)hr, data.isValid ? 1 : 0, task.path.c_str());
             }
         }
         if (FAILED(hr) || !data.isValid) {
-            data.isValid = true; 
+            data.isValid = true;
             data.isFailed = true;
             data.width = 1; data.height = 1; data.stride = 4;
-            data.pixels = { 0x80, 0x80, 0x80, 0xFF }; 
-            data.loaderName = L"Failure Placeholder";
+            data.pixels = { 0x80, 0x80, 0x80, 0xFF };
+            data.loaderName = isFastLane ? L"Failure Placeholder" : L"Failure Placeholder (Archive)";
         }
         if (data.isValid) {
             // Re-check generation after potentially long extraction
@@ -237,86 +271,7 @@ void ThumbnailManager::WorkerLoopFast() {
             m_pendingTasks.erase(task.imageId);
         }
     }
-    
-    if (SUCCEEDED(coInitHr)) {
-        CoUninitialize();
-    }
-}
 
-void ThumbnailManager::WorkerLoopSlow() {
-    // Thumbnail extraction (especially via WIC/Shell) relies on COM components
-    HRESULT coInitHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    
-    while (m_running) {
-        // [防冲突] 主图解码期间挂起，不取新任务（已在解码的任务让它自然完成）
-        {
-            std::unique_lock<std::mutex> slock(m_suspendMutex);
-            m_suspendCv.wait(slock, [this] { return !m_suspended.load() || !m_running; });
-            if (!m_running.load()) break;
-        }
-        Task task;
-        {
-            std::unique_lock<std::mutex> lock(m_queueMutex);
-            m_cvSlow.wait(lock, [this] {
-                return !m_running || (!m_suspended.load() && !m_slowQueue.empty());
-            });
-            if (!m_running) break;
-            if (m_slowQueue.empty()) continue;
-
-            task = m_slowQueue.top();
-            m_slowQueue.pop();
-            
-        }
-        
-        // [Fix] Check if task is still valid for current view state
-        if (task.generation != m_currentGeneration) {
-            std::lock_guard<std::mutex> lock(m_queueMutex);
-            m_pendingTasks.erase(task.imageId);
-            continue;
-        }
-
-        int targetSize = 300; 
-        CImageLoader::ThumbData data;
-        const bool wantTrans = QuickView::WantsTransparentBackground(task.path);
-        const double dbgThumbT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
-        HRESULT hr = m_pLoader->LoadThumbnail(task.path.c_str(), targetSize, &data, true, wantTrans);
-        if (QvNavDiag::On()) {
-            const double dbgThumbMs = QvNavDiag::Ms() - dbgThumbT0;
-            if (dbgThumbMs >= 200.0) {
-                QvNavDiag::LogW(L"THUMB %.1fms lane=%hs hr=0x%08X valid=%d %ls",
-                                dbgThumbMs, task.isFastLane ? "fast" : "slow",
-                                (unsigned)hr, data.isValid ? 1 : 0, task.path.c_str());
-            }
-        }
-        if (FAILED(hr) || !data.isValid) {
-            data.isValid = true; 
-            data.isFailed = true;
-            data.width = 1; data.height = 1; data.stride = 4;
-            data.pixels = { 0x80, 0x80, 0x80, 0xFF }; 
-            data.loaderName = L"Failure Placeholder (Archive)";
-        }
-        if (data.isValid) {
-            // Re-check generation after potentially long extraction
-            if (task.generation == m_currentGeneration) {
-                {
-                    std::lock_guard<std::mutex> lock(m_cacheMutex);
-                    size_t size = data.pixels.size();
-                    if (data.adaptiveBgColor != 0) {
-                        m_adaptiveBgColors[task.imageId] = data.adaptiveBgColor;
-                    }
-                    m_transparencyFlags[task.imageId] = data.hasTransparency;
-                    m_l1Cache[task.imageId] = std::move(data);
-                    AddToLRU(task.imageId, size);
-                }
-                PostMessage(m_hwnd, WM_THUMB_KEY_READY, (WPARAM)task.imageId, 0);
-            }
-        }
-        {
-            std::lock_guard<std::mutex> lock(m_queueMutex);
-            m_pendingTasks.erase(task.imageId);
-        }
-    }
-    
     if (SUCCEEDED(coInitHr)) {
         CoUninitialize();
     }

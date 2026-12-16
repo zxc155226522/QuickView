@@ -109,8 +109,8 @@ private:
         }
     };
 
-    std::thread m_workerThreadFast;
-    std::thread m_workerThreadSlow;
+    std::vector<std::thread> m_fastWorkers;
+    std::vector<std::thread> m_slowWorkers;
     
     std::mutex m_queueMutex; // Protects BOTH queues and pending map
     std::condition_variable m_cvFast;
@@ -128,13 +128,13 @@ private:
     std::mutex m_suspendMutex;
     std::condition_variable m_suspendCv;
 
-    void WorkerLoopFast();
-    void WorkerLoopSlow();
+    void WorkerLoop(bool isFastLane);
     
     void EvictLRU();
     void AddToLRU(size_t imageId, size_t size);
     void TouchLRU(size_t imageId);
 
+    static constexpr int kThumbTargetSize = 256;
     const size_t MAX_CACHE_SIZE = 512 * 1024 * 1024; // [v6.0.6] Increased to 512MB for 4K/8K assets
     const size_t MAX_CACHE_COUNT = 2000;
 };

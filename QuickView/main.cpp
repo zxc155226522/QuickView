@@ -7232,7 +7232,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
 
 // [Split Panels] Initialize both thumbnail panels
 g_pdfThumbPanel.InitializeEx(hwnd, g_docRenderCtrl.get());
-g_imageThumbPanel.InitializeEx(hwnd);
+g_imageThumbPanel.InitializeEx(hwnd, &g_thumbMgr);
 g_pdfThumbPanel.SetUserSize(g_config.PdfThumbPanelWidth, g_config.PdfThumbPanelHeightBottom);
 g_imageThumbPanel.SetUserSize(g_config.ImageThumbPanelWidth, g_config.ImageThumbPanelHeightBottom);
 
@@ -8165,6 +8165,9 @@ if (wParam == 997) {
     KillTimer(hwnd, 997);
     if (g_gallery.IsVisible()) {
         RequestRepaint(PaintLayer::Gallery);
+    }
+    if (g_imageThumbPanel.IsVisible()) {
+        RequestRepaint(PaintLayer::Static);
     }
 }
 
@@ -9715,18 +9718,8 @@ RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);  // OSD and Border ind
         // single thumbnail ready message, set a short timer (8ms) that coalesces
         // multiple ready notifications into one repaint. This prevents repaint
         // storms when the worker threads rapidly finish dozens of thumbnails.
-        if (g_gallery.IsVisible()) {
+        if (g_gallery.IsVisible() || g_imageThumbPanel.IsVisible()) {
             SetTimer(hwnd, 997, 8, nullptr);  // 997 = thumbnail batch repaint timer
-        }
-        return 0;
-
-    case WM_IMAGE_THUMB_READY:
-        // [Image Panel] Batch repaint: instead of repainting for every single
-        // thumbnail ready message, coalesce them via a short 8ms timer (same
-        // pattern as WM_THUMB_KEY_READY above) to avoid repaint storms when
-        // the 4 worker threads rapidly finish many thumbnails.
-        if (g_imageThumbPanel.IsVisible()) {
-            SetTimer(hwnd, IDT_IMG_THUMB_BATCH, 8, nullptr);
         }
         return 0;
 
@@ -13689,7 +13682,6 @@ void ProcessEngineEvents(HWND hwnd) {
                 // Cleanup
                 g_isLoading = false;
                 g_thumbMgr.SetSuspended(false); // [防冲突] 加载结束，恢复缩略图生成
-                g_imageThumbPanel.SetSuspended(false); // [防冲突] 恢复文件夹缩略图 worker
                 ResetLoadProgress(); // [加载环] 隐藏转圈环
 
                 // [Fix] Titan 图像可以仅靠 DComp 提交完整上屏(底图渲染/窗口同步都不经过
@@ -13873,7 +13865,6 @@ if (g_imageThumbPanel.IsVisible()) {
             if (evt.imageId != g_currentImageId.load()) break;
             g_isLoading = false;
             g_thumbMgr.SetSuspended(false); // [防冲突] 加载结束，恢复缩略图生成
-            g_imageThumbPanel.SetSuspended(false); // [防冲突] 恢复文件夹缩略图 worker
             ResetLoadProgress(); // [加载环] 隐藏转圈环
             needsRepaint = true;
             break;
@@ -14034,7 +14025,6 @@ if (g_imageThumbPanel.IsVisible()) {
         if (g_isLoading) {  // Was loading, now finished
             g_isLoading = false;
             g_thumbMgr.SetSuspended(false); // [防冲突] 加载结束，恢复缩略图生成
-            g_imageThumbPanel.SetSuspended(false); // [防冲突] 恢复文件夹缩略图 worker
             // Force cursor update immediately
             POINT pt;
             if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt)) {
@@ -14534,7 +14524,6 @@ void StartNavigation(HWND hwnd, std::wstring path, [[maybe_unused]] bool showOSD
     };
     g_isLoading = true; // [Fix] Start loading state machine
     g_thumbMgr.SetSuspended(true); // [防冲突] 加载期间暂停缩略图生成，把磁盘 I/O 让给主图解码
-    g_imageThumbPanel.SetSuspended(true); // [防冲突] 文件夹缩略图 worker 同样让路给主图解码
     SetTimer(hwnd, 995, 16, nullptr); // [Fix] ~60 FPS UI Heartbeat for progress bar (runs for ALL loads to avoid WM_PAINT starvation)
 
     // [PDF/AI/CDR] Reset paged document state for new file
@@ -14714,7 +14703,6 @@ static void CancelCurrentLoad(HWND hwnd) {
     if (g_imageEngine) g_imageEngine->CancelHeavy(); // 取消 HeavyLane 中的慢解码
     g_isLoading = false;
     g_thumbMgr.SetSuspended(false); // [防冲突] 加载取消，恢复缩略图生成
-    g_imageThumbPanel.SetSuspended(false); // [防冲突] 恢复文件夹缩略图 worker
     KillTimer(hwnd, 995);
     RequestRepaint(PaintLayer::All);
 }
