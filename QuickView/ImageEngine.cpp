@@ -267,14 +267,16 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
                               fmtUpper == L"TIFF" || fmtUpper == L"AVIF");
 
     // 2. Size triggers: Any side > 8192 OR Total pixels > 50MP
+    //    For multi-channel/CMYK TIFFs, file size >= 64MB also enables Titan on-demand tiling.
     bool sizeTrigger = (info.width > 8192 || info.height > 8192);
     size_t pixelCount = (size_t)info.width * info.height;
     bool pixelTrigger = (pixelCount > 50000000);
     bool unknownDims = (info.width <= 0 || info.height <= 0);
     uintmax_t observedFileSize = (info.fileSize > 0) ? info.fileSize : fileSize;
     bool fallbackFileTrigger = unknownDims && observedFileSize >= (32ull * 1024ull * 1024ull);
+    bool largeTiffTrigger = ((fmtUpper == L"TIF" || fmtUpper == L"TIFF") && observedFileSize >= (64ull * 1024ull * 1024ull));
 
-    bool enableTitan = (sizeTrigger || pixelTrigger || fallbackFileTrigger) && isSupportedFormat;
+    bool enableTitan = (sizeTrigger || pixelTrigger || fallbackFileTrigger || largeTiffTrigger) && isSupportedFormat;
     
 
     if (enableTitan) {

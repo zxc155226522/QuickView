@@ -25,10 +25,18 @@ namespace QuickView {
             m_size = (size_t)size.QuadPart;
 
             if (m_size > 0) {
-                // [Stability Optimization] For files under 128MB (99.9% of normal PNGs/JPEGs),
-                // we load them entirely into memory vector to prevent STATUS_IN_PAGE_ERROR (0xc0000006) 
+                bool isRemotePath = (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\');
+                if (!isRemotePath && path.size() >= 3 && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/')) {
+                    wchar_t root[4] = { path[0], L':', L'\\', L'\0' };
+                    isRemotePath = (GetDriveTypeW(root) == DRIVE_REMOTE);
+                }
+
+                // [Stability Optimization] For local files under 128MB (99.9% of normal PNGs/JPEGs),
+                // we load them entirely into memory vector to prevent STATUS_IN_PAGE_ERROR (0xc0000006)
                 // caused by asynchronous file locking/deletion by antivirus, DLP or compressor software.
-                if (m_size < 128 * 1024 * 1024) {
+                // For remote/SMB files >= 8MB, use file mapping directly so preview/ROI only faults needed pages.
+                const size_t readThreshold = isRemotePath ? (8ULL * 1024ULL * 1024ULL) : (128ULL * 1024ULL * 1024ULL);
+                if (m_size < readThreshold) {
                     m_buffer.resize(m_size);
                     DWORD bytesRead = 0;
                     if (ReadFile(m_hFile, m_buffer.data(), (DWORD)m_size, &bytesRead, nullptr) && bytesRead == m_size) {
@@ -39,7 +47,7 @@ namespace QuickView {
                         m_ptr = nullptr;
                     }
                 } else {
-                    // For massive files (>128MB), map them to preserve address space & RAM
+                    // For massive files or >=8MB network files, map them to preserve address space, RAM & SMB bandwidth
                     m_hMap = CreateFileMappingW(m_hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
                     if (m_hMap) {
                         m_ptr = static_cast<const uint8_t*>(MapViewOfFile(m_hMap, FILE_MAP_READ, 0, 0, 0));
