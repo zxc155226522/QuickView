@@ -9768,7 +9768,7 @@ RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);  // OSD and Border ind
                 // [异步目录扫描] 全量列表到达后同步缩略图栏：
                 // - 主图加载完成时列表仍是快速状态而跳过显示的，在此补显示
                 // - 面板已显示快速状态（仅当前文件）的，换入全量列表并重新居中
-                if (!g_pagedDoc.active && !g_imagePath.empty() &&
+                if ((!g_pagedDoc.active || g_pagedDoc.totalPages <= 1) && !g_imagePath.empty() &&
                     g_config.ImageThumbPanelSide != 2 && shouldRefreshPanel &&
                     nav.Count() >= 1 && idx >= 0 && (size_t)idx < nav.Count()) {
                     g_imageThumbPanel.SetPanelSide(g_config.ImageThumbPanelSide);
@@ -10478,7 +10478,7 @@ case ToolbarButtonID::ImageThumbPanelToggle: {
         g_imageThumbPanel.SetPanelSide(3);
         if (!g_imagePath.empty()) {
             auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
-            if (nav.Count() > 1) {
+            if (nav.Count() >= 1) {
                 g_imageThumbPanel.ShowImageThumbnails(&nav, nav.Index(), (uint32_t)nav.Count());
             }
         }
@@ -12721,7 +12721,7 @@ const std::wstring& contextPath = contextLeft ? GetPaneContext(PaneSlot::Left).p
                 g_imageThumbPanel.SetPanelSide(newSide);
                 if (!g_imagePath.empty()) {
                     auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
-                    if (nav.Count() > 1) {
+                    if (nav.Count() >= 1) {
                         g_imageThumbPanel.ShowImageThumbnails(&nav, nav.Index(), (uint32_t)nav.Count());
                     }
                 }
@@ -12759,7 +12759,7 @@ const std::wstring& contextPath = contextLeft ? GetPaneContext(PaneSlot::Left).p
                 g_imageThumbPanel.SetPanelSide(newSide);
                 if (!g_imagePath.empty()) {
                     auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
-                    if (nav.Count() > 1) {
+                    if (nav.Count() >= 1) {
                         g_imageThumbPanel.ShowImageThumbnails(&nav, nav.Index(), (uint32_t)nav.Count());
                     }
                 }
@@ -13765,11 +13765,12 @@ void ProcessEngineEvents(HWND hwnd) {
                         g_toolbar.UpdateLayout((float)rcPi.right, (float)rcPi.bottom);
                         SyncThumbPanelsWithToolbar(hwnd);
                         RequestRepaint(PaintLayer::Static);
-                    } else {
-                        // [Image Mode] Show folder image thumbnails if panel is not off
+                    }
+                    if (pages <= 1) {
+                        // [Image Mode] Show folder image thumbnails whenever enabled, regardless of file count
                         if (g_config.ImageThumbPanelSide != 2) {
                             auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
-                            if (nav.Count() > 1) {
+                            if (nav.Count() >= 1) {
                                 g_imageThumbPanel.SetPanelSide(g_config.ImageThumbPanelSide);
                                 g_imageThumbPanel.ShowImageThumbnails(&nav, nav.Index(), (uint32_t)nav.Count());
                                 RECT rcClient; GetClientRect(hwnd, &rcClient);
@@ -13784,18 +13785,18 @@ void ProcessEngineEvents(HWND hwnd) {
                 }
 
                 // [Image Mode] Update image position indicator after navigation
-                if (!isPreview && !g_pagedDoc.active && g_toolbar.IsImageMode()) {
+                if (!isPreview && (!g_pagedDoc.active || g_pagedDoc.totalPages <= 1)) {
                     auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
                     int idx = nav.Index();
-                    if (idx >= 0 && (size_t)idx < nav.Count()) {
+                    if (g_toolbar.IsImageMode() && idx >= 0 && (size_t)idx < nav.Count()) {
                         g_toolbar.SetPageIndicator((uint32_t)idx, (uint32_t)nav.Count());
                         RECT rcUpd; GetClientRect(hwnd, &rcUpd);
                         g_toolbar.UpdateLayout((float)rcUpd.right, (float)rcUpd.bottom);
                         RequestRepaint(PaintLayer::Static);
                     }
                     // [Thumbnail Panel] Update current image in panel
-if (g_imageThumbPanel.IsVisible()) {
-    g_imageThumbPanel.SetCurrentImageIndex(idx);
+                    if (g_imageThumbPanel.IsVisible() && idx >= 0) {
+                        g_imageThumbPanel.SetCurrentImageIndex(idx);
                     }
                 }
 

@@ -22,7 +22,7 @@ void ImageListThumbnailPanel::InitializeEx(HWND hwnd, ThumbnailManager* pThumbMg
 
 void ImageListThumbnailPanel::ShowImageThumbnails(FileNavigator* nav, int currentIndex, uint32_t totalFiles) {
     const double dbgFnT0 = QvNavDiag::On() ? QvNavDiag::Ms() : 0.0;
-    if (!nav || totalFiles <= 1) {
+    if (!nav || totalFiles == 0) {
         OnDocumentClosed();
         return;
     }
