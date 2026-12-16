@@ -440,52 +440,12 @@ bool GetDimensions(const uint8_t* data, size_t size, uint32_t* outWidth, uint32_
     return true;
 }
 
-// Prefetch only the memory pages needed for sampled rows to minimize SMB round-trips
-// and skip trailing PSD/layer metadata at the end of large prepress TIFF files.
-static void PrefetchSampledRows(const uint8_t* data, const TiffImageDesc& desc,
-                                uint64_t rowBytes, uint32_t rowsPerStrip,
-                                uint32_t cropY, uint32_t cropH,
-                                uint32_t outH, uint32_t step, uint32_t grid) {
-    using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
-    static PrefetchFn pPrefetch = reinterpret_cast<PrefetchFn>(
-        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory"));
-    if (!pPrefetch || outH == 0) return;
-
-    std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
-    ranges.reserve(static_cast<size_t>(outH) * grid);
-    const uint32_t maxY = cropY + cropH;
-    for (uint32_t oy = 0; oy < outH; ++oy) {
-        uint32_t syBase = cropY + oy * step;
-        for (uint32_t gy = 0; gy < grid; ++gy) {
-            uint32_t sy = syBase + (gy * step) / grid;
-            if (sy >= maxY) sy = maxY - 1;
-            uint32_t strip = sy / rowsPerStrip;
-            uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
-            const void* ptr = data + rowOff;
-            if (!ranges.empty()) {
-                auto& back = ranges.back();
-                const uintptr_t prevEnd = reinterpret_cast<uintptr_t>(back.VirtualAddress) + back.NumberOfBytes;
-                const uintptr_t curStart = reinterpret_cast<uintptr_t>(ptr);
-                // Merge adjacent or nearby rows within 64KB to issue large sequential SMB reads
-                if (curStart >= prevEnd && (curStart - prevEnd) <= 65536ULL) {
-                    back.NumberOfBytes = (curStart + rowBytes) - reinterpret_cast<uintptr_t>(back.VirtualAddress);
-                    continue;
-                }
-            }
-            ranges.push_back({ const_cast<void*>(ptr), static_cast<SIZE_T>(rowBytes) });
-        }
-    }
-    if (!ranges.empty()) {
-        pPrefetch(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
-    }
-}
-
 // Shared box-filtered row sampler for uncompressed 8-bit stripped TIFFs (RGB, Grayscale, CMYK+Alpha).
 static void BoxSampleUncompressedRow(
     const uint8_t* data, const TiffImageDesc& desc,
     uint64_t rowBytes, uint32_t rowsPerStrip,
     uint32_t cropX, uint32_t cropY, uint32_t cropW, uint32_t cropH,
-    uint32_t oy, uint32_t outW, uint32_t step, uint32_t grid,
+    uint32_t oy, uint32_t outW, uint32_t step, uint32_t gridX, uint32_t gridY,
     const CmykIccXform& cmykXform, bool cmykHasAlpha, uint8_t* dstRow) {
     const uint32_t samples = desc.samples;
     const uint32_t pixelStride = samples;
@@ -495,7 +455,7 @@ static void BoxSampleUncompressedRow(
     const uint32_t syBase = cropY + oy * step;
     if (syBase >= maxY) return;
 
-    const unsigned totalSamples = grid * grid;
+    const unsigned totalSamples = gridX * gridY;
     const CmykLut* lut = cmykXform.lut.get();
 
     for (uint32_t ox = 0; ox < outW; ++ox) {
@@ -503,15 +463,15 @@ static void BoxSampleUncompressedRow(
         if (sxBase >= maxX) break;
 
         unsigned sumB = 0, sumG = 0, sumR = 0, sumA = 0;
-        for (uint32_t gy = 0; gy < grid; ++gy) {
-            uint32_t sy = syBase + (gy * step) / grid;
+        for (uint32_t gy = 0; gy < gridY; ++gy) {
+            uint32_t sy = (gridY == 1) ? (syBase + step / 2) : (syBase + (gy * step) / gridY);
             if (sy >= maxY) sy = maxY - 1;
             uint32_t strip = sy / rowsPerStrip;
             uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
             const uint8_t* gridRow = data + rowOff;
 
-            for (uint32_t gx = 0; gx < grid; ++gx) {
-                uint32_t sx = sxBase + (gx * step) / grid;
+            for (uint32_t gx = 0; gx < gridX; ++gx) {
+                uint32_t sx = (gridX == 1) ? (sxBase + step / 2) : (sxBase + (gx * step) / gridX);
                 if (sx >= maxX) sx = maxX - 1;
                 const uint8_t* sp = gridRow + static_cast<size_t>(sx) * pixelStride;
 
@@ -569,12 +529,13 @@ static HRESULT LoadUncompressedRegionSampled(
     const uint64_t stripsCount = (desc.height + rowsPerStrip - 1) / rowsPerStrip;
     if (desc.offsets.size() < stripsCount) return E_FAIL;
 
-    const uint32_t grid = (step <= 2) ? 2u : 4u;
+    static constexpr uint32_t kGridX = 2;
+    static constexpr uint32_t kGridY = 2;
     const uint32_t maxY = static_cast<uint32_t>(cropY + cropH);
     for (uint32_t oy = 0; oy < outH; ++oy) {
         uint32_t syBase = static_cast<uint32_t>(cropY) + oy * step;
-        for (uint32_t gy = 0; gy < grid; ++gy) {
-            uint32_t sy = syBase + (gy * step) / grid;
+        for (uint32_t gy = 0; gy < kGridY; ++gy) {
+            uint32_t sy = syBase + (gy * step) / kGridY;
             if (sy >= maxY) sy = maxY - 1;
             uint32_t strip = sy / rowsPerStrip;
             uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
@@ -598,17 +559,13 @@ static HRESULT LoadUncompressedRegionSampled(
 
     const bool cmykHasAlpha = (desc.samples >= 5) && (desc.extraSamples == 1 || desc.extraSamples == 2);
 
-    PrefetchSampledRows(data, desc, rowBytes, rowsPerStrip,
-                        static_cast<uint32_t>(cropY), static_cast<uint32_t>(cropH),
-                        outH, step, grid);
-
     auto processRow = [&](uint32_t oy) {
         if (ctx.checkCancel && ctx.checkCancel()) return;
         uint8_t* dstRow = pixels + static_cast<size_t>(oy) * outStride;
         BoxSampleUncompressedRow(data, desc, rowBytes, rowsPerStrip,
                                  static_cast<uint32_t>(cropX), static_cast<uint32_t>(cropY),
                                  static_cast<uint32_t>(cropW), static_cast<uint32_t>(cropH),
-                                 oy, outW, step, grid, cmykXform, cmykHasAlpha, dstRow);
+                                 oy, outW, step, kGridX, kGridY, cmykXform, cmykHasAlpha, dstRow);
     };
 
     unsigned hw = std::thread::hardware_concurrency();
@@ -1374,12 +1331,13 @@ static HRESULT LoadUncompressedPreview(const uint8_t* data, size_t size,
     if (desc.offsets.size() < stripsCount) return E_FAIL;
 
     // Validate every sampled row's source offset BEFORE allocating.
-    const uint32_t kGrid = (step <= 2) ? 2u : 4u;
+    const uint32_t kGridX = (desc.photometric == 5) ? 2u : 4u;
+    const uint32_t kGridY = (desc.photometric == 5) ? 1u : 4u;
     for (uint32_t oy = 0; oy < outH; ++oy) {
         uint32_t syBase = oy * step;
         if (syBase >= h) break;
-        for (uint32_t gy = 0; gy < kGrid; ++gy) {
-            uint32_t sy = syBase + (gy * step) / kGrid;
+        for (uint32_t gy = 0; gy < kGridY; ++gy) {
+            uint32_t sy = (kGridY == 1) ? (syBase + step / 2) : (syBase + (gy * step) / kGridY);
             if (sy >= h) sy = h - 1;
             uint32_t strip = sy / rowsPerStrip;
             uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
@@ -1410,12 +1368,10 @@ static HRESULT LoadUncompressedPreview(const uint8_t* data, size_t size,
 
     const bool cmykHasAlpha = (desc.samples >= 5) && (desc.extraSamples == 1 || desc.extraSamples == 2);
 
-    PrefetchSampledRows(data, desc, rowBytes, rowsPerStrip, 0, h, outH, step, kGrid);
-
     auto processRow = [&](uint32_t oy) {
         uint8_t* dstRow = pixels + static_cast<size_t>(oy) * outStride;
         BoxSampleUncompressedRow(data, desc, rowBytes, rowsPerStrip,
-                                 0, 0, w, h, oy, outW, step, kGrid,
+                                 0, 0, w, h, oy, outW, step, kGridX, kGridY,
                                  cmykXform, cmykHasAlpha, dstRow);
     };
 
