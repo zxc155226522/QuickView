@@ -1,6 +1,7 @@
 #include "UserChoiceHash.h"
 
 #include <windows.h>
+#include <aclapi.h>
 #include <bcrypt.h>
 #include <ntstatus.h>
 #include <shellapi.h>
@@ -183,10 +184,11 @@ bool GetUserExperienceString(std::wstring& expOut) {
     return true;
 }
 
-// 当前时间按分钟取整后的 FILETIME，格式化 hi(8hex)+lo(8hex) 小写字符串
+// 当前 UTC 时间按分钟取整后的 FILETIME，格式化 hi(8hex)+lo(8hex) 小写字符串
+// （注册表键 LastWriteTime 为 UTC，系统校验 UserChoice 哈希同样按 UTC 分钟取整）
 bool GetHexDateTime(std::wstring& out) {
     SYSTEMTIME st;
-    GetLocalTime(&st);
+    GetSystemTime(&st);
     st.wSecond = 0;
     st.wMilliseconds = 0;
     FILETIME ft;
@@ -212,6 +214,23 @@ std::string Base64_8Bytes(const uint8_t in[8]) {
         out += (i + 2 < 8) ? kAlphabet[chunk & 0x3F] : '=';
     }
     return out;
+}
+
+// 删除受 DACL 保护（如 Edge/照片留下的 Deny SetValue）的 UserChoice 键
+bool DeleteUserChoiceKey(const std::wstring& ucKey) {
+    LSTATUS st = RegDeleteKeyW(HKEY_CURRENT_USER, ucKey.c_str());
+    if (st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND) return true;
+
+    HKEY hDac = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, ucKey.c_str(), 0, WRITE_DAC, &hDac) == ERROR_SUCCESS) {
+        SetSecurityInfo(hDac, SE_REGISTRY_KEY,
+                        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                        nullptr, nullptr, nullptr, nullptr);
+        RegCloseKey(hDac);
+    }
+    st = RegDeleteKeyW(HKEY_CURRENT_USER, ucKey.c_str());
+    if (st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND) return true;
+    return RegDeleteTreeW(HKEY_CURRENT_USER, ucKey.c_str()) == ERROR_SUCCESS;
 }
 
 } // namespace
@@ -242,16 +261,17 @@ bool ForceUserChoiceAssociation(const std::wstring& ext, const std::wstring& pro
     uint8_t hashBase[8] = {};
     if (!MixHash(bytes, md5, hashBase)) { return false; }
     const std::string hash = Base64_8Bytes(hashBase);
+    const std::wstring hashW(hash.begin(), hash.end());
 
-    // ---- 写注册表：删除旧键 → 重建（键时间戳与哈希时间须同一分钟）→ Hash/ProgId ----
+    // ---- 写注册表：删除旧键（含破除 Edge/照片的 Deny DACL）→ 重建 → Hash/ProgId ----
     const std::wstring ucKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\" + ext +
                                L"\\UserChoice";
-    RegDeleteTreeW(HKEY_CURRENT_USER, ucKey.c_str());
+    DeleteUserChoiceKey(ucKey);
 
     HKEY hKey = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, ucKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) !=
         ERROR_SUCCESS) { return false; }
-    RegSetValueExW(hKey, L"Hash", 0, REG_SZ, (const BYTE*)hash.c_str(), (DWORD)(hash.size() + 1) * sizeof(char));
+    RegSetValueExW(hKey, L"Hash", 0, REG_SZ, (const BYTE*)hashW.c_str(), (DWORD)(hashW.size() + 1) * sizeof(wchar_t));
     RegSetValueExW(hKey, L"ProgId", 0, REG_SZ, (const BYTE*)progId.c_str(), (DWORD)(progId.size() + 1) * sizeof(wchar_t));
     RegCloseKey(hKey);
 

@@ -4588,6 +4588,7 @@ void SaveConfig() {
     // Thumbnail server (Shell 缩略图常驻服务)
     WriteConfigInt(L"Thumbnail", L"ThumbnailThreads", (int)(g_config.ThumbnailThreads + 0.5f), iniPath.c_str());
     WriteConfigInt(L"Thumbnail", L"ThumbnailSmallFileThresholdMB", (int)(g_config.ThumbnailSmallFileThresholdMB + 0.5f), iniPath.c_str());
+    WriteConfigBool(L"Thumbnail", L"ThumbnailShowBadge", g_config.ThumbnailShowBadge, iniPath.c_str());
 
     // Loupe (activation key lives in the [Hotkeys] Loupe binding)
     WriteConfigBool(L"Controls", L"LoupeEnabled", g_config.LoupeEnabled, iniPath.c_str());
@@ -4650,6 +4651,7 @@ void SaveConfig() {
     WritePrivateProfileStringW(L"Registry", L"RegVer", g_config.LastRegisteredVersion.c_str(), iniPath.c_str());
     WritePrivateProfileStringW(L"Registry", L"RegPath", g_config.LastRegisteredPath.c_str(), iniPath.c_str());
     WritePrivateProfileStringW(L"Registry", L"FileAssocExts", g_config.FileAssocExts.c_str(), iniPath.c_str());
+    WriteConfigBool(L"Registry", L"AssocRefreshThumbnail", g_config.AssocRefreshThumbnail, iniPath.c_str());
 
     WritePrivateProfileStringW(L"General", L"NavLoopMode", nullptr, iniPath.c_str());
     WritePrivateProfileStringW(L"General", L"LoopNavigation", nullptr, iniPath.c_str());
@@ -4970,6 +4972,7 @@ g_config.AlwaysOnTop = GetPrivateProfileIntW(L"View", L"AlwaysOnTop", 0, iniPath
     // Thumbnail server (Shell 缩略图常驻服务)
     g_config.ThumbnailThreads = (float)std::clamp((int)GetPrivateProfileIntW(L"Thumbnail", L"ThumbnailThreads", 8, iniPath.c_str()), 1, 64);
     g_config.ThumbnailSmallFileThresholdMB = (float)std::clamp((int)GetPrivateProfileIntW(L"Thumbnail", L"ThumbnailSmallFileThresholdMB", 50, iniPath.c_str()), 1, 1024);
+    g_config.ThumbnailShowBadge = GetPrivateProfileIntW(L"Thumbnail", L"ThumbnailShowBadge", 1, iniPath.c_str()) != 0;
     GetPrivateProfileStringW(L"Controls", L"GalleryFilmstripHeight", L"-1.0", buf, 64, iniPath.c_str());
     {
         float loadedH = (float)_wtof(buf);
@@ -5101,6 +5104,7 @@ g_config.AlwaysOnTop = GetPrivateProfileIntW(L"View", L"AlwaysOnTop", 0, iniPath
     wchar_t bufAssocExts[2048];
     GetPrivateProfileStringW(L"Registry", L"FileAssocExts", L"", bufAssocExts, 2048, iniPath.c_str());
     g_config.FileAssocExts = bufAssocExts;
+    g_config.AssocRefreshThumbnail = GetPrivateProfileIntW(L"Registry", L"AssocRefreshThumbnail", 1, iniPath.c_str()) != 0;
 
     // Load Hotkeys
     for (size_t i = 1; i < static_cast<size_t>(HotkeyAction::Count); ++i) {

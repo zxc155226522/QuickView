@@ -615,6 +615,8 @@ struct AppConfig {
     // --- Thumbnail Server (Shell 缩略图常驻服务) ---
     float ThumbnailThreads = 8.0f;               // 缩略图并行渲染线程数 (1-64)
     float ThumbnailSmallFileThresholdMB = 50.0f;  // 小于此值(MB)走并行通道(CDR/CMX 始终并行,不降级) (1-1024)
+    bool ThumbnailShowBadge = true;              // 资源管理器缩略图是否显示格式角标
+    bool AssocRefreshThumbnail = true;           // 关联文件类型时是否刷新资源管理器缩略图
 
     // --- Info Panel Position ---
     float InfoPanelX = 16.0f;

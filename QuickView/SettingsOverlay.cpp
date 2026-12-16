@@ -19,6 +19,7 @@
 #include "UpdateManager.h"
 #include <vector>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <wincodec.h>
 #include "CoroutineTypes.h"
 #include "ImageLoaderSimd.h"
@@ -487,6 +488,69 @@ static bool ReassertTakeoverForExtImpl(const std::wstring& extStr,
     return QuickView::ExtEqualsIgnoreCase(now, wantProgId);
 }
 
+static void NotifyAssocChangedIfEnabled() {
+    if (g_config.AssocRefreshThumbnail) {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+    }
+}
+
+static bool IsExplorerRunning() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe = {};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0) {
+                found = true;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+static void RestartWindowsExplorer() {
+    std::vector<HANDLE> handles;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe = {};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0) {
+                    HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+                    if (hProc) {
+                        TerminateProcess(hProc, 1);
+                        handles.push_back(hProc);
+                    }
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    if (!handles.empty()) {
+        WaitForMultipleObjects((DWORD)handles.size(), handles.data(), TRUE, 1500);
+        for (HANDLE h : handles) CloseHandle(h);
+    }
+    Sleep(300);
+    if (!IsExplorerRunning()) {
+        wchar_t winDir[MAX_PATH] = {};
+        if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
+            std::wstring explorerPath = std::wstring(winDir) + L"\\explorer.exe";
+            STARTUPINFOW si = {};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi = {};
+            if (CreateProcessW(explorerPath.c_str(), nullptr, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+    }
+}
+
 void SettingsOverlay::ReassertDefaultTakeover() {
     if (g_config.PortableMode) return;
     // 空列表 = 用户未勾选任何格式 → 不做任何自动关联
@@ -495,7 +559,7 @@ void SettingsOverlay::ReassertDefaultTakeover() {
     bool changed = false;
     for (std::wstring_view sExt : QuickView::SUPPORTED_EXTENSIONS)
         changed |= ReassertTakeoverForExtImpl(std::wstring(sExt), selectedExts, /*allSelected=*/false);
-    if (changed) SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+    if (changed) NotifyAssocChangedIfEnabled();
 }
 
 bool SettingsOverlay::RegisterAssociations() {
@@ -555,13 +619,14 @@ bool SettingsOverlay::RegisterAssociations() {
     // already mapped above; re-writing the same values here is harmless and keeps
     // the single-loop logic simple.
     for (const auto& extStr : selectedExts) {
-        // Remove stale OpenWithProgids entries (from older registration scheme)
+        // Remove stale generic OpenWithProgids entries, keep/add per-extension ProgID
         HKEY hKey;
         std::wstring progId = L"QuickView" + extStr;
         std::wstring owpPath = L"Software\\Classes\\" + extStr + L"\\OpenWithProgids";
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, owpPath.c_str(), 0, KEY_WRITE, &hKey) == ERROR_SUCCESS) {
-            RegDeleteValueW(hKey, progId.c_str());
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, owpPath.c_str(), 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS) {
             RegDeleteValueW(hKey, L"QuickView.Image");
+            RegDeleteValueW(hKey, L"QuickView.Vector");
+            RegSetValueExW(hKey, progId.c_str(), 0, REG_NONE, nullptr, 0);
             RegCloseKey(hKey);
         }
 
@@ -622,7 +687,7 @@ bool SettingsOverlay::RegisterAssociations() {
     SafeRegSetString(HKEY_CURRENT_USER, L"Software\\RegisteredApplications", L"QuickView", L"Software\\QuickView\\Capabilities");
 
     // 8. Refresh Shell
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+    NotifyAssocChangedIfEnabled();
 
     // 8b. [Official Channel] Take over default-app for vector/document formats via the
     // system API (same path as Windows Settings). This writes a VALID UserChoice hash,
@@ -763,7 +828,7 @@ bool SettingsOverlay::RegisterAssociations() {
 }
 
 // Unregister file associations (for portable mode - clean registry)
-void SettingsOverlay::UnregisterAssociations() {
+static void UnregisterAssociationsImpl(bool notifyShell) {
     // Delete ProgIDs
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\QuickView.Image");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\QuickView.Vector");
@@ -849,7 +914,11 @@ void SettingsOverlay::UnregisterAssociations() {
     }
 
     // Refresh Shell
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+    if (notifyShell) NotifyAssocChangedIfEnabled();
+}
+
+void SettingsOverlay::UnregisterAssociations() {
+    UnregisterAssociationsImpl(true);
 }
 
 // Manual repair (silent, no MessageBox)
@@ -2670,12 +2739,28 @@ void SettingsOverlay::BuildMenu() {
         itemFileAssoc.disabledText = AppStrings::Settings_Status_DisabledInPortable;
     } else {
         itemFileAssoc.onChange = []([[maybe_unused]] SettingsOverlay* overlay, [[maybe_unused]] SettingsItem* item) {
-            // Clean up old associations first, then register only selected types
-            SettingsOverlay::UnregisterAssociations();
+            // Clean up old associations first (without duplicate shell refresh), then register only selected types
+            UnregisterAssociationsImpl(false);
             SettingsOverlay::RegisterAssociations();
         };
     }
     tabAdvanced.items.push_back(itemFileAssoc);
+
+    SettingsItem itemAssocRefreshThumb = { L"关联时刷新缩略图", OptionType::Toggle, &g_config.AssocRefreshThumbnail };
+    itemAssocRefreshThumb.tooltipText = L"修改文件关联后通知资源管理器刷新图标与缩略图缓存。关闭可避免桌面与文件夹闪烁，修改后可手动重启资源管理器生效。";
+    itemAssocRefreshThumb.onChange = []([[maybe_unused]] SettingsOverlay* overlay, [[maybe_unused]] SettingsItem* item) {
+        SaveConfig();
+    };
+    tabAdvanced.items.push_back(itemAssocRefreshThumb);
+
+    SettingsItem itemRestartExplorer = { L"资源管理器", OptionType::ActionButton };
+    itemRestartExplorer.buttonText = L"重启资源管理器";
+    itemRestartExplorer.buttonActivatedText = L"已重启";
+    itemRestartExplorer.tooltipText = L"立即重启 Windows 资源管理器 (explorer.exe)，使文件关联、图标或缩略图角标更改立即生效。";
+    itemRestartExplorer.onChange = []([[maybe_unused]] SettingsOverlay* overlay, [[maybe_unused]] SettingsItem* item) {
+        RestartWindowsExplorer();
+    };
+    tabAdvanced.items.push_back(itemRestartExplorer);
 
     SettingsItem itemCustomEditor = { AppStrings::Settings_Label_CustomEditor, OptionType::ActionButton };
     itemCustomEditor.buttonText = AppStrings::Context_SelectEditor;
@@ -2747,6 +2832,15 @@ void SettingsOverlay::BuildMenu() {
 
     // Thumbnail server (Shell 缩略图常驻服务) — 高级性能参数
     tabAdvanced.items.push_back({ L"缩略图渲染", OptionType::Header });
+
+    SettingsItem itemThumbBadge = { L"显示格式角标", OptionType::Toggle, &g_config.ThumbnailShowBadge };
+    itemThumbBadge.tooltipText = L"在资源管理器缩略图顶部显示文件格式角标。关闭后缩略图仅显示干净图像；改完需刷新缩略图或重启资源管理器生效。";
+    itemThumbBadge.onChange = [](SettingsOverlay* overlay, [[maybe_unused]] SettingsItem* item) {
+        SaveConfig();
+        NotifyAssocChangedIfEnabled();
+        if (overlay && overlay->m_hwnd) InvalidateRect(overlay->m_hwnd, nullptr, FALSE);
+    };
+    tabAdvanced.items.push_back(itemThumbBadge);
 
     SettingsItem itemThumbThreads = { L"并行线程数", OptionType::Slider, nullptr, &g_config.ThumbnailThreads };
     itemThumbThreads.minVal = 1.0f;

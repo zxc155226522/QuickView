@@ -788,7 +788,30 @@ namespace {
         return frame;
     }
 
-    // 把解码出的原图（可能非正方形）等比重心缩放进 cx×cx 透明方块，再叠加缓存画框
+    // 读取 QuickView.ini 的 ThumbnailShowBadge 开关（便携版优先同目录，否则 %APPDATA%\QuickView）
+    bool ShouldShowThumbnailBadge() {
+        wchar_t dllPath[MAX_PATH] = {};
+        if (GetModuleFileNameW(g_hModule, dllPath, MAX_PATH)) {
+            std::wstring dir(dllPath);
+            size_t slash = dir.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) {
+                std::wstring portableIni = dir.substr(0, slash) + L"\\QuickView.ini";
+                if (GetFileAttributesW(portableIni.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    return GetPrivateProfileIntW(L"Thumbnail", L"ThumbnailShowBadge", 1, portableIni.c_str()) != 0;
+                }
+            }
+        }
+        wchar_t appData[MAX_PATH] = {};
+        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appData))) {
+            std::wstring appIni = std::wstring(appData) + L"\\QuickView\\QuickView.ini";
+            if (GetFileAttributesW(appIni.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                return GetPrivateProfileIntW(L"Thumbnail", L"ThumbnailShowBadge", 1, appIni.c_str()) != 0;
+            }
+        }
+        return true;
+    }
+
+    // 把解码出的原图（可能非正方形）等比重心缩放进 cx×cx 透明方块，再按开关决定是否叠加缓存画框
     // （角标盖顶，始终可见），返回统一方块 HBITMAP。缓存命中时仅做一次缩放绘制。
     HBITMAP ComposeSquareThumbnail(HBITMAP hSrc, const std::wstring& extUpper, UINT cx) {
         if (!hSrc) return nullptr;
@@ -866,8 +889,9 @@ namespace {
             // 铺设整个正方形自适应黑白灰底板，保证 Explorer 以统一 1:1 正方形卡片渲染
             g.Clear(cardBgColor);
 
-            // 图片区让出顶部玻璃类型条（条高与 GalleryOverlay 同比例），主体在条下居中
-            const float barH = ((float)W < 110.0f ? 20.0f : 25.0f) * ((float)W / 140.0f);
+            const bool showBadge = ShouldShowThumbnailBadge();
+            // 图片区：开启角标时让出顶部玻璃类型条，关闭角标时在正方形底板内居中铺满
+            const float barH = showBadge ? (((float)W < 110.0f ? 20.0f : 25.0f) * ((float)W / 140.0f)) : 0.0f;
             const float margin = ((float)W * 0.045f);
             const float availW = (float)W - margin * 2.0f;
             const float availH = (float)W - barH - margin * 2.0f;
@@ -879,8 +903,10 @@ namespace {
             g.DrawImage(&gSrc, dx, dy, dw, dh);
 
             // 画框按请求尺寸 cx 各存一份、按比例渲染，1:1 叠加无缩放模糊。
-            if (Gdiplus::Bitmap* frame = GetSquareFrame(extUpper, W))
-                g.DrawImage(frame, 0.0f, 0.0f, (float)W, (float)W);
+            if (showBadge) {
+                if (Gdiplus::Bitmap* frame = GetSquareFrame(extUpper, W))
+                    g.DrawImage(frame, 0.0f, 0.0f, (float)W, (float)W);
+            }
         }
         DeleteObject(hSrc);
         return hCanvas;
