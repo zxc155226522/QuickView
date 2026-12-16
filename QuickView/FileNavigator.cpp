@@ -34,13 +34,17 @@ void FileNavigator::Initialize(const std::wstring& currentPath, HWND hwnd) {
 
     namespace fs = std::filesystem;
 
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(currentPath.c_str(), GetFileExInfoStandard, &fad)) return;
+
     fs::path p = fs::path(currentPath);
-    if (!fs::exists(p)) return;
 
     m_files.clear();
     m_currentIndex = -1;
 
-    const bool isDirectory = fs::is_directory(p);
+    const bool isDirectory = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const uintmax_t singleFileSize =
+        (static_cast<uintmax_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
 
     // If a directory is passed in, scan it directly. Otherwise scan the parent directory.
     fs::path dir = isDirectory ? p : p.parent_path();
@@ -59,11 +63,6 @@ void FileNavigator::Initialize(const std::wstring& currentPath, HWND hwnd) {
 
     // Supported extensions (comprehensive list including RAW formats)
     // using QuickView::SUPPORTED_EXTENSIONS from SupportedExtensions.h
-
-    std::error_code ec;
-    if (fs::exists(p, ec) && fs::is_directory(p, ec)) {
-        // Already handled isDirectory
-    }
 
     m_sizes.clear();
     m_ids.clear();
@@ -86,9 +85,8 @@ void FileNavigator::Initialize(const std::wstring& currentPath, HWND hwnd) {
     // 全量扫描放后台线程，完成后经 WM_NAVIGATOR_DIR_CHANGED →
     // ApplyPendingScanResult 原子换入。
     if (!isDirectory) {
-        std::error_code ecSz;
         m_files.assign(1, p.wstring());
-        m_sizes.push_back(fs::file_size(p, ecSz));
+        m_sizes.push_back(singleFileSize);
         m_ids.push_back(ComputePathHash(p.wstring()));
         m_currentIndex = 0;
     } else {

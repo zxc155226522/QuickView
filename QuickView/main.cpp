@@ -3269,24 +3269,13 @@ static void ShowGallery(HWND hwnd) {
 }
 
 static bool OpenPathOrDirectory(HWND hwnd, const std::wstring& path, bool clearThumbCache) {
-    namespace fs = std::filesystem;
-
     if (path.empty()) return false;
 
-    std::error_code ec;
-    const fs::path fsPath(path);
-    const bool isDirectory = fs::is_directory(fsPath, ec);
-    {
-        FILE *df = _wfopen(L"E:/_openlog.txt", L"a, ccs=UTF-8");
-        if (df) {
-            fwprintf(df, L"[OpenPath] isDirectory=%d ec=%d ecmsg=[%s] exists=%d\n",
-                     (int)isDirectory, (int)ec.value(),
-                     ec.message().c_str(),
-                     (int)fs::exists(fsPath, ec));
-            fclose(df);
-        }
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
     }
-    if (ec) return false;
+    const bool isDirectory = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 
     GetPaneContext(PaneSlot::Primary).editState.Reset();
     GetPaneContext(PaneSlot::Primary).view.Reset();
@@ -7288,26 +7277,9 @@ g_toolbar.SetImageThumbPanelState(g_config.ImageThumbPanelSide);
     ForceForegroundWindow(hwnd); // Ensure window takes focus
 
 
-    // [TEMP DEBUG] 启动参数路径与打开结果
-    {
-        FILE *df = _wfopen(L"E:/_openlog.txt", L"a, ccs=UTF-8");
-        if (df) {
-            fwprintf(df, L"initialImagePath=[%s] len=%zu\n",
-                     initialImagePath.c_str(), initialImagePath.size());
-            fclose(df);
-        }
-    }
     if (!initialImagePath.empty()) {
       // 文件与目录同一条路径：窗口已显示，这里才开始打开/加载
-      bool opened = OpenPathOrDirectory(hwnd, initialImagePath);
-      {
-        FILE *df = _wfopen(L"E:/_openlog.txt", L"a, ccs=UTF-8");
-        if (df) {
-            fwprintf(df, L"OpenPathOrDirectory -> %d\n", (int)opened);
-            fclose(df);
-        }
-      }
-      if (opened) {
+      if (OpenPathOrDirectory(hwnd, initialImagePath)) {
         PostMessageW(hwnd, WM_ENGINE_EVENT, 0, 0);
       }
     } else {
