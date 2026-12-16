@@ -431,6 +431,159 @@ static Status CapabilityGate(const TiffImageDesc& desc) {
     return Status::Ok;
 }
 
+bool GetDimensions(const uint8_t* data, size_t size, uint32_t* outWidth, uint32_t* outHeight) {
+    TiffImageDesc desc;
+    if (ParseTiffIFD(data, size, desc) != Status::Ok) return false;
+    if (desc.width == 0 || desc.height == 0) return false;
+    if (outWidth) *outWidth = desc.width;
+    if (outHeight) *outHeight = desc.height;
+    return true;
+}
+
+// Fast strided-row subsampled region decode for uncompressed 8-bit stripped TIFFs
+// when the caller requests a downscaled output (e.g. Titan LOD > 0 tiles).
+static HRESULT LoadUncompressedRegionSampled(
+    const uint8_t* data, size_t size,
+    const QuickView::Codec::DecodeContext& ctx,
+    QuickView::Codec::DecodeResult& result,
+    const TiffImageDesc& desc,
+    int cropX, int cropY, int cropW, int cropH,
+    uint32_t step) {
+    const uint32_t outW = (static_cast<uint32_t>(cropW) + step - 1) / step;
+    const uint32_t outH = (static_cast<uint32_t>(cropH) + step - 1) / step;
+    if (outW == 0 || outH == 0) return E_INVALIDARG;
+
+    const uint32_t samples = desc.samples;
+    const uint32_t pixelStride = samples; // bitsPerSample == 8
+    const uint64_t rowBytes = static_cast<uint64_t>(desc.width) * pixelStride;
+    const uint32_t rowsPerStrip = (desc.rowsPerStrip == 0 || desc.rowsPerStrip > desc.height)
+                                      ? desc.height : desc.rowsPerStrip;
+    const uint64_t stripsCount = (desc.height + rowsPerStrip - 1) / rowsPerStrip;
+    if (desc.offsets.size() < stripsCount) return E_FAIL;
+
+    for (uint32_t oy = 0; oy < outH; ++oy) {
+        uint32_t sy = static_cast<uint32_t>(cropY) + oy * step + step / 2;
+        if (sy >= static_cast<uint32_t>(cropY + cropH)) sy = static_cast<uint32_t>(cropY + cropH - 1);
+        uint32_t strip = sy / rowsPerStrip;
+        uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
+        if (rowOff + rowBytes > size) return E_FAIL;
+    }
+
+    int outStride = ((outW * 4) + 63) & ~63;
+    size_t totalBytes = static_cast<size_t>(outStride) * outH;
+    uint8_t* pixels = ctx.allocator(totalBytes);
+    if (!pixels) return E_OUTOFMEMORY;
+    std::memset(pixels, 0, totalBytes);
+
+    const uint16_t photometric = desc.photometric;
+    CmykIccXform cmykXform;
+    if (photometric == 5) {
+        const uint8_t* profData = desc.iccProfile.empty() ? nullptr : desc.iccProfile.data();
+        size_t profLen = desc.iccProfile.empty() ? 0 : desc.iccProfile.size();
+        cmykXform.Build(profData, profLen);
+    }
+
+    const bool cmykHasAlpha = (desc.samples >= 5) && (desc.extraSamples == 1 || desc.extraSamples == 2);
+    const bool cmykPremultiply = (desc.extraSamples == 1);
+
+    auto processRow = [&](uint32_t oy) {
+        if (ctx.checkCancel && ctx.checkCancel()) return;
+        uint32_t sy = static_cast<uint32_t>(cropY) + oy * step + step / 2;
+        if (sy >= static_cast<uint32_t>(cropY + cropH)) sy = static_cast<uint32_t>(cropY + cropH - 1);
+        uint32_t strip = sy / rowsPerStrip;
+        uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
+        const uint8_t* srcRow = data + rowOff;
+        uint8_t* dstRow = pixels + static_cast<size_t>(oy) * outStride;
+
+        if (photometric == 5) {
+            std::vector<uint8_t> cmykRow(static_cast<size_t>(outW) * samples);
+            for (uint32_t ox = 0; ox < outW; ++ox) {
+                uint32_t sx = static_cast<uint32_t>(cropX) + ox * step + step / 2;
+                if (sx >= static_cast<uint32_t>(cropX + cropW)) sx = static_cast<uint32_t>(cropX + cropW - 1);
+                std::memcpy(cmykRow.data() + static_cast<size_t>(ox) * samples,
+                            srcRow + static_cast<size_t>(sx) * pixelStride, samples);
+            }
+            ConvertCmykToBgra(cmykRow.data(), dstRow, static_cast<int>(outW),
+                              samples, cmykHasAlpha, cmykPremultiply, cmykXform.xform);
+            return;
+        }
+
+        for (uint32_t ox = 0; ox < outW; ++ox) {
+            uint32_t sx = static_cast<uint32_t>(cropX) + ox * step + step / 2;
+            if (sx >= static_cast<uint32_t>(cropX + cropW)) sx = static_cast<uint32_t>(cropX + cropW - 1);
+            const uint8_t* sp = srcRow + static_cast<size_t>(sx) * pixelStride;
+            uint8_t* dp = dstRow + static_cast<size_t>(ox) * 4;
+            if (photometric == 2) {
+                uint8_t r = sp[0], g = sp[1], b = sp[2];
+                uint8_t a = (samples >= 4) ? sp[3] : 255;
+                if (samples >= 4 && desc.extraSamples != 1) {
+                    r = static_cast<uint8_t>((r * a + 127) / 255);
+                    g = static_cast<uint8_t>((g * a + 127) / 255);
+                    b = static_cast<uint8_t>((b * a + 127) / 255);
+                }
+                dp[0] = b; dp[1] = g; dp[2] = r; dp[3] = a;
+            } else {
+                uint8_t v = sp[0];
+                if (photometric == 0) v = static_cast<uint8_t>(255 - v);
+                uint8_t a = (samples > 1) ? sp[1] : 255;
+                if (samples > 1 && desc.extraSamples != 1) {
+                    v = static_cast<uint8_t>((v * a + 127) / 255);
+                }
+                dp[0] = v; dp[1] = v; dp[2] = v; dp[3] = a;
+            }
+        }
+    };
+
+    unsigned hw = std::thread::hardware_concurrency();
+    unsigned nThreads = (std::min<unsigned>)(hw ? hw : 4u, 8u);
+    if (outH < 16) nThreads = 1;
+    if (nThreads <= 1) {
+        for (uint32_t oy = 0; oy < outH; ++oy) {
+            if (ctx.checkCancel && ctx.checkCancel()) return E_ABORT;
+            processRow(oy);
+        }
+    } else {
+        std::atomic<bool> cancelled{false};
+        std::vector<std::thread> pool;
+        pool.reserve(nThreads);
+        for (unsigned t = 0; t < nThreads; ++t) {
+            pool.emplace_back([&, t]() {
+                for (uint32_t oy = t; oy < outH; oy += nThreads) {
+                    if (cancelled.load(std::memory_order_relaxed)) break;
+                    if (ctx.checkCancel && ctx.checkCancel()) {
+                        cancelled.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    processRow(oy);
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+        if (cancelled.load(std::memory_order_relaxed)) return E_ABORT;
+    }
+
+    result.pixels = pixels;
+    result.width = static_cast<int>(outW);
+    result.height = static_cast<int>(outH);
+    result.stride = outStride;
+    result.format = PixelFormat::BGRA8888;
+    result.success = true;
+    result.metadata.Width = desc.width;
+    result.metadata.Height = desc.height;
+    result.metadata.Format = L"TIFF";
+    if (photometric == 2)
+        result.metadata.hasAlpha = (desc.samples >= 4) || (desc.extraSamples > 0);
+    else if (photometric == 0 || photometric == 1)
+        result.metadata.hasAlpha = (desc.samples >= 2) || (desc.extraSamples > 0);
+    else if (photometric == 5)
+        result.metadata.hasAlpha = (desc.samples >= 5) && (desc.extraSamples == 1 || desc.extraSamples == 2);
+    result.metadata.ExifOrientation = desc.orientation;
+    result.metadata.LoaderName = L"MiniTIFF ROI Sampled";
+    result.metadata.HasEmbeddedColorProfile = false;
+    result.metadata.colorInfo.dataSpace = QuickView::PixelDataSpace::EncodedSdr;
+    return S_OK;
+}
+
 HRESULT LoadRegion(const uint8_t* data, size_t size,
                    const QuickView::Codec::DecodeContext& ctx,
                    QuickView::Codec::DecodeResult& result,
@@ -452,6 +605,20 @@ HRESULT LoadRegion(const uint8_t* data, size_t size,
     cropW = (std::min)(cropW, static_cast<int>(desc.width) - cropX);
     cropH = (std::min)(cropH, static_cast<int>(desc.height) - cropY);
     if (cropW <= 0 || cropH <= 0) return E_INVALIDARG;
+
+    if (desc.compression == 1 && !desc.isTiled && desc.bitsPerSample == 8 &&
+        desc.planarConfig == 1 && desc.predictor == 1 &&
+        (desc.photometric == 0 || desc.photometric == 1 || desc.photometric == 2 || desc.photometric == 5) &&
+        ctx.targetWidth > 0 && ctx.targetHeight > 0 &&
+        cropW > ctx.targetWidth && cropH > ctx.targetHeight) {
+        uint32_t sx = static_cast<uint32_t>(cropW) / static_cast<uint32_t>(ctx.targetWidth);
+        uint32_t sy = static_cast<uint32_t>(cropH) / static_cast<uint32_t>(ctx.targetHeight);
+        uint32_t step = (std::max)(1u, (std::min)(sx, sy));
+        if (step >= 2) {
+            return LoadUncompressedRegionSampled(data, size, ctx, result, desc,
+                                                 cropX, cropY, cropW, cropH, step);
+        }
+    }
 
     uint32_t samples = desc.samples;
     uint32_t bytesPerSample = desc.bitsPerSample / 8;
@@ -1172,6 +1339,30 @@ static HRESULT LoadUncompressedPreview(const uint8_t* data, size_t size,
         if (syBase >= h) return;
         uint8_t* dstRow = pixels + static_cast<size_t>(oy) * outStride;
 
+        if (photometric == 5) {
+            // CMYK 不能简单平均后再转 RGB（非线性），直接取中心采样行并整行批量转换，
+            // 减少 4x4 网格的 SMB 缺页中断与 lcms2 调用次数。
+            uint32_t sy = syBase + step / 2;
+            if (sy >= h) sy = h - 1;
+            uint32_t strip = sy / rowsPerStrip;
+            uint64_t rowOff = desc.offsets[strip]
+                              + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
+            const uint8_t* centerRow = data + rowOff;
+
+            std::vector<uint8_t> cmykRow(static_cast<size_t>(outW) * samples);
+            for (uint32_t ox = 0; ox < outW; ++ox) {
+                uint32_t sx = ox * step + step / 2;
+                if (sx >= w) sx = w - 1;
+                std::memcpy(cmykRow.data() + static_cast<size_t>(ox) * samples,
+                            centerRow + static_cast<size_t>(sx) * pixelStride, samples);
+            }
+            const bool cmykHasAlpha = (desc.samples >= 5) && (desc.extraSamples == 1 || desc.extraSamples == 2);
+            const bool cmykPremultiply = (desc.extraSamples == 1);
+            ConvertCmykToBgra(cmykRow.data(), dstRow, static_cast<int>(outW),
+                              samples, cmykHasAlpha, cmykPremultiply, cmykXform.xform);
+            return;
+        }
+
         for (uint32_t ox = 0; ox < outW; ++ox) {
             const uint32_t sxBase = ox * step;
             if (sxBase >= w) break;
@@ -1194,16 +1385,6 @@ static HRESULT LoadUncompressedPreview(const uint8_t* data, size_t size,
                     if (photometric == 2) {                   // RGB / RGBA
                         sumB += sp[2]; sumG += sp[1]; sumR += sp[0];
                         sumA += (samples >= 4) ? sp[3] : 255;
-                    } else if (photometric == 5) {            // CMYK / CMYKA
-                        // CMYK 不能简单平均后再转 RGB（非线性），退回单点采样。
-                        // 仅在网格中心点(gx==kGrid/2, gy==kGrid/2)做一次转换。
-                        if (gx == kGrid / 2 && gy == kGrid / 2) {
-                            bool cmykHasAlpha = (desc.samples >= 5) && (desc.extraSamples == 1 || desc.extraSamples == 2);
-                            bool cmykPremultiply = (desc.extraSamples == 1);
-                            ConvertCmykToBgra(sp, dstRow + static_cast<int>(ox) * 4, 1,
-                                              samples, cmykHasAlpha, cmykPremultiply, cmykXform.xform);
-                        }
-                        continue;
                     } else {                                   // Grayscale
                         uint8_t v = sp[0];
                         if (photometric == 0) v = static_cast<uint8_t>(255 - v);
@@ -1212,9 +1393,6 @@ static HRESULT LoadUncompressedPreview(const uint8_t* data, size_t size,
                     }
                 }
             }
-
-            // CMYK 已在上方直接写入 dstRow，跳过平均写入
-            if (photometric == 5) continue;
 
             static constexpr unsigned kTotal = kGrid * kGrid; // 16
             int o = static_cast<int>(ox) * 4;
@@ -1531,24 +1709,32 @@ static HRESULT DecodePreviewOrFull(const uint8_t* data, size_t size,
                                    QuickView::Codec::DecodeResult& result,
                                    const TiffImageDesc& desc,
                                    uint32_t targetPx) {
-    if (ctx.forcePreview && desc.compression == 1 && !desc.isTiled &&
+    const bool wantsDownscale = ctx.forcePreview ||
+        (ctx.targetWidth > 0 && ctx.targetHeight > 0 &&
+         (static_cast<uint32_t>(ctx.targetWidth) < desc.width ||
+          static_cast<uint32_t>(ctx.targetHeight) < desc.height));
+    const uint32_t effTargetPx = (ctx.targetWidth > 0 && ctx.targetHeight > 0)
+        ? (std::max)(static_cast<uint32_t>(ctx.targetWidth), static_cast<uint32_t>(ctx.targetHeight))
+        : targetPx;
+
+    if (wantsDownscale && desc.compression == 1 && !desc.isTiled &&
         desc.bitsPerSample == 8 && desc.planarConfig == 1 && desc.predictor == 1 &&
         (desc.photometric == 0 || desc.photometric == 1 || desc.photometric == 2
          || desc.photometric == 5) &&
         (desc.samples == 1 || desc.samples == 3 || desc.samples == 4
          || desc.samples == 5 || desc.samples == 6)) {
-        HRESULT hr = LoadUncompressedPreview(data, size, ctx, result, desc, targetPx);
+        HRESULT hr = LoadUncompressedPreview(data, size, ctx, result, desc, effTargetPx);
         if (hr == S_OK) return hr;
     }
     // Compressed multi-strip files (LZW/PackBits/Deflate): decode only the
     // strips that contain sampled rows instead of the whole image.
-    if (ctx.forcePreview && !desc.isTiled && desc.bitsPerSample == 8 &&
+    if (wantsDownscale && !desc.isTiled && desc.bitsPerSample == 8 &&
         desc.planarConfig == 1 && desc.predictor <= 2 &&
         (desc.compression == 5 || desc.compression == 32773 ||
          desc.compression == 8 || desc.compression == 32946) &&
         (desc.photometric == 0 || desc.photometric == 1 || desc.photometric == 2
          || desc.photometric == 5)) {
-        HRESULT hr = LoadCompressedSampledPreview(data, size, ctx, result, desc, targetPx);
+        HRESULT hr = LoadCompressedSampledPreview(data, size, ctx, result, desc, effTargetPx);
         if (hr == S_OK) return hr;
     }
     return LoadRegion(data, size, ctx, result, 0, 0, desc.width, desc.height);

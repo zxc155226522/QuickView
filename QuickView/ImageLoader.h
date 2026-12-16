@@ -543,7 +543,9 @@ public:
                             class QuantumArena *arena,
                             std::wstring *pLoaderName,
                             CancelPredicate checkCancel, int targetWidth = 0,
-                            int targetHeight = 0);
+                            int targetHeight = 0,
+                            const uint8_t *mappedData = nullptr,
+                            size_t mappedSize = 0);
 
   HRESULT LoadRegionGeneric_StrategyB(
       LPCWSTR filePath, QuickView::RegionRect srcRect, float scale,

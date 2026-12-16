@@ -2949,17 +2949,29 @@ HRESULT CImageLoader::LoadRegionToFrame(
     QuickView::RawImageFrame *outFrame,
     QuickView::TileMemoryManager *tileManager, class QuantumArena *arena,
     std::wstring *pLoaderName, CImageLoader::CancelPredicate checkCancel,
-    int targetWidth, int targetHeight) {
+    int targetWidth, int targetHeight, const uint8_t *mappedData,
+    size_t mappedSize) {
   if (!filePath || !outFrame)
     return E_INVALIDARG;
 
-  // Detect format to choose the best strategy
-  std::wstring format = DetectFormatFromContent(filePath);
+  const bool hasPreMapped = (mappedData != nullptr && mappedSize > 0);
+  // Detect format to choose the best strategy (prefer pre-mapped memory)
+  std::wstring format = hasPreMapped
+      ? DetectFormatFromContent(mappedData, mappedSize)
+      : DetectFormatFromContent(filePath);
 
   // --- Strategy 1: TurboJPEG Region Decoding (The most optimized path) ---
   if (format == L"JPEG") {
     if (pLoaderName)
       *pLoaderName = L"TurboJPEG Region";
+
+    if (hasPreMapped) {
+      if (checkCancel && checkCancel())
+        return E_ABORT;
+      return SafeLoadJpegRegion(mappedData, mappedSize, srcRect, scale,
+                                outFrame, tileManager, arena, targetWidth,
+                                targetHeight);
+    }
 
     QuickView::MappedFile mapping(
         filePath); // [Opt] Local map (OS handles caching)
@@ -2979,76 +2991,94 @@ HRESULT CImageLoader::LoadRegionToFrame(
       *pLoaderName = L"WebP Native Region";
     return LoadWebPRegionToFrame(filePath, srcRect, scale, outFrame,
                                  tileManager, arena, checkCancel, targetWidth,
-                                 targetHeight);
+                                 targetHeight, mappedData, mappedSize);
   }
 
   // --- Strategy 1c: MiniTIFF Region Decoding ---
   if (format == L"TIFF") {
-    int origWidth = 0, origHeight = 0;
-    if (SUCCEEDED(GetImageSize(filePath, (UINT*)&origWidth, (UINT*)&origHeight))) {
+    std::unique_ptr<QuickView::MappedFile> localMapping;
+    const uint8_t *tiffData = mappedData;
+    size_t tiffSize = mappedSize;
+    if (!hasPreMapped) {
+      localMapping = std::make_unique<QuickView::MappedFile>(filePath);
+      if (localMapping->IsValid()) {
+        tiffData = localMapping->data();
+        tiffSize = localMapping->size();
+      }
+    }
+
+    uint32_t origWidth = 0, origHeight = 0;
+    bool gotDims = (tiffData && tiffSize > 0 &&
+                    QuickView::MiniTiff::GetDimensions(tiffData, tiffSize, &origWidth, &origHeight));
+    if (!gotDims) {
+      gotDims = SUCCEEDED(GetImageSize(filePath, &origWidth, &origHeight));
+    }
+
+    if (gotDims && tiffData && tiffSize > 0) {
       RegionScalePlan plan{};
-      if (BuildRegionScalePlan(srcRect, origWidth, origHeight, scale, targetWidth, targetHeight, &plan)) {
-        QuickView::MappedFile mapping(filePath);
-        if (mapping.IsValid()) {
-          outFrame->width = plan.frameW;
-          outFrame->height = plan.frameH;
-          outFrame->stride = CalculateAlignedStride(plan.frameW, 4);
-          outFrame->format = PixelFormat::BGRA8888;
-          size_t totalSize = outFrame->GetBufferSize();
-          if (tileManager && totalSize <= TILE_SLAB_SIZE) {
-            outFrame->pixels = (uint8_t *)tileManager->Allocate();
-            if (outFrame->pixels) {
-              outFrame->memoryDeleter.ctx = tileManager;
-              outFrame->memoryDeleter.pfn = [](uint8_t *p, void *ctx) {
-                static_cast<QuickView::TileMemoryManager *>(ctx)->Free(p);
-              };
-            }
+      if (BuildRegionScalePlan(srcRect, static_cast<int>(origWidth),
+                               static_cast<int>(origHeight), scale, targetWidth,
+                               targetHeight, &plan)) {
+        outFrame->width = plan.frameW;
+        outFrame->height = plan.frameH;
+        outFrame->stride = CalculateAlignedStride(plan.frameW, 4);
+        outFrame->format = PixelFormat::BGRA8888;
+        size_t totalSize = outFrame->GetBufferSize();
+        if (tileManager && totalSize <= TILE_SLAB_SIZE) {
+          outFrame->pixels = (uint8_t *)tileManager->Allocate();
+          if (outFrame->pixels) {
+            outFrame->memoryDeleter.ctx = tileManager;
+            outFrame->memoryDeleter.pfn = [](uint8_t *p, void *ctx) {
+              static_cast<QuickView::TileMemoryManager *>(ctx)->Free(p);
+            };
           }
-          if (!outFrame->pixels) {
-            outFrame->pixels = (uint8_t *)_aligned_malloc(totalSize, 64);
-            outFrame->memoryDeleter = QuickView::MemoryDeleter::FromAlignedFree();
-          }
-          if (!outFrame->pixels) {
-            return E_OUTOFMEMORY;
-          }
-          if (plan.contentH < plan.frameH || plan.contentW < plan.frameW) {
-            memset(outFrame->pixels, 0, totalSize);
-          }
+        }
+        if (!outFrame->pixels) {
+          outFrame->pixels = (uint8_t *)_aligned_malloc(totalSize, 64);
+          outFrame->memoryDeleter = QuickView::MemoryDeleter::FromAlignedFree();
+        }
+        if (!outFrame->pixels) {
+          return E_OUTOFMEMORY;
+        }
+        if (plan.contentH < plan.frameH || plan.contentW < plan.frameW) {
+          memset(outFrame->pixels, 0, totalSize);
+        }
 
-          QuickView::Codec::DecodeContext tiffCtx;
-          tiffCtx.allocator.ctx = nullptr;
-          tiffCtx.allocator.pfn = [](void*, size_t s) -> uint8_t* {
-            return static_cast<uint8_t*>(_aligned_malloc(s, 64));
-          };
-          tiffCtx.checkCancel = checkCancel;
+        QuickView::Codec::DecodeContext tiffCtx;
+        tiffCtx.allocator.ctx = nullptr;
+        tiffCtx.allocator.pfn = [](void*, size_t s) -> uint8_t* {
+          return static_cast<uint8_t*>(_aligned_malloc(s, 64));
+        };
+        tiffCtx.targetWidth = plan.contentW;
+        tiffCtx.targetHeight = plan.contentH;
+        tiffCtx.checkCancel = checkCancel;
 
-          QuickView::Codec::DecodeResult roiResult;
-          HRESULT hrRegion = QuickView::MiniTiff::LoadRegion(
-              mapping.data(), mapping.size(), tiffCtx, roiResult,
-              plan.cropX, plan.cropY, plan.cropW, plan.cropH
+        QuickView::Codec::DecodeResult roiResult;
+        HRESULT hrRegion = QuickView::MiniTiff::LoadRegion(
+            tiffData, tiffSize, tiffCtx, roiResult,
+            plan.cropX, plan.cropY, plan.cropW, plan.cropH
+        );
+
+        if (SUCCEEDED(hrRegion)) {
+          ImageLoaderSimd::ResizeBilinear(
+              roiResult.pixels, roiResult.width, roiResult.height, roiResult.stride,
+              outFrame->pixels, plan.contentW, plan.contentH, outFrame->stride
           );
-
-          if (SUCCEEDED(hrRegion)) {
-            ImageLoaderSimd::ResizeBilinear(
-                roiResult.pixels, plan.cropW, plan.cropH, roiResult.stride,
-                outFrame->pixels, plan.contentW, plan.contentH, outFrame->stride
-            );
-            if (roiResult.pixels) {
-              _aligned_free(roiResult.pixels);
-            }
-            if (pLoaderName) {
-              *pLoaderName = L"MiniTIFF Region";
-            }
-            return S_OK;
-          } else {
-            outFrame->Release();
-            if (hrRegion == E_NOTIMPL) {
-              return LoadRegionGeneric_StrategyB(filePath, srcRect, scale, outFrame,
-                                                 tileManager, arena, checkCancel,
-                                                 targetWidth, targetHeight);
-            }
-            return hrRegion;
+          if (roiResult.pixels) {
+            _aligned_free(roiResult.pixels);
           }
+          if (pLoaderName) {
+            *pLoaderName = hasPreMapped ? L"MiniTIFF ROI (MMF)" : L"MiniTIFF Region";
+          }
+          return S_OK;
+        } else {
+          outFrame->Release();
+          if (hrRegion == E_NOTIMPL) {
+            return LoadRegionGeneric_StrategyB(filePath, srcRect, scale, outFrame,
+                                               tileManager, arena, checkCancel,
+                                               targetWidth, targetHeight);
+          }
+          return hrRegion;
         }
       }
     }

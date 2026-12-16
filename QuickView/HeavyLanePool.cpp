@@ -1545,18 +1545,20 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                     const bool isJpeg = (titanFmt == QuickView::TitanFormat::JPEG);
                     const bool isWebp = (titanFmt == QuickView::TitanFormat::WEBP);
                     const bool isJxl = (titanFmt == QuickView::TitanFormat::JXL);
+                    const bool isTiff = (titanFmt == QuickView::TitanFormat::TIFF);
                     const bool isProgressiveJpeg = isJpeg && m_isProgressiveJPEG;
                     const bool hasNativeRegionDecoder =
                         (isJpeg && !isProgressiveJpeg) ||
                         isWebp ||
-                        (isJxl && m_isProgressiveJXL);
+                        (isJxl && m_isProgressiveJXL) ||
+                        isTiff;
                     const bool canFallbackToROI =
-                        isJpeg || isWebp || (isJxl && m_isProgressiveJXL);
+                        isJpeg || isWebp || (isJxl && m_isProgressiveJXL) || isTiff;
 
                     bool isSingleDecodeMandatory = false;
                     if (isJxl && !m_isProgressiveJXL) {
                         isSingleDecodeMandatory = true;
-                    } else if (!isJpeg && !isWebp && !isJxl) {
+                    } else if (!isJpeg && !isWebp && !isJxl && !isTiff) {
                         isSingleDecodeMandatory = true;
                     }
 
@@ -1717,6 +1719,13 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                               job.mmf->data(), job.mmf->size()
                           );
                           loaderName = SUCCEEDED(hr) ? L"JXL ROI" : L"JXL Failed -> Fallback";
+                      } else if (titanFmt == QuickView::TitanFormat::TIFF) {
+                          // [Native ROI] MiniTIFF Zero-Copy MMF Region Decode
+                          hr = m_loader->LoadRegionToFrame(
+                              job.path.c_str(), rect, scale, &rawFrame, &m_tileMemory, nullptr, &loaderName,
+                              cancelPred, targetTileSize, targetTileSize,
+                              job.mmf->data(), job.mmf->size()
+                          );
                       } else {
                           hr = E_FAIL; // Unknown format in native path
                       }
@@ -2107,7 +2116,6 @@ bool HeavyLanePool::ShouldWarmupMasterBacking() const {
     // to prevent DecodeWorker from doing repeated OOM full-decodes.
     const auto fmt = m_titanFormat.load();
     return (fmt == QuickView::TitanFormat::PNG ||
-            fmt == QuickView::TitanFormat::TIFF ||
             fmt == QuickView::TitanFormat::AVIF ||
             fmt == QuickView::TitanFormat::JXL);
 }

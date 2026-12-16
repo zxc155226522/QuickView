@@ -33,6 +33,9 @@ enum class Status : uint8_t {
     OutOfMemory
 };
 
+// Fast header-only dimension query from mapped memory.
+bool GetDimensions(const uint8_t* data, size_t size, uint32_t* outWidth, uint32_t* outHeight);
+
 // Main entry point for ImageLoader.cpp
 HRESULT Load(const uint8_t* data, size_t size,
              const QuickView::Codec::DecodeContext& ctx,
