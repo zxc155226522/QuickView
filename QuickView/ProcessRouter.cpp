@@ -341,8 +341,9 @@ void SpawnViewer(const std::wstring& imagePath, HWND hFgCaller, HWND hCascadeBas
     }
 
     // 级联定位:新窗口基于母窗位置向右下偏移,避免多窗口完全重叠。
+    // 母窗已隐藏/最小化时跳过级联,避免最小化幽灵坐标(-32000,-32000 / 160x28)被夹取到左上角(0,0)。
     // 母窗最大化/铺满显示器时不传尺寸(子窗沿用自身保存尺寸),只传位置。
-    if (hCascadeBase && IsWindow(hCascadeBase)) {
+    if (hCascadeBase && IsWindow(hCascadeBase) && IsWindowVisible(hCascadeBase) && !IsIconic(hCascadeBase)) {
         RECT rc{};
         if (GetWindowRect(hCascadeBase, &rc)) {
             UINT dpi = GetDpiForWindow(hCascadeBase);
@@ -365,7 +366,11 @@ void SpawnViewer(const std::wstring& imagePath, HWND hFgCaller, HWND hCascadeBas
             if (!masterMaximized && !monitorSized) {
                 cw = rc.right - rc.left;
                 ch = rc.bottom - rc.top;
-                passSize = true;
+                passSize = (cw >= 200 && ch >= 200);
+                if (!passSize) {
+                    cw = 800;
+                    ch = 600;
+                }
             } else {
                 cw = 800;
                 ch = 600;

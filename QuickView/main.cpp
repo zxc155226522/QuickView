@@ -7066,13 +7066,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
         int savedX = GetPrivateProfileIntW(L"View", L"LastWindowX", -10000, iniPath.c_str());
         int savedY = GetPrivateProfileIntW(L"View", L"LastWindowY", -10000, iniPath.c_str());
 
-        if (savedW > 0 && savedH > 0) {
+        if (savedW >= 150 && savedH >= 150) {
             winW = savedW;
             winH = savedH;
             g_windowSizeRestoredFromConfig = true;
         }
 
-        if (savedX != -10000 && savedY != -10000) {
+        if (savedX != -10000 && savedY != -10000 && savedW >= 150 && savedH >= 150) {
             // Basic sanity check to ensure window is on screen
             RECT testRect = { savedX, savedY, savedX + savedW, savedY + savedH };
             HMONITOR hMon = MonitorFromRect(&testRect, MONITOR_DEFAULTTONULL);
@@ -7088,7 +7088,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
         xPos = cascadePos.x;
         yPos = cascadePos.y;
     }
-    if (hasCascadeSize) {
+    if (hasCascadeSize && cascadeSize.cx >= 150 && cascadeSize.cy >= 150) {
         // 母窗指定的级联尺寸,同样放在保存值加载之后:默认开启的
         // RememberLastWindowSizeAndPosition 否则会让 --win-size 静默失效,
         // 且 SpawnViewer 的工作区夹取按母窗尺寸计算,子窗按保存尺寸打开
@@ -8590,11 +8590,12 @@ if (wParam == 996) {
                             int h = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
                             int x = wp.rcNormalPosition.left + mi.rcWork.left;
                             int y = wp.rcNormalPosition.top + mi.rcWork.top;
-                            
-                            WritePrivateProfileStringW(L"View", L"LastWindowW", std::to_wstring(w).c_str(), iniPath.c_str());
-                            WritePrivateProfileStringW(L"View", L"LastWindowH", std::to_wstring(h).c_str(), iniPath.c_str());
-                            WritePrivateProfileStringW(L"View", L"LastWindowX", std::to_wstring(x).c_str(), iniPath.c_str());
-                            WritePrivateProfileStringW(L"View", L"LastWindowY", std::to_wstring(y).c_str(), iniPath.c_str());
+                            if (w >= 150 && h >= 150) {
+                                WritePrivateProfileStringW(L"View", L"LastWindowW", std::to_wstring(w).c_str(), iniPath.c_str());
+                                WritePrivateProfileStringW(L"View", L"LastWindowH", std::to_wstring(h).c_str(), iniPath.c_str());
+                                WritePrivateProfileStringW(L"View", L"LastWindowX", std::to_wstring(x).c_str(), iniPath.c_str());
+                                WritePrivateProfileStringW(L"View", L"LastWindowY", std::to_wstring(y).c_str(), iniPath.c_str());
+                            }
                         }
                     }
                 } else {
@@ -8604,10 +8605,12 @@ if (wParam == 996) {
                     if (GetWindowRect(hwnd, &rc)) {
                         int w = rc.right - rc.left;
                         int h = rc.bottom - rc.top;
-                        WritePrivateProfileStringW(L"View", L"LastWindowW", std::to_wstring(w).c_str(), iniPath.c_str());
-                        WritePrivateProfileStringW(L"View", L"LastWindowH", std::to_wstring(h).c_str(), iniPath.c_str());
-                        WritePrivateProfileStringW(L"View", L"LastWindowX", std::to_wstring(rc.left).c_str(), iniPath.c_str());
-                        WritePrivateProfileStringW(L"View", L"LastWindowY", std::to_wstring(rc.top).c_str(), iniPath.c_str());
+                        if (w >= 150 && h >= 150) {
+                            WritePrivateProfileStringW(L"View", L"LastWindowW", std::to_wstring(w).c_str(), iniPath.c_str());
+                            WritePrivateProfileStringW(L"View", L"LastWindowH", std::to_wstring(h).c_str(), iniPath.c_str());
+                            WritePrivateProfileStringW(L"View", L"LastWindowX", std::to_wstring(rc.left).c_str(), iniPath.c_str());
+                            WritePrivateProfileStringW(L"View", L"LastWindowY", std::to_wstring(rc.top).c_str(), iniPath.c_str());
+                        }
                     }
                 }
             }
