@@ -110,12 +110,16 @@ struct CdrCraftDocHolder {
 
 // [CDR/CMX Multi-page] Global page cache
 static std::vector<CdrPageData> g_cdrPageCache;
+static std::mutex g_cdrPageCacheMutex;
 static std::mutex g_cdrNativeDocMutex;
 static std::shared_ptr<QuickView::CdrCraftDocHolder> g_cdrNativeDoc;
 
 std::vector<CdrPageData>& GetCdrPageCache() { return g_cdrPageCache; }
 void ClearCdrPageCache() {
-  g_cdrPageCache.clear();
+  {
+    std::lock_guard<std::mutex> lock(g_cdrPageCacheMutex);
+    g_cdrPageCache.clear();
+  }
   std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
   g_cdrNativeDoc.reset();
 }
@@ -172,6 +176,48 @@ bool RenderNativeCdrRegion(const std::shared_ptr<QuickView::CdrCraftDocHolder>& 
   outW = w;
   outH = h;
   return true;
+}
+
+bool RenderCdrPageThumbnail(uint32_t pageIndex, uint32_t targetW, uint32_t targetH,
+                            std::vector<uint8_t>& outBgra,
+                            uint32_t& outW, uint32_t& outH) {
+  outBgra.clear();
+  outW = 0;
+  outH = 0;
+  if (targetW == 0 || targetH == 0) return false;
+
+  bool isNative = false;
+  std::shared_ptr<QuickView::CdrCraftDocHolder> nativeDoc;
+  std::vector<uint8_t> xmlCopy;
+  float vbW = 0.0f;
+  float vbH = 0.0f;
+
+  {
+    std::lock_guard<std::mutex> lock(g_cdrPageCacheMutex);
+    if (pageIndex >= g_cdrPageCache.size()) return false;
+    const auto& page = g_cdrPageCache[pageIndex];
+    isNative = page.isNativeRaster;
+    if (isNative) {
+      nativeDoc = page.nativeDoc;
+    } else {
+      xmlCopy = page.xmlData;
+      vbW = page.viewBoxW;
+      vbH = page.viewBoxH;
+    }
+  }
+
+  if (isNative) {
+    const uint32_t maxLongPx = (std::max)(targetW, targetH);
+    return RenderNativeCdrPage(pageIndex, maxLongPx, outBgra, outW, outH, nativeDoc);
+  }
+
+  if (xmlCopy.empty() || vbW <= 0.0f || vbH <= 0.0f) return false;
+  float zoom = (std::min)(static_cast<float>(targetW) / vbW,
+                          static_cast<float>(targetH) / vbH);
+  if (zoom < 0.001f) zoom = 0.001f;
+  HRESULT hr = QuickView::QvRasterizeSvgResvg(
+      xmlCopy, zoom, outBgra, true, true, nullptr, nullptr, &outW, &outH);
+  return SUCCEEDED(hr) && outW > 0 && outH > 0 && !outBgra.empty();
 }
 
 // Forward declaration
@@ -13589,6 +13635,7 @@ static bool TryLoadCdrCraftDoc(
     doc = nullptr;
     ClearCdrPageCache();
     if (pageCount > 1) {
+      std::lock_guard<std::mutex> cacheLock(g_cdrPageCacheMutex);
       auto &cache = GetCdrPageCache();
       cache.resize(pageCount);
       for (size_t i = 0; i < pageCount; ++i) {
@@ -13813,14 +13860,20 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
 
   CdrPageData firstPageDataLocal;
   if (m_bPopulateCdrCache) {
+    std::lock_guard<std::mutex> cacheLock(g_cdrPageCacheMutex);
     g_cdrPageCache = std::move(processedPages);
   } else if (!processedPages.empty()) {
     firstPageDataLocal = std::move(processedPages[0]);
   }
 
   // Use first page for the output frame
+  CdrPageData firstPageCopy;
+  if (m_bPopulateCdrCache) {
+    std::lock_guard<std::mutex> cacheLock(g_cdrPageCacheMutex);
+    firstPageCopy = g_cdrPageCache[0];
+  }
   const CdrPageData& firstPage =
-      (m_bPopulateCdrCache ? g_cdrPageCache[0] : firstPageDataLocal);
+      (m_bPopulateCdrCache ? firstPageCopy : firstPageDataLocal);
   float svgW = firstPage.viewBoxW;
   float svgH = firstPage.viewBoxH;
   float svgVbX = firstPage.viewBoxX;

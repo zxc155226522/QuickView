@@ -93,8 +93,10 @@ public:
     }
     
     bool IsVisible() const { return m_opacity > 0.0f; }
+    float GetOpacity() const { return m_opacity; }
     void SetVisible(bool visible); // Triggers animation logic external to this class?
     // actually, we can just set a target state and let UpdateAnimation be called by Timer.
+    void ShowImmediately() { m_opacity = 1.0f; m_targetVisible = true; }
     void HideImmediately() { m_opacity = 0.0f; m_targetVisible = false; }
     bool IsPinned() const { return true; } // [A块] Always pinned
     void TogglePin() { m_isPinned = true; } // [A块] No-op, always pinned

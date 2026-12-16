@@ -809,6 +809,9 @@ bool RenderNativeCdrRegion(const std::shared_ptr<QuickView::CdrCraftDocHolder>& 
                            uint32_t targetW, uint32_t targetH,
                            std::vector<uint8_t>& outBgra,
                            uint32_t& outW, uint32_t& outH);
+bool RenderCdrPageThumbnail(uint32_t pageIndex, uint32_t targetW, uint32_t targetH,
+                            std::vector<uint8_t>& outBgra,
+                            uint32_t& outW, uint32_t& outH);
 
 // [CDR/CMX] Shared SVG post-processing: crop whitespace, inline styles,
 // insert page boundary rect, optionally expand viewBox for out-of-canvas

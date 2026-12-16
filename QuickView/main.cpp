@@ -7263,11 +7263,8 @@ g_toolbar.SetImageThumbPanelState(g_config.ImageThumbPanelSide);
     {
         RECT rc; GetClientRect(hwnd, &rc);
         g_toolbar.UpdateLayout((float)rc.right, (float)rc.bottom);
-        // [Fix] Toolbar starts visible — m_opacity defaults to 0, so we must
-        // explicitly set the target visible and kick the animation timer to
-        // fade it in immediately, rather than waiting for the first mouse move.
-        g_toolbar.SetVisible(true);
-        SetTimer(hwnd, 997, 16, nullptr);
+        // [Fix] Toolbar starts immediately visible when pinned — don't wait for async timer
+        g_toolbar.ShowImmediately();
         // Force initial render of all UI layers
         RequestRepaint(PaintLayer::All);
     }
@@ -8164,9 +8161,9 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd, UINT message, WPARAM wParam, LPA
             return 0;
         }
 
-// Thumbnail Batch Repaint Timer (997) - coalesces WM_THUMB_KEY_READY storms
-if (wParam == 997) {
-    KillTimer(hwnd, 997);
+// Thumbnail Batch Repaint Timer (992) - coalesces WM_THUMB_KEY_READY storms
+if (wParam == 992) {
+    KillTimer(hwnd, 992);
     if (g_gallery.IsVisible()) {
         RequestRepaint(PaintLayer::Gallery);
     }
@@ -8210,10 +8207,11 @@ if (wParam == 996) {
                  if (!g_toolbar.IsPinned()) g_toolbar.SetVisible(false);
             }
             
+            const float oldOpacity = g_toolbar.GetOpacity();
             bool animating = g_toolbar.UpdateAnimation();
             
-            // Only refresh when actually animating (opacity changing)
-            if (animating) {
+            // Refresh Static layer whenever animating or opacity changed (e.g. GlassUIAnimations=false)
+            if (animating || g_toolbar.GetOpacity() != oldOpacity) {
                 MarkStaticLayerDirty();  // Toolbar opacity is changing
             }
             
@@ -9723,7 +9721,7 @@ RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);  // OSD and Border ind
         // multiple ready notifications into one repaint. This prevents repaint
         // storms when the worker threads rapidly finish dozens of thumbnails.
         if (g_gallery.IsVisible() || g_imageThumbPanel.IsVisible()) {
-            SetTimer(hwnd, 997, 8, nullptr);  // 997 = thumbnail batch repaint timer
+            SetTimer(hwnd, 992, 8, nullptr);  // 992 = thumbnail batch repaint timer
         }
         return 0;
 

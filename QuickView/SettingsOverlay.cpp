@@ -3031,6 +3031,12 @@ void SettingsOverlay::SetVisible(bool visible) {
         // ... (Cleanup if needed)
         extern void SaveConfig();
         SaveConfig();
+
+        if (g_toolbar.IsPinned()) {
+            g_toolbar.ShowImmediately();
+            extern void RequestRepaint(QuickView::PaintLayer layerMask);
+            RequestRepaint(QuickView::PaintLayer::Static);
+        }
         
         if (m_hwnd) {
              extern void RestoreOverlayWindowState(HWND hwnd);

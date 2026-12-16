@@ -1,6 +1,9 @@
 #include "pch.h"
 #include "DocumentRenderController.h"
+#include "ImageLoader.h"
 
+#include <cstring>       // std::memcpy
+#include <filesystem>    // std::filesystem::path
 #include <objbase.h>     // CoInitializeEx/CoUninitialize (for thumbnail shell)
 
 namespace QuickView {
@@ -118,6 +121,36 @@ void DocumentRenderController::ProcessThumbnailRequest(const ThumbnailRequest& r
     result.requestId = request.requestId;
     result.pageIndex = request.pageIndex;
     result.status = E_FAIL;
+
+    const std::wstring ext = std::filesystem::path(request.path).extension().wstring();
+    if (_wcsicmp(ext.c_str(), L".cdr") == 0 || _wcsicmp(ext.c_str(), L".cmx") == 0) {
+        std::vector<uint8_t> bgra;
+        uint32_t outW = 0;
+        uint32_t outH = 0;
+        const int targetW = (std::max)(request.targetWidth, 64);
+        const int targetH = (std::max)(request.targetHeight, 64);
+        if (RenderCdrPageThumbnail(request.pageIndex,
+                                   static_cast<uint32_t>(targetW),
+                                   static_cast<uint32_t>(targetH),
+                                   bgra, outW, outH) &&
+            !bgra.empty() && outW > 0 && outH > 0) {
+            auto copied = std::make_shared<RawImageFrame>();
+            const size_t bufSize = bgra.size();
+            uint8_t* heapPixels = new uint8_t[bufSize];
+            std::memcpy(heapPixels, bgra.data(), bufSize);
+            copied->pixels = heapPixels;
+            copied->width = static_cast<int>(outW);
+            copied->height = static_cast<int>(outH);
+            copied->stride = static_cast<int>(outW) * 4;
+            copied->format = PixelFormat::BGRA8888;
+            copied->formatDetails = L"CDR";
+            copied->quality = DecodeQuality::Preview;
+            copied->memoryDeleter = MemoryDeleter::FromDeleteArray();
+            result.frame = std::move(copied);
+            result.status = S_OK;
+        }
+        return;
+    }
 
     std::wstring errorMessage;
     HRESULT hr = EnsureDocument(request.path, errorMessage);
