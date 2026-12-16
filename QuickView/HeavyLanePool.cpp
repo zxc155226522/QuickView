@@ -2104,6 +2104,10 @@ bool HeavyLanePool::ShouldWarmupMasterBacking() const {
     if (m_titanSrcW <= 0 || m_titanSrcH <= 0) return false;
     if (m_titanSrcW < 8000 && m_titanSrcH < 8000) return false;
 
+    const auto fmt = m_titanFormat.load();
+    // TIFF 已支持多线程采样预览与原生 ROI 瓦片按需解码，无需全图 MasterWarmup 阻塞首屏。
+    if (fmt == QuickView::TitanFormat::TIFF) return false;
+
     // [Tier 2: Medium-Large] If the unpacked image is < 1.5 GB, ALWAYS use Direct-to-MMF full decode.
     // This entirely bypasses DecodeWorker for images up to ~384 MP, removing IPC and double-decode overhead.
     size_t unpackedBytes = (size_t)m_titanSrcW * (size_t)m_titanSrcH * 4ULL;
@@ -2114,7 +2118,6 @@ bool HeavyLanePool::ShouldWarmupMasterBacking() const {
     // [Tier 3: Ultra-Large] > 1.5 GB
     // For formats lacking native scaling/region decode, we STILL must do a full decode to MMF
     // to prevent DecodeWorker from doing repeated OOM full-decodes.
-    const auto fmt = m_titanFormat.load();
     return (fmt == QuickView::TitanFormat::PNG ||
             fmt == QuickView::TitanFormat::AVIF ||
             fmt == QuickView::TitanFormat::JXL);
