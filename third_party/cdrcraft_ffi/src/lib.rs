@@ -382,26 +382,30 @@ pub unsafe extern "C" fn cdrcraft_render_region_bgra(
         let Some(area) = page_content_area(d, page_index) else {
             return -3;
         };
-        let nu0 = u0.clamp(0.0, 1.0);
-        let nu1 = u1.clamp(0.0, 1.0);
-        let nv0 = v0.clamp(0.0, 1.0);
-        let nv1 = v1.clamp(0.0, 1.0);
-        if nu1 <= nu0 || nv1 <= nv0 {
+        if u1 <= u0 || v1 <= v0 || !u0.is_finite() || !v0.is_finite() || !u1.is_finite() || !v1.is_finite() {
             return -3;
         }
 
+        // Do NOT clamp [u0, v0, u1, v1] to [0, 1]: CdrViewportGeometry adds
+        // margin outside the content bounds, and render_area_image naturally
+        // fills out-of-bounds areas with white so viewX/Y/W/H match 1:1.
         // Screen/SVG Y goes top->bottom (v0..v1); TraceDraw page Y goes bottom->top.
-        let sub_x0 = area.x0 + area.width() * nu0;
-        let sub_x1 = area.x0 + area.width() * nu1;
-        let sub_y0 = area.y1 - area.height() * nv1;
-        let sub_y1 = area.y1 - area.height() * nv0;
+        let sub_x0 = area.x0 + area.width() * u0;
+        let sub_x1 = area.x0 + area.width() * u1;
+        let sub_y0 = area.y1 - area.height() * v1;
+        let sub_y1 = area.y1 - area.height() * v0;
         let sub = tracedraw_core::geometry::Rect::new(sub_x0, sub_y0, sub_x1, sub_y1);
         if !(sub.width() > 0.0 && sub.height() > 0.0) {
             return -3;
         }
         let dpi_x = f64::from(target_w) * 25.4 / sub.width();
         let dpi_y = f64::from(target_h) * 25.4 / sub.height();
-        let dpi = dpi_x.max(dpi_y);
+        let mut dpi = 0.5 * (dpi_x + dpi_y);
+        // Keep within render_area_image's 8192px cap uniformly so aspect ratio never skews.
+        let max_zoom = (8192.0 / sub.width()).min(8192.0 / sub.height());
+        if dpi / 25.4 > max_zoom {
+            dpi = max_zoom * 25.4;
+        }
         if !(dpi.is_finite() && dpi > 0.0) {
             return -3;
         }
