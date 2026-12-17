@@ -274,9 +274,8 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
     bool unknownDims = (info.width <= 0 || info.height <= 0);
     uintmax_t observedFileSize = (info.fileSize > 0) ? info.fileSize : fileSize;
     bool fallbackFileTrigger = unknownDims && observedFileSize >= (32ull * 1024ull * 1024ull);
-    bool largeTiffTrigger = ((fmtUpper == L"TIF" || fmtUpper == L"TIFF") && observedFileSize >= (64ull * 1024ull * 1024ull));
 
-    bool enableTitan = (sizeTrigger || pixelTrigger || fallbackFileTrigger || largeTiffTrigger) && isSupportedFormat;
+    bool enableTitan = (sizeTrigger || pixelTrigger || fallbackFileTrigger) && isSupportedFormat;
     
 
     if (enableTitan) {
@@ -603,6 +602,9 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
         if (isSmall) {
             QV_LOG("Dispatch_Route", TraceLoggingString("FormatSmall FastLane", "Action"));
             m_fastLane.Push(path, imageId, m_targetHdrHeadroomStops.load(std::memory_order_relaxed), targetSlot, generationId);
+        } else if (info.format == L"TIFF" && !enableTitan) {
+            QV_LOG("Dispatch_Route", TraceLoggingString("TiffFullDecode HeavyLane", "Action"));
+            m_heavyPool->SubmitFullDecode(path, imageId, primaryMMF, targetSlot, generationId);
         } else {
             QV_LOG("Dispatch_Route", TraceLoggingString("FormatLarge HeavyLane", "Action"));
             m_heavyPool->Submit(path, imageId, primaryMMF, targetSlot, generationId);
