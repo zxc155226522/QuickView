@@ -3060,7 +3060,7 @@ HRESULT CImageLoader::LoadRegionToFrame(
         );
 
         if (SUCCEEDED(hrRegion)) {
-          ImageLoaderSimd::ResizeBilinear(
+          ImageLoaderSimd::ResizeAreaAverageStreaming(
               roiResult.pixels, roiResult.width, roiResult.height, roiResult.stride,
               outFrame->pixels, plan.contentW, plan.contentH, outFrame->stride
           );
@@ -4915,8 +4915,12 @@ HRESULT ExportToPng(LPCWSTR inPath, LPCWSTR outPath, int maxDim,
         }
       } else if (frame.pixels && frame.width > 0 && frame.height > 0) {
         int stride = frame.stride ? frame.stride : frame.width * 4;
-        std::vector<uint8_t> buf(frame.pixels,
-                                 frame.pixels + (size_t)stride * frame.height);
+        const size_t tightRow = static_cast<size_t>(frame.width) * 4;
+        std::vector<uint8_t> buf(tightRow * frame.height);
+        for (int y = 0; y < frame.height; ++y) {
+          std::memcpy(buf.data() + static_cast<size_t>(y) * tightRow,
+                      frame.pixels + static_cast<size_t>(y) * stride, tightRow);
+        }
         hr = SaveBgraAsPng(wf, outPath, buf, (uint32_t)frame.width, (uint32_t)frame.height);
       } else {
         hr = E_FAIL;

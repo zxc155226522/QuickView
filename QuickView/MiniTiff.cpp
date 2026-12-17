@@ -440,46 +440,55 @@ bool GetDimensions(const uint8_t* data, size_t size, uint32_t* outWidth, uint32_
     return true;
 }
 
-// Shared box-filtered row sampler for uncompressed 8-bit stripped TIFFs (RGB, Grayscale, CMYK+Alpha).
+// Shared exact area-averaging row sampler for uncompressed 8-bit stripped TIFFs.
+// When step <= 12 (all viewer & LOD tile scales), 100% of source pixels in each
+// [sx0, sx1) x [sy0, sy1) cell are averaged. For huge thumbnails (step > 12),
+// up to 8 evenly spaced rows x 100% horizontal pixels are averaged to cap SMB I/O.
 static void BoxSampleUncompressedRow(
     const uint8_t* data, const TiffImageDesc& desc,
     uint64_t rowBytes, uint32_t rowsPerStrip,
     uint32_t cropX, uint32_t cropY, uint32_t cropW, uint32_t cropH,
-    uint32_t oy, uint32_t outW, uint32_t step, uint32_t gridX, uint32_t gridY,
+    uint32_t oy, uint32_t outW, uint32_t step,
     const CmykIccXform& cmykXform, bool cmykHasAlpha, uint8_t* dstRow) {
     const uint32_t samples = desc.samples;
     const uint32_t pixelStride = samples;
     const uint16_t photometric = desc.photometric;
     const uint32_t maxX = cropX + cropW;
     const uint32_t maxY = cropY + cropH;
-    const uint32_t syBase = cropY + oy * step;
-    if (syBase >= maxY) return;
+    const uint32_t sy0 = cropY + oy * step;
+    if (sy0 >= maxY) return;
+    const uint32_t sy1 = (std::min)(sy0 + step, maxY);
+    const uint32_t rowSpan = sy1 - sy0;
+    const uint32_t ySamples = (step <= 12) ? rowSpan : (std::min)(rowSpan, 8u);
 
-    const unsigned totalSamples = gridX * gridY;
     const CmykLut* lut = cmykXform.lut.get();
 
     for (uint32_t ox = 0; ox < outW; ++ox) {
-        const uint32_t sxBase = cropX + ox * step;
-        if (sxBase >= maxX) break;
+        const uint32_t sx0 = cropX + ox * step;
+        if (sx0 >= maxX) break;
+        const uint32_t sx1 = (std::min)(sx0 + step, maxX);
+        const uint32_t colSpan = sx1 - sx0;
 
-        unsigned sumB = 0, sumG = 0, sumR = 0, sumA = 0;
-        for (uint32_t gy = 0; gy < gridY; ++gy) {
-            uint32_t sy = (gridY == 1) ? (syBase + step / 2) : (syBase + (gy * step) / gridY);
+        uint64_t sumB = 0, sumG = 0, sumR = 0, sumA = 0;
+        const uint32_t totalSamples = ySamples * colSpan;
+
+        for (uint32_t gy = 0; gy < ySamples; ++gy) {
+            uint32_t sy = (ySamples == rowSpan) ? (sy0 + gy) : (sy0 + (gy * rowSpan) / ySamples);
             if (sy >= maxY) sy = maxY - 1;
             uint32_t strip = sy / rowsPerStrip;
             uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
-            const uint8_t* gridRow = data + rowOff;
+            const uint8_t* gridRow = data + rowOff + static_cast<size_t>(sx0) * pixelStride;
 
-            for (uint32_t gx = 0; gx < gridX; ++gx) {
-                uint32_t sx = (gridX == 1) ? (sxBase + step / 2) : (sxBase + (gx * step) / gridX);
-                if (sx >= maxX) sx = maxX - 1;
-                const uint8_t* sp = gridRow + static_cast<size_t>(sx) * pixelStride;
-
-                if (photometric == 5) {
+            if (photometric == 5) {
+                for (uint32_t gx = 0; gx < colSpan; ++gx) {
+                    const uint8_t* sp = gridRow + static_cast<size_t>(gx) * pixelStride;
                     uint8_t pb = 0, pg = 0, pr = 0, pa = 255;
                     SampleCmykPixelToBgra(lut, cmykXform.xform, sp, samples, cmykHasAlpha, pb, pg, pr, pa);
                     sumB += pb; sumG += pg; sumR += pr; sumA += pa;
-                } else if (photometric == 2) {
+                }
+            } else if (photometric == 2) {
+                for (uint32_t gx = 0; gx < colSpan; ++gx) {
+                    const uint8_t* sp = gridRow + static_cast<size_t>(gx) * pixelStride;
                     uint8_t r = sp[0], g = sp[1], b = sp[2];
                     uint8_t a = (samples >= 4) ? sp[3] : 255;
                     if (samples >= 4 && desc.extraSamples != 1) {
@@ -488,7 +497,10 @@ static void BoxSampleUncompressedRow(
                         b = static_cast<uint8_t>((b * a + 127) / 255);
                     }
                     sumB += b; sumG += g; sumR += r; sumA += a;
-                } else {
+                }
+            } else {
+                for (uint32_t gx = 0; gx < colSpan; ++gx) {
+                    const uint8_t* sp = gridRow + static_cast<size_t>(gx) * pixelStride;
                     uint8_t v = sp[0];
                     if (photometric == 0) v = static_cast<uint8_t>(255 - v);
                     uint8_t a = (samples > 1) ? sp[1] : 255;
@@ -501,14 +513,14 @@ static void BoxSampleUncompressedRow(
         }
 
         const size_t o = static_cast<size_t>(ox) * 4;
-        dstRow[o + 0] = static_cast<uint8_t>(sumB / totalSamples);
-        dstRow[o + 1] = static_cast<uint8_t>(sumG / totalSamples);
-        dstRow[o + 2] = static_cast<uint8_t>(sumR / totalSamples);
-        dstRow[o + 3] = static_cast<uint8_t>(sumA / totalSamples);
+        dstRow[o + 0] = static_cast<uint8_t>((sumB + totalSamples / 2) / totalSamples);
+        dstRow[o + 1] = static_cast<uint8_t>((sumG + totalSamples / 2) / totalSamples);
+        dstRow[o + 2] = static_cast<uint8_t>((sumR + totalSamples / 2) / totalSamples);
+        dstRow[o + 3] = static_cast<uint8_t>((sumA + totalSamples / 2) / totalSamples);
     }
 }
 
-// Fast box-filtered region decode for uncompressed 8-bit stripped TIFFs
+// Fast exact area-averaged region decode for uncompressed 8-bit stripped TIFFs
 // when the caller requests a downscaled output (e.g. Titan LOD > 0 tiles).
 static HRESULT LoadUncompressedRegionSampled(
     const uint8_t* data, size_t size,
@@ -529,18 +541,11 @@ static HRESULT LoadUncompressedRegionSampled(
     const uint64_t stripsCount = (desc.height + rowsPerStrip - 1) / rowsPerStrip;
     if (desc.offsets.size() < stripsCount) return E_FAIL;
 
-    static constexpr uint32_t kGridX = 2;
-    static constexpr uint32_t kGridY = 2;
     const uint32_t maxY = static_cast<uint32_t>(cropY + cropH);
-    for (uint32_t oy = 0; oy < outH; ++oy) {
-        uint32_t syBase = static_cast<uint32_t>(cropY) + oy * step;
-        for (uint32_t gy = 0; gy < kGridY; ++gy) {
-            uint32_t sy = syBase + (gy * step) / kGridY;
-            if (sy >= maxY) sy = maxY - 1;
-            uint32_t strip = sy / rowsPerStrip;
-            uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
-            if (rowOff + rowBytes > size) return E_FAIL;
-        }
+    for (uint32_t sy = static_cast<uint32_t>(cropY); sy < maxY; ++sy) {
+        uint32_t strip = sy / rowsPerStrip;
+        uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
+        if (rowOff + rowBytes > size) return E_FAIL;
     }
 
     int outStride = ((outW * 4) + 63) & ~63;
@@ -565,7 +570,7 @@ static HRESULT LoadUncompressedRegionSampled(
         BoxSampleUncompressedRow(data, desc, rowBytes, rowsPerStrip,
                                  static_cast<uint32_t>(cropX), static_cast<uint32_t>(cropY),
                                  static_cast<uint32_t>(cropW), static_cast<uint32_t>(cropH),
-                                 oy, outW, step, kGridX, kGridY, cmykXform, cmykHasAlpha, dstRow);
+                                 oy, outW, step, cmykXform, cmykHasAlpha, dstRow);
     };
 
     unsigned hw = std::thread::hardware_concurrency();
@@ -1331,13 +1336,14 @@ static HRESULT LoadUncompressedPreview(const uint8_t* data, size_t size,
     if (desc.offsets.size() < stripsCount) return E_FAIL;
 
     // Validate every sampled row's source offset BEFORE allocating.
-    const uint32_t kGridX = (desc.photometric == 5) ? 2u : 4u;
-    const uint32_t kGridY = (desc.photometric == 5) ? 2u : 4u;
     for (uint32_t oy = 0; oy < outH; ++oy) {
-        uint32_t syBase = oy * step;
-        if (syBase >= h) break;
-        for (uint32_t gy = 0; gy < kGridY; ++gy) {
-            uint32_t sy = (kGridY == 1) ? (syBase + step / 2) : (syBase + (gy * step) / kGridY);
+        uint32_t sy0 = oy * step;
+        if (sy0 >= h) break;
+        uint32_t sy1 = (std::min)(sy0 + step, h);
+        uint32_t rowSpan = sy1 - sy0;
+        uint32_t ySamples = (step <= 12) ? rowSpan : (std::min)(rowSpan, 8u);
+        for (uint32_t gy = 0; gy < ySamples; ++gy) {
+            uint32_t sy = (ySamples == rowSpan) ? (sy0 + gy) : (sy0 + (gy * rowSpan) / ySamples);
             if (sy >= h) sy = h - 1;
             uint32_t strip = sy / rowsPerStrip;
             uint64_t rowOff = desc.offsets[strip] + (static_cast<uint64_t>(sy) - strip * rowsPerStrip) * rowBytes;
@@ -1371,7 +1377,7 @@ static HRESULT LoadUncompressedPreview(const uint8_t* data, size_t size,
     auto processRow = [&](uint32_t oy) {
         uint8_t* dstRow = pixels + static_cast<size_t>(oy) * outStride;
         BoxSampleUncompressedRow(data, desc, rowBytes, rowsPerStrip,
-                                 0, 0, w, h, oy, outW, step, kGridX, kGridY,
+                                 0, 0, w, h, oy, outW, step,
                                  cmykXform, cmykHasAlpha, dstRow);
     };
 
@@ -1789,7 +1795,43 @@ HRESULT Load(const uint8_t* data, size_t size,
         return (status == Status::Unsupported) ? E_NOTIMPL : E_FAIL;
     }
 
-    return DecodePreviewOrFull(data, size, ctx, result, desc, 256);
+    // For downscaled main-viewer requests, prefer an adequate SubIFD/pyramid level
+    // (width >= targetWidth && height >= targetHeight) when available, cutting I/O
+    // while preserving full IFD0 dimensions in metadata.
+    const uint32_t primaryW = desc.width;
+    const uint32_t primaryH = desc.height;
+    if (ctx.targetWidth > 0 && ctx.targetHeight > 0 &&
+        (static_cast<uint32_t>(ctx.targetWidth) < primaryW ||
+         static_cast<uint32_t>(ctx.targetHeight) < primaryH)) {
+        std::vector<IfdInfo> ifds = EnumerateTiffIfds(data, size);
+        const IfdInfo* bestSub = nullptr;
+        uint64_t bestPixels = static_cast<uint64_t>(primaryW) * primaryH;
+        for (size_t i = 1; i < ifds.size(); ++i) {
+            if (ifds[i].w >= static_cast<uint32_t>(ctx.targetWidth) &&
+                ifds[i].h >= static_cast<uint32_t>(ctx.targetHeight)) {
+                uint64_t px = static_cast<uint64_t>(ifds[i].w) * ifds[i].h;
+                if (px < bestPixels) {
+                    bestPixels = px;
+                    bestSub = &ifds[i];
+                }
+            }
+        }
+        if (bestSub) {
+            TiffImageDesc subDesc;
+            if (ParseTiffIFD(data, size, subDesc, bestSub->off) == Status::Ok &&
+                CapabilityGate(subDesc) == Status::Ok) {
+                if (subDesc.iccProfile.empty()) subDesc.iccProfile = desc.iccProfile;
+                desc = std::move(subDesc);
+            }
+        }
+    }
+
+    HRESULT hr = DecodePreviewOrFull(data, size, ctx, result, desc, 256);
+    if (SUCCEEDED(hr)) {
+        result.metadata.Width = primaryW;
+        result.metadata.Height = primaryH;
+    }
+    return hr;
 }
 
 } // namespace QuickView::MiniTiff

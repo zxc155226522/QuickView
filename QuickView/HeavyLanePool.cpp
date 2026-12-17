@@ -1265,8 +1265,10 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
               // --- Standard Decode (Full/Scaled) ---
               int targetW = 0, targetH = 0;
               if (!job.isFullDecode) {
-                   int screenW = GetSystemMetrics(SM_CXSCREEN);
-                   int screenH = GetSystemMetrics(SM_CYSCREEN);
+                   float dpiScale = static_cast<float>(GetDpiForSystem()) / 96.0f;
+                   if (dpiScale < 1.0f) dpiScale = 1.0f;
+                   int screenW = static_cast<int>(GetSystemMetrics(SM_CXSCREEN) * dpiScale + 0.5f);
+                   int screenH = static_cast<int>(GetSystemMetrics(SM_CYSCREEN) * dpiScale + 0.5f);
                    
                    float srcRatio = (float)m_titanSrcW / (float)m_titanSrcH;
                    float screenRatio = (float)screenW / (float)screenH;
