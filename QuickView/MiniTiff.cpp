@@ -459,7 +459,9 @@ static void BoxSampleUncompressedRow(
     if (sy0 >= maxY) return;
     const uint32_t sy1 = (std::min)(sy0 + step, maxY);
     const uint32_t rowSpan = sy1 - sy0;
-    const uint32_t ySamples = (step <= 12) ? rowSpan : (std::min)(rowSpan, 8u);
+    const uint32_t ySamples = (step <= 12) ? rowSpan
+                            : (step <= 32) ? (std::min)(rowSpan, 4u)
+                                           : 1u;
 
     const CmykLut* lut = cmykXform.lut.get();
 
@@ -1341,7 +1343,9 @@ static HRESULT LoadUncompressedPreview(const uint8_t* data, size_t size,
         if (sy0 >= h) break;
         uint32_t sy1 = (std::min)(sy0 + step, h);
         uint32_t rowSpan = sy1 - sy0;
-        uint32_t ySamples = (step <= 12) ? rowSpan : (std::min)(rowSpan, 8u);
+        uint32_t ySamples = (step <= 12) ? rowSpan
+                          : (step <= 32) ? (std::min)(rowSpan, 4u)
+                                         : 1u;
         for (uint32_t gy = 0; gy < ySamples; ++gy) {
             uint32_t sy = (ySamples == rowSpan) ? (sy0 + gy) : (sy0 + (gy * rowSpan) / ySamples);
             if (sy >= h) sy = h - 1;

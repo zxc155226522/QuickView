@@ -627,7 +627,8 @@ public:
   // worker; Explorer thumbnails look better unpremultiplied on its own plate).
   // Raster formats (PDF/AI etc.) are always opaque regardless of this flag.
   HRESULT LoadThumbnail(LPCWSTR filePath, int targetSize, ThumbData *pData,
-                        bool allowSlow = true, bool transparentBg = false);
+                        bool allowSlow = true, bool transparentBg = false,
+                        bool allowShellCache = true);
 
   // [Adaptive Background] Compute transparency and high-contrast background recommendation
   static uint32_t AnalyzeAdaptiveBackground(const uint8_t *raw, int w, int h, int stride,

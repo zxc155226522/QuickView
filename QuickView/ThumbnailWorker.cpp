@@ -408,7 +408,7 @@ static void RenderAndRespond(PipeTask& t, CImageLoader& loader, bool degrade) {
   HRESULT hr = E_FAIL;
   int targetSize = degrade ? (int)std::min((uint32_t)t.size, kLargeThumbMax) : (int)t.size;
   __try {
-    hr = loader.LoadThumbnail(t.path.c_str(), targetSize, &thumb, true, transparentBg);
+    hr = loader.LoadThumbnail(t.path.c_str(), targetSize, &thumb, true, transparentBg, /*allowShellCache=*/false);
   } __except (EXCEPTION_EXECUTE_HANDLER) {
     hr = E_FAIL;
     ServerLog(L"LoadThumbnail threw, path=" + t.path);
@@ -428,7 +428,7 @@ static void RenderAndRespond(PipeTask& t, CImageLoader& loader, bool degrade) {
       auto r0 = std::chrono::steady_clock::now();
       thumb = CImageLoader::ThumbData{};
       __try {
-        hr = loader.LoadThumbnail(t.path.c_str(), targetSize, &thumb, true, transparentBg);
+        hr = loader.LoadThumbnail(t.path.c_str(), targetSize, &thumb, true, transparentBg, /*allowShellCache=*/false);
       } __except (EXCEPTION_EXECUTE_HANDLER) {
         hr = E_FAIL;
         ServerLog(L"LoadThumbnail threw (retry), path=" + t.path);
@@ -551,7 +551,7 @@ int QuickView::RunThumbnailWorker(int argc, LPWSTR* argv) {
     CImageLoader::ThumbData thumb;
     const bool transparentBg = WantsTransparentBackground(inputPath);
     HRESULT hr =
-        loader.LoadThumbnail(inputPath.c_str(), size, &thumb, true, transparentBg);
+        loader.LoadThumbnail(inputPath.c_str(), size, &thumb, true, transparentBg, /*allowShellCache=*/false);
     if (GetEnvironmentVariableW(L"QV_PSD_DEBUG", nullptr, 0) > 0) {
       fwprintf(stderr, L"[thumb] hr=0x%08X %dx%d loader=%s\n",
                static_cast<unsigned>(hr), thumb.width, thumb.height,

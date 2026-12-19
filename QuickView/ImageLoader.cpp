@@ -5278,7 +5278,7 @@ void CImageLoader::AnalyzeThumbAdaptiveBackground(ThumbData *pData) {
 
 HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
                                     ThumbData *pData, bool allowSlow,
-                                    bool transparentBg) {
+                                    bool transparentBg, bool allowShellCache) {
   if (!filePath || !pData)
     return E_INVALIDARG;
   pData->isValid = false;
@@ -5314,7 +5314,7 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
        pathLower.ends_with(L".dwg") || pathLower.ends_with(L".cdr") ||
        pathLower.ends_with(L".cmx"));
 
-  if (!skipShellCache) {
+  if (!skipShellCache && allowShellCache) {
     HRESULT shellHr = LoadShellThumbnail(filePath, targetSize, pData,
                                          /*cacheOnly=*/true);
     if (SUCCEEDED(shellHr) && pData->isValid) {
@@ -5378,7 +5378,7 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
   }
   if (format == L"TIFF" &&
       tryEmbeddedPreview(L"TIFF Preview", PreviewExtractor::ExtractFromTIFF,
-                         /*enforceMinSize=*/true)) {
+                         /*enforceMinSize=*/mappedSize < 100ULL * 1024 * 1024)) {
     return finishSuccess();
   }
   if ((format == L"HEIC" || pathLower.ends_with(L".heic") ||

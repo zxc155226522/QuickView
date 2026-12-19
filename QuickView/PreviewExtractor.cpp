@@ -95,6 +95,53 @@ bool PreviewExtractor::ExtractFromTIFF(const uint8_t* data, size_t size, Extract
     return false;
 }
 
+// Extract embedded JPEG thumbnail (8BIM ID 1036/1033) from a Photoshop Image Resources block.
+static bool ExtractFromPhotoshopResources(const uint8_t* res, size_t resLen,
+                                          uint64_t& outRelOffset, uint64_t& outSize) {
+    size_t offset = 0;
+    while (offset + 12 <= resLen) {
+        if (std::memcmp(res + offset, "8BIM", 4) != 0) break;
+        offset += 4;
+
+        uint16_t id = static_cast<uint16_t>((res[offset] << 8) | res[offset + 1]);
+        offset += 2;
+
+        uint8_t nameLen = res[offset];
+        offset += 1 + nameLen;
+        if (offset % 2 != 0) offset++; // Pad
+
+        if (offset + 4 > resLen) break;
+        uint32_t sizeData = (static_cast<uint32_t>(res[offset]) << 24) |
+                            (static_cast<uint32_t>(res[offset + 1]) << 16) |
+                            (static_cast<uint32_t>(res[offset + 2]) << 8) |
+                            static_cast<uint32_t>(res[offset + 3]);
+        offset += 4;
+
+        if (offset + sizeData > resLen) break;
+
+        if ((id == 1036 || id == 1033) && sizeData > 28) {
+            uint32_t format = (static_cast<uint32_t>(res[offset]) << 24) |
+                              (static_cast<uint32_t>(res[offset + 1]) << 16) |
+                              (static_cast<uint32_t>(res[offset + 2]) << 8) |
+                              static_cast<uint32_t>(res[offset + 3]);
+            if (format == 1) { // kJpegRGB
+                uint64_t jpgOff = offset + 28;
+                uint64_t jpgSz = sizeData - 28;
+                if (jpgSz >= 512 && jpgOff + jpgSz <= resLen &&
+                    res[jpgOff] == 0xFF && res[jpgOff + 1] == 0xD8) {
+                    outRelOffset = jpgOff;
+                    outSize = jpgSz;
+                    return true;
+                }
+            }
+        }
+
+        offset += sizeData;
+        if (offset % 2 != 0) offset++; // Pad
+    }
+    return false;
+}
+
 bool PreviewExtractor::ParseTiffIFD(const uint8_t* data, size_t size, size_t offset, bool isLE, uint64_t& jpegOffset, uint64_t& jpegSize) {
     if (offset + 2 > size) return false;
     
@@ -106,6 +153,8 @@ bool PreviewExtractor::ParseTiffIFD(const uint8_t* data, size_t size, size_t off
 
     uint64_t subIfdOffset = 0;
     uint64_t exifIfdOffset = 0;
+    uint64_t psResOffset = 0;
+    uint64_t psResSize = 0;
     
     for (int i = 0; i < count; i++) {
         const uint8_t* ev = data + current + i * entrySize;
@@ -131,11 +180,26 @@ bool PreviewExtractor::ParseTiffIFD(const uint8_t* data, size_t size, size_t off
         else if (tag == 0x8769) {
             exifIfdOffset = valOrOff;
         }
+        // Photoshop Image Resources (0x8649 / 34377) - contains 8BIM 1036/1033 JPEG thumbnail
+        else if (tag == 0x8649 && cnt > 28 && (type == 1 || type == 7)) {
+            psResOffset = valOrOff;
+            psResSize = cnt;
+        }
     }
     
     // Check if valid JPEG thumbnail was found in this IFD
     if (jpegOffset > 0 && jpegSize >= 512 && jpegOffset + jpegSize <= size) {
         if (data[jpegOffset] == 0xFF && data[jpegOffset + 1] == 0xD8) {
+            return true;
+        }
+    }
+
+    // Check Photoshop Image Resources (Tag 34377) for embedded 8BIM JPEG thumbnail
+    if (psResOffset > 0 && psResSize > 28 && psResOffset + psResSize <= size) {
+        uint64_t relOff = 0, relSz = 0;
+        if (ExtractFromPhotoshopResources(data + psResOffset, static_cast<size_t>(psResSize), relOff, relSz)) {
+            jpegOffset = psResOffset + relOff;
+            jpegSize = relSz;
             return true;
         }
     }
@@ -243,56 +307,12 @@ bool PreviewExtractor::ExtractFromPSD(const uint8_t* data, size_t size, Extracte
     
     if (resEnd > size) return false;
     
-    // Parse Resources
-    while (offset < resEnd) {
-        if (offset + 6 > resEnd) break;
-        // Signature 8BIM
-        if (std::memcmp(data + offset, "8BIM", 4) != 0) break;
-        offset += 4;
-        
-        uint16_t id = U16BE(data + offset);
-        offset += 2;
-        
-        // Name (Pascal String, padded to even)
-        uint8_t nameLen = data[offset];
-        offset += 1 + nameLen;
-        if (offset % 2 != 0) offset++; // Pad
-        
-        if (offset + 4 > resEnd) break;
-        uint32_t sizeData = U32BE(data + offset);
-        offset += 4;
-        
-        if (offset + sizeData > resEnd) break;
-        
-        // ID 1033 (Thumbnail resource 1) or 1036 (Thumbnail resource 2 - preferred)
-        if (id == 1036 || id == 1033) {
-            // Found thumbnail resource!
-            // Format: 
-            // 4 bytes: Format (1 = kJpegRGB)
-            // 4 bytes: Width
-            // 4 bytes: Height
-            // 4 bytes: WidthBytes
-            // 4 bytes: TotalSize
-            // 4 bytes: SizeCompressed
-            // 2 bytes: BitsPerPixel
-            // 2 bytes: Planes
-            // Data...
-            
-            if (sizeData > 28) {
-                uint32_t format = U32BE(data + offset);
-                if (format == 1) { // JPEG
-                    // JPEG data starts at offset + 28
-                    out.pData = data + offset + 28;
-                    out.size = sizeData - 28;
-                    return true;
-                }
-            }
-        }
-        
-        offset += sizeData;
-        if (offset % 2 != 0) offset++; // Pad
+    uint64_t relOff = 0, relSz = 0;
+    if (ExtractFromPhotoshopResources(data + offset, imgResLen, relOff, relSz)) {
+        out.pData = data + offset + static_cast<size_t>(relOff);
+        out.size = static_cast<size_t>(relSz);
+        return true;
     }
-    
     return false;
 }
 
