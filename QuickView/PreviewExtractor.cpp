@@ -194,8 +194,10 @@ bool PreviewExtractor::ParseTiffIFD(const uint8_t* data, size_t size, size_t off
         }
     }
 
-    // Check Photoshop Image Resources (Tag 34377) for embedded 8BIM JPEG thumbnail
-    if (psResOffset > 0 && psResSize > 28 && psResOffset + psResSize <= size) {
+    // Check Photoshop Image Resources (Tag 34377) for embedded 8BIM JPEG thumbnail.
+    // Only use this for huge TIFFs (>= 100 MB) to avoid showing Photoshop's baked
+    // spot-color channel overlays on normal print/DTF TIFF thumbnails.
+    if (size >= 100ULL * 1024 * 1024 && psResOffset > 0 && psResSize > 28 && psResOffset + psResSize <= size) {
         uint64_t relOff = 0, relSz = 0;
         if (ExtractFromPhotoshopResources(data + psResOffset, static_cast<size_t>(psResSize), relOff, relSz)) {
             jpegOffset = psResOffset + relOff;
