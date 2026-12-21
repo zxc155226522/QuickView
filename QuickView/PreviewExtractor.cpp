@@ -155,6 +155,9 @@ bool PreviewExtractor::ParseTiffIFD(const uint8_t* data, size_t size, size_t off
     uint64_t exifIfdOffset = 0;
     uint64_t psResOffset = 0;
     uint64_t psResSize = 0;
+    uint32_t photometric = 0;
+    uint32_t samplesPerPixel = 0;
+    bool hasExtraSamples = false;
     
     for (int i = 0; i < count; i++) {
         const uint8_t* ev = data + current + i * entrySize;
@@ -180,6 +183,18 @@ bool PreviewExtractor::ParseTiffIFD(const uint8_t* data, size_t size, size_t off
         else if (tag == 0x8769) {
             exifIfdOffset = valOrOff;
         }
+        // PhotometricInterpretation (0x0106 / 262)
+        else if (tag == 0x0106 && cnt == 1) {
+            photometric = (type == 3) ? (isLE ? U16LE(ev + 8) : U16BE(ev + 8)) : valOrOff;
+        }
+        // SamplesPerPixel (0x0115 / 277)
+        else if (tag == 0x0115 && cnt == 1) {
+            samplesPerPixel = (type == 3) ? (isLE ? U16LE(ev + 8) : U16BE(ev + 8)) : valOrOff;
+        }
+        // ExtraSamples (0x0152 / 338) - alpha or spot-color channels
+        else if (tag == 0x0152 && cnt > 0) {
+            hasExtraSamples = true;
+        }
         // Photoshop Image Resources (0x8649 / 34377) - contains 8BIM 1036/1033 JPEG thumbnail
         else if (tag == 0x8649 && cnt > 28 && (type == 1 || type == 7)) {
             psResOffset = valOrOff;
@@ -195,9 +210,13 @@ bool PreviewExtractor::ParseTiffIFD(const uint8_t* data, size_t size, size_t off
     }
 
     // Check Photoshop Image Resources (Tag 34377) for embedded 8BIM JPEG thumbnail.
-    // Only use this for huge TIFFs (>= 100 MB) to avoid showing Photoshop's baked
-    // spot-color channel overlays on normal print/DTF TIFF thumbnails.
-    if (size >= 100ULL * 1024 * 1024 && psResOffset > 0 && psResSize > 28 && psResOffset + psResSize <= size) {
+    // Only use this for huge TIFFs (>= 512 MB) WITHOUT extra/spot channels, because
+    // Photoshop bakes spot-color channel overlays (e.g. magenta white-ink previews)
+    // into the 8BIM thumbnail resource.
+    const bool hasSpotOrExtraChannels =
+        hasExtraSamples || (photometric == 5 && samplesPerPixel > 4);
+    if (size >= 512ULL * 1024 * 1024 && !hasSpotOrExtraChannels &&
+        psResOffset > 0 && psResSize > 28 && psResOffset + psResSize <= size) {
         uint64_t relOff = 0, relSz = 0;
         if (ExtractFromPhotoshopResources(data + psResOffset, static_cast<size_t>(psResSize), relOff, relSz)) {
             jpegOffset = psResOffset + relOff;

@@ -5378,7 +5378,7 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
   }
   if (format == L"TIFF" &&
       tryEmbeddedPreview(L"TIFF Preview", PreviewExtractor::ExtractFromTIFF,
-                         /*enforceMinSize=*/mappedSize < 100ULL * 1024 * 1024)) {
+                         /*enforceMinSize=*/mappedSize < 512ULL * 1024 * 1024)) {
     return finishSuccess();
   }
   if ((format == L"HEIC" || pathLower.ends_with(L".heic") ||
