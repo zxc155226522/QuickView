@@ -66,6 +66,7 @@ void FileNavigator::Initialize(const std::wstring& currentPath, HWND hwnd) {
 
     m_sizes.clear();
     m_ids.clear();
+    m_idToIndex.clear();
     m_pairedRaws.clear();
 
     // Archive containers are no longer supported: reject them up front so a
@@ -112,6 +113,7 @@ void FileNavigator::Initialize(const std::wstring& currentPath, HWND hwnd) {
         }
         if (m_files.empty()) m_currentIndex = -1;
     }
+    RebuildIndexMap();
 
     // [Directory Watcher] Start monitoring first: it sets m_watchedDir which
     // PerformDirectoryScan (running on the scan thread) reads.
@@ -330,9 +332,26 @@ std::wstring FileNavigator::GetResolvedPath(const std::wstring& requestedPath) c
     return requestedPath;
 }
 
+void FileNavigator::RebuildIndexMap() {
+    m_idToIndex.clear();
+    m_idToIndex.reserve(m_ids.size());
+    for (size_t i = 0; i < m_ids.size(); ++i) {
+        m_idToIndex.emplace(m_ids[i], static_cast<int>(i));
+    }
+}
+
 int FileNavigator::FindIndex(const std::wstring& path) const {
-    auto it = std::find(m_files.begin(), m_files.end(), path);
-    if (it != m_files.end()) return (int)std::distance(m_files.begin(), it);
+    if (m_files.empty()) return -1;
+    const ImageID id = ComputePathHash(path);
+    auto it = m_idToIndex.find(id);
+    if (it != m_idToIndex.end()) {
+        const int idx = it->second;
+        if (idx >= 0 && idx < static_cast<int>(m_files.size()) && m_files[idx] == path) {
+            return idx;
+        }
+    }
+    auto fit = std::find(m_files.begin(), m_files.end(), path);
+    if (fit != m_files.end()) return (int)std::distance(m_files.begin(), fit);
     return -1;
 }
 
@@ -359,19 +378,22 @@ void FileNavigator::ApplyPendingScanResult() {
     m_sizes = std::move(result.sizes);
     m_ids = std::move(result.ids);
     m_pairedRaws = std::move(result.pairedRaws);
+    RebuildIndexMap();
 
     // Relocate current index in new list
     if (!currentPath.empty()) {
-        auto it = std::find(m_files.begin(), m_files.end(), currentPath);
-        if (it != m_files.end()) {
-            m_currentIndex = (int)std::distance(m_files.begin(), it);
+        const int foundIdx = FindIndex(currentPath);
+        if (foundIdx != -1) {
+            m_currentIndex = foundIdx;
         } else if (result.partial) {
             // [渐进扫描] 快照还没枚举到当前文件：临时追加到列表尾保持选择
             // 有效（邻居显示为快照尾部文件），最终完整结果到达后自动归位
+            const ImageID curId = ComputePathHash(currentPath);
             m_files.push_back(currentPath);
             m_sizes.push_back(0);
-            m_ids.push_back(ComputePathHash(currentPath));
+            m_ids.push_back(curId);
             m_currentIndex = (int)m_files.size() - 1;
+            m_idToIndex[curId] = m_currentIndex;
         } else {
             // [RAW+JPEG Pairing] The viewed RAW may have just been folded
             // behind its rendered sibling (e.g. its JPG appeared on disk) --
@@ -1028,17 +1050,9 @@ void FileNavigator::PostPartialScanResult(const std::wstring& dir,
         partial.ids.push_back(e.id);
     }
 
-    const size_t partialCount = partial.files.size();
     {
         std::lock_guard<std::mutex> lock(m_scanResultMutex);
         m_pendingScanResult = std::move(partial);
-    }
-    if (FILE* fp = _wfopen(L"E:\\qv_thumb_perf.log", L"a")) {
-        SYSTEMTIME st; GetLocalTime(&st);
-        fwprintf(fp, L"[%02u:%02u:%02u.%03u] [SCAN-PARTIAL] %ls -> %zu files\n",
-                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-                 dir.c_str(), partialCount);
-        fclose(fp);
     }
     if (m_hwnd) PostMessageW(m_hwnd, WM_NAVIGATOR_DIR_CHANGED, 1, 0);
 }
@@ -1134,23 +1148,11 @@ void FileNavigator::ScanWorkerLoop() {
             genAtPick = m_scanGeneration.load();
         }
 
-        const uint64_t scanStart = GetTickCount64();
         // [可取消扫描] 已经被新导航取代时立刻中断在途枚举：否则几千文件的网络
         // 目录要先把上一个（结果已作废）的扫描跑完才轮到当前目录
         DirectoryScanResult result = PerformDirectoryScan(dir, [this, genAtPick] {
             return m_scanGeneration.load() != genAtPick;
         });
-        const uint64_t scanMs = GetTickCount64() - scanStart;
-        // [扫描提速验证] 记录全量目录扫描耗时（与缩略图性能日志同文件）
-        if (FILE* fp = _wfopen(L"E:\\qv_thumb_perf.log", L"a")) {
-            SYSTEMTIME st; GetLocalTime(&st);
-            fwprintf(fp, L"[%02u:%02u:%02u.%03u] [SCAN] %ls -> %zu files, %llu ms%s\n",
-                     st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-                     dir.c_str(), result.files.size(),
-                     (unsigned long long)scanMs,
-                     result.aborted ? " (aborted)" : "");
-            fclose(fp);
-        }
 
         if (result.aborted) continue; // 已被新导航取代
         if (m_scanGeneration.load() != genAtPick) continue; // 已被新导航取代

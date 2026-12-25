@@ -14802,8 +14802,8 @@ void StartNavigation(HWND hwnd, std::wstring path, [[maybe_unused]] bool showOSD
     }
     // Page-turn bar strip disappeared (paged → image mode) — re-sync panels
     SyncThumbPanelsWithToolbar(hwnd);
+    // Queue async static-layer repaint without blocking decode dispatch via synchronous UpdateWindow
     RequestRepaint(PaintLayer::Static);
-    UpdateWindow(hwnd);
     if (g_docRenderCtrl) {
         g_docRenderCtrl->Cancel();
     }

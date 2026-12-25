@@ -402,11 +402,8 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
                 // [PDF/AI/CDR] Recover pageCount from cached frame
                 e.metadata.pageCount = cachedFrame->pageCount;
                 
-                // [Fix] Compute histogram from cached frame to prevent blank histogram on cache hit
-                if (cachedFrame->IsValid() && !cachedFrame->IsSvg()) {
-                    m_loader->ComputeHistogramFromFrame(*cachedFrame, &e.metadata);
-                }
-                
+                // [Perf] Skip eager histogram computation on cache hit (matches FastLane):
+                // main.cpp lazily triggers UpdateHistogramAsync only when InfoPanel/CompareInfo is visible.
                 QueueEvent(std::move(e)); 
                 
                 return; 
@@ -1539,6 +1536,11 @@ std::shared_ptr<QuickView::RawImageFrame> ImageEngine::GetCachedImage(const std:
     std::lock_guard lock(m_cacheMutex); // Thread-safe copy
     auto it = m_cache.find(path);
     if (it != m_cache.end()) {
+        // Refresh LRU position so frequently revisited images are not evicted early
+        auto lit = std::find(m_lruOrder.begin(), m_lruOrder.end(), path);
+        if (lit != m_lruOrder.end() && lit != m_lruOrder.begin()) {
+            m_lruOrder.splice(m_lruOrder.begin(), m_lruOrder, lit);
+        }
         return it->second.frame; 
     }
     return nullptr;
@@ -1781,32 +1783,16 @@ void ImageEngine::AddToCache(int index, const std::wstring& path, std::shared_pt
     // Only add if we have space OR if it's high priority (neighbor)
     // If we couldn't evict enough (due to protection), we might exceed limit. That's OK.
     if (m_currentCacheBytes + newSize <= m_prefetchPolicy.maxCacheMemory || abs(index - m_currentViewIndex) <= 1) {
-        
-        // [v8.13 Fix] DEEP COPY pixel data to heap memory!
-        // The original frame's pixels may point to PMR Arena memory which gets reused.
-        // We must copy the data to independently-owned heap memory for safe caching.
-        auto cachedFrame = std::make_shared<QuickView::RawImageFrame>();
-        
-        if (frame->IsSvg()) {
-            // SVG: Copy the SVG data struct
-            cachedFrame->format = frame->format;
-            cachedFrame->formatDetails = frame->formatDetails;
-            cachedFrame->width = frame->width;
-            cachedFrame->height = frame->height;
-            cachedFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>(*frame->svg);
-            cachedFrame->srcWidth = frame->srcWidth;
-            cachedFrame->srcHeight = frame->srcHeight;
-            cachedFrame->pageCount = frame->pageCount; // [PDF/AI/CDR] Preserve page count for cache
-            
-            // [CMS] Propagate color profile and HDR metadata
-            cachedFrame->iccProfile = frame->iccProfile;
-            cachedFrame->colorInfo = frame->colorInfo;
-            cachedFrame->hdrMetadata = frame->hdrMetadata;
-            if (frame->svg) {
-                cachedFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>(*frame->svg);
-            }
+        std::shared_ptr<QuickView::RawImageFrame> cachedFrame;
+
+        // [Perf] Zero-copy cache insertion when the frame already owns independent heap/SVG memory.
+        // FastLane and HeavyLanePool always materialize independent heap frames before posting
+        // FullReady, so copying again on the UI thread wastes tens of megabytes of memcpy.
+        if (frame->IsSvg() || static_cast<bool>(frame->memoryDeleter)) {
+            cachedFrame = frame;
         } else {
-            // Raster: Deep copy pixels to heap
+            // Fallback deep-copy for non-owning (Arena-backed) frames
+            cachedFrame = std::make_shared<QuickView::RawImageFrame>();
             size_t bufferSize = frame->GetBufferSize();
             uint8_t* heapPixels = new uint8_t[bufferSize];
             memcpy(heapPixels, frame->pixels, bufferSize);
@@ -1821,10 +1807,9 @@ void ImageEngine::AddToCache(int index, const std::wstring& path, std::shared_pt
             cachedFrame->exifOrientation = frame->exifOrientation;
             cachedFrame->srcWidth = frame->srcWidth;
             cachedFrame->srcHeight = frame->srcHeight;
-            cachedFrame->pageCount = frame->pageCount; // [PDF/AI/CDR] Preserve page count for cache
-            cachedFrame->memoryDeleter = QuickView::MemoryDeleter::FromDeleteArray(); // Heap cleanup
+            cachedFrame->pageCount = frame->pageCount;
+            cachedFrame->memoryDeleter = QuickView::MemoryDeleter::FromDeleteArray();
             
-            // [CMS] Propagate color profile and HDR metadata
             cachedFrame->iccProfile = frame->iccProfile;
             cachedFrame->colorInfo = frame->colorInfo;
             cachedFrame->hdrMetadata = frame->hdrMetadata;
@@ -1832,7 +1817,6 @@ void ImageEngine::AddToCache(int index, const std::wstring& path, std::shared_pt
                 cachedFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>(*frame->svg);
             }
 
-            // [GPU Pipeline] Deep copy blend operation and payload
             cachedFrame->blendOp = frame->blendOp;
             cachedFrame->shaderPayload = frame->shaderPayload;
             if (frame->auxLayer && frame->auxLayer->pixels) {
@@ -1852,7 +1836,7 @@ void ImageEngine::AddToCache(int index, const std::wstring& path, std::shared_pt
         }
         
         CacheEntry entry;
-        entry.frame = cachedFrame; // Now owns independent heap memory
+        entry.frame = std::move(cachedFrame);
         entry.sourceIndex = index;
         entry.sizeBytes = newSize;
         

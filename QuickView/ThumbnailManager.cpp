@@ -2,6 +2,7 @@
 #include "ThumbnailManager.h"
 #include "QvNavDiag.h"
 #include <algorithm>
+#include <cmath>
 #include <cwctype>
 #include "FileNavigator.h"
 #include "SupportedExtensions.h"
@@ -18,8 +19,8 @@ void ThumbnailManager::Initialize(HWND hwnd, CImageLoader* pLoader) {
     m_pLoader = pLoader;
     m_running = true;
     const unsigned int hw = std::thread::hardware_concurrency();
-    const int fastCount = std::clamp(static_cast<int>(hw > 0 ? hw / 2 : 2), 2, 4);
-    constexpr int slowCount = 2;
+    const int fastCount = std::clamp(static_cast<int>(hw > 0 ? hw / 2 : 3), 2, 6);
+    const int slowCount = std::clamp(static_cast<int>(hw > 0 ? hw / 4 : 2), 2, 4);
     m_fastWorkers.reserve(fastCount);
     for (int i = 0; i < fastCount; ++i) {
         m_fastWorkers.emplace_back(&ThumbnailManager::WorkerLoop, this, true);
@@ -47,29 +48,77 @@ void ThumbnailManager::Shutdown() {
 }
 
 void ThumbnailManager::ClearCache() {
-    std::lock_guard<std::mutex> lock(m_cacheMutex);
-    m_l1Cache.clear();
-    m_l2Cache.clear();
-    m_adaptiveBgColors.clear();
-    m_transparencyFlags.clear();
-    m_lruList.clear();
-    m_lruMap.clear();
-    m_currentCacheSize = 0;
-    
-    // Also clear queue?
+    {
+        std::lock_guard<std::mutex> lock(m_cacheMutex);
+        m_l1Cache.clear();
+        m_l2Cache.clear();
+        m_metaCache.clear();
+        m_adaptiveBgColors.clear();
+        m_transparencyFlags.clear();
+        m_lruList.clear();
+        m_lruMap.clear();
+        m_currentCacheSize = 0;
+        m_lastRT = nullptr;
+    }
+
     std::lock_guard<std::mutex> queueLock(m_queueMutex);
     m_currentGeneration++; // Invalidate pending work
     m_pendingTasks.clear();
-    m_fastQueue = std::priority_queue<Task, std::vector<Task>, std::greater<Task>>();
-    m_slowQueue = std::priority_queue<Task, std::vector<Task>, std::greater<Task>>();
+    m_fastQueue.clear();
+    m_slowQueue.clear();
+    m_hasViewport = false;
+    m_visCenter = -1;
+}
 
-    m_slowQueue = std::priority_queue<Task, std::vector<Task>, std::greater<Task>>();
+void ThumbnailManager::DiscardDeviceResources() {
+    std::lock_guard<std::mutex> lock(m_cacheMutex);
+    // Drop L2 GPU bitmaps. Entries that already freed their L1 pixels are removed
+    // from meta/LRU so they can be cleanly re-decoded for the new D2D device.
+    for (auto it = m_l2Cache.begin(); it != m_l2Cache.end(); ++it) {
+        const size_t id = it->first;
+        if (m_l1Cache.find(id) == m_l1Cache.end()) {
+            auto mit = m_metaCache.find(id);
+            if (mit != m_metaCache.end()) {
+                if (m_currentCacheSize >= mit->second.cacheBytes) m_currentCacheSize -= mit->second.cacheBytes;
+                else m_currentCacheSize = 0;
+                m_metaCache.erase(mit);
+            }
+            auto lit = m_lruMap.find(id);
+            if (lit != m_lruMap.end()) {
+                m_lruList.erase(lit->second);
+                m_lruMap.erase(lit);
+            }
+        }
+    }
+    m_l2Cache.clear();
+    m_lastRT = nullptr;
 }
 
 ComPtr<ID2D1Bitmap> ThumbnailManager::GetThumbnail(size_t imageId, LPCWSTR /*filePath*/, ID2D1RenderTarget* pRT) {
-    // [v6.0.8] Reverted to single-lock: the split-lock approach caused heap
-    // corruption (0xc0000374) due to LRU eviction racing with L2 promotion.
+    // [v6.0.8] Single-lock guards LRU eviction against L2 promotion.
     std::lock_guard<std::mutex> lock(m_cacheMutex);
+
+    // If the D2D render target was recreated, drop stale GPU bitmaps bound to the old device.
+    if (pRT && m_lastRT && pRT != m_lastRT) {
+        for (auto it = m_l2Cache.begin(); it != m_l2Cache.end(); ++it) {
+            const size_t id = it->first;
+            if (m_l1Cache.find(id) == m_l1Cache.end()) {
+                auto mit = m_metaCache.find(id);
+                if (mit != m_metaCache.end()) {
+                    if (m_currentCacheSize >= mit->second.cacheBytes) m_currentCacheSize -= mit->second.cacheBytes;
+                    else m_currentCacheSize = 0;
+                    m_metaCache.erase(mit);
+                }
+                auto lit = m_lruMap.find(id);
+                if (lit != m_lruMap.end()) {
+                    m_lruList.erase(lit->second);
+                    m_lruMap.erase(lit);
+                }
+            }
+        }
+        m_l2Cache.clear();
+    }
+    if (pRT) m_lastRT = pRT;
 
     // 1. Check L2 Cache (GPU Bitmap)
     auto itL2 = m_l2Cache.find(imageId);
@@ -78,7 +127,7 @@ ComPtr<ID2D1Bitmap> ThumbnailManager::GetThumbnail(size_t imageId, LPCWSTR /*fil
         return itL2->second;
     }
 
-    // 2. Check L1 Cache (Raw Data) - Promote to L2
+    // 2. Check L1 Cache (Raw CPU Data) - Promote to L2 and release CPU pixel buffer
     auto itL1 = m_l1Cache.find(imageId);
     if (itL1 != m_l1Cache.end()) {
         TouchLRU(imageId);
@@ -93,10 +142,20 @@ ComPtr<ID2D1Bitmap> ThumbnailManager::GetThumbnail(size_t imageId, LPCWSTR /*fil
             HRESULT hr = pRT->CreateBitmap(size, itL1->second.pixels.data(), itL1->second.stride, &props, &bmp);
             if (SUCCEEDED(hr)) {
                 m_l2Cache[imageId] = bmp;
+                // Free CPU pixel buffer immediately after uploading to GPU (halves RAM usage).
+                // Lightweight metadata (origWidth/origHeight/fileSize/cacheBytes) stays in m_metaCache.
+                m_l1Cache.erase(itL1);
             } else {
                 itL1->second.isFailed = true;
                 itL1->second.pixels.clear();
                 itL1->second.pixels.shrink_to_fit();
+                auto mit = m_metaCache.find(imageId);
+                if (mit != m_metaCache.end()) {
+                    mit->second.isFailed = true;
+                    if (m_currentCacheSize >= mit->second.cacheBytes) m_currentCacheSize -= mit->second.cacheBytes;
+                    else m_currentCacheSize = 0;
+                    mit->second.cacheBytes = 0;
+                }
             }
         }
         return bmp;
@@ -105,36 +164,68 @@ ComPtr<ID2D1Bitmap> ThumbnailManager::GetThumbnail(size_t imageId, LPCWSTR /*fil
     return nullptr;
 }
 
-void ThumbnailManager::UpdateOptimizedPriority(int startIdx, int endIdx, int priorityCenter) {
-    (void)startIdx;
-    (void)endIdx;
-    (void)priorityCenter;
-    // Queue requests are driven per-item by GalleryOverlay::Render.
-    // Clearing pending work here causes large images to be re-queued every frame
-    // while they are still decoding, which manifests as persistent flicker.
+void ThumbnailManager::RebalanceQueueLocked(std::vector<Task>& q, int startIdx, int endIdx, int centerIdx) {
+    if (q.empty()) return;
+    const int minKeep = startIdx - kQueueKeepPadding;
+    const int maxKeep = endIdx + kQueueKeepPadding;
+    size_t writePos = 0;
+    for (size_t i = 0; i < q.size(); ++i) {
+        Task& t = q[i];
+        if (t.itemIndex >= 0) {
+            if (t.itemIndex < minKeep || t.itemIndex > maxKeep) {
+                auto pit = m_pendingTasks.find(t.imageId);
+                if (pit != m_pendingTasks.end() && pit->second == t.generation) {
+                    m_pendingTasks.erase(pit);
+                }
+                continue;
+            }
+            const bool visible = (t.itemIndex >= startIdx && t.itemIndex <= endIdx);
+            t.priorityDistance = (visible ? 0 : 10000) + std::abs(t.itemIndex - centerIdx);
+        }
+        if (writePos != i) {
+            q[writePos] = std::move(t);
+        }
+        ++writePos;
+    }
+    q.resize(writePos);
+    std::make_heap(q.begin(), q.end(), std::greater<Task>());
 }
 
-// Helper (Internal or Public?) - Let's make it Public for Overlay to use iteratively
-// Actually, let's change UpdateOptimizedPriority to accept a list of needed thumbs?
-// Or just let Overlay loop and call "QueueIfNotCached".
-// Let's add `QueueRequest(int index, LPCWSTR path, int priority)` to public API.
-// And `ClearQueue()` for the "Fast Scroll" cancellation.
+void ThumbnailManager::UpdateOptimizedPriority(int startIdx, int endIdx, int priorityCenter) {
+    std::lock_guard<std::mutex> lock(m_queueMutex);
+    const bool movedSignificantly =
+        !m_hasViewport ||
+        std::abs(priorityCenter - m_visCenter) >= 4 ||
+        std::abs(startIdx - m_visStart) >= 6 ||
+        std::abs(endIdx - m_visEnd) >= 6;
+    m_visStart = startIdx;
+    m_visEnd = endIdx;
+    m_visCenter = priorityCenter;
+    m_hasViewport = true;
+
+    if (!movedSignificantly) return;
+    if (m_fastQueue.empty() && m_slowQueue.empty()) return;
+
+    RebalanceQueueLocked(m_fastQueue, startIdx, endIdx, priorityCenter);
+    RebalanceQueueLocked(m_slowQueue, startIdx, endIdx, priorityCenter);
+}
 
 void ThumbnailManager::EvictLRU() {
     // Must be called with m_cacheMutex locked
     while (!m_lruList.empty() && (m_currentCacheSize > MAX_CACHE_SIZE || m_lruMap.size() > MAX_CACHE_COUNT)) {
         size_t idxToRemove = m_lruList.back();
         
-        // [Fix] Correctly track memory reduction before erasing
-        auto itL1 = m_l1Cache.find(idxToRemove);
-        if (itL1 != m_l1Cache.end()) {
-            size_t size = itL1->second.pixels.size();
-            if (m_currentCacheSize >= size) m_currentCacheSize -= size;
+        auto mit = m_metaCache.find(idxToRemove);
+        if (mit != m_metaCache.end()) {
+            const size_t bytes = mit->second.cacheBytes;
+            if (m_currentCacheSize >= bytes) m_currentCacheSize -= bytes;
             else m_currentCacheSize = 0;
-            m_l1Cache.erase(itL1);
+            m_metaCache.erase(mit);
         }
-        
+        m_l1Cache.erase(idxToRemove);
         m_l2Cache.erase(idxToRemove);
+        m_adaptiveBgColors.erase(idxToRemove);
+        m_transparencyFlags.erase(idxToRemove);
         m_lruMap.erase(idxToRemove);
         m_lruList.pop_back();
     }
@@ -143,8 +234,6 @@ void ThumbnailManager::EvictLRU() {
 void ThumbnailManager::AddToLRU(size_t imageId, size_t size) {
     auto it = m_lruMap.find(imageId);
     if (it != m_lruMap.end()) {
-        // [Fix] If exists, just move to front. 
-        // We assume size doesn't change significantly for the same ID once in L1.
         m_lruList.splice(m_lruList.begin(), m_lruList, it->second);
         return;
     }
@@ -169,7 +258,6 @@ void ThumbnailManager::SetSuspended(bool suspended) {
         if (m_suspended.exchange(suspended) == suspended) return;
     }
     if (!suspended) {
-        // 唤醒可能停在挂起等待或队列等待上的所有工作线程
         m_suspendCv.notify_all();
         {
             std::lock_guard<std::mutex> lock(m_queueMutex);
@@ -180,6 +268,9 @@ void ThumbnailManager::SetSuspended(bool suspended) {
 }
 
 void ThumbnailManager::WorkerLoop(bool isFastLane) {
+    // Keep background thumbnail decoding below UI/main-image priority so browsing stays silky smooth.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
     // Thumbnail extraction (especially via WIC/Shell) relies on COM components
     HRESULT coInitHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
@@ -218,14 +309,18 @@ void ThumbnailManager::WorkerLoop(bool isFastLane) {
             if (!m_running) break;
             if (queue.empty()) continue;
 
-            task = queue.top();
-            queue.pop();
+            std::pop_heap(queue.begin(), queue.end(), std::greater<Task>());
+            task = std::move(queue.back());
+            queue.pop_back();
         }
 
-        // [Fix] Check if task is still valid for current view state
+        // Check if task is still valid for current view state
         if (task.generation != m_currentGeneration) {
             std::lock_guard<std::mutex> lock(m_queueMutex);
-            m_pendingTasks.erase(task.imageId);
+            auto pit = m_pendingTasks.find(task.imageId);
+            if (pit != m_pendingTasks.end() && pit->second == task.generation) {
+                m_pendingTasks.erase(pit);
+            }
             continue;
         }
 
@@ -255,11 +350,20 @@ void ThumbnailManager::WorkerLoop(bool isFastLane) {
             if (task.generation == m_currentGeneration) {
                 {
                     std::lock_guard<std::mutex> lock(m_cacheMutex);
-                    size_t size = data.pixels.size();
+                    const size_t size = data.pixels.size();
                     if (data.adaptiveBgColor != 0) {
                         m_adaptiveBgColors[task.imageId] = data.adaptiveBgColor;
                     }
                     m_transparencyFlags[task.imageId] = data.hasTransparency;
+
+                    MetaEntry meta;
+                    meta.origWidth = data.origWidth;
+                    meta.origHeight = data.origHeight;
+                    meta.fileSize = data.fileSize > 0 ? data.fileSize : task.fileSize;
+                    meta.isFailed = data.isFailed;
+                    meta.cacheBytes = size;
+                    m_metaCache[task.imageId] = meta;
+
                     m_l1Cache[task.imageId] = std::move(data);
                     AddToLRU(task.imageId, size);
                 }
@@ -268,7 +372,10 @@ void ThumbnailManager::WorkerLoop(bool isFastLane) {
         }
         {
             std::lock_guard<std::mutex> lock(m_queueMutex);
-            m_pendingTasks.erase(task.imageId);
+            auto pit = m_pendingTasks.find(task.imageId);
+            if (pit != m_pendingTasks.end() && pit->second == task.generation) {
+                m_pendingTasks.erase(pit);
+            }
         }
     }
 
@@ -277,68 +384,104 @@ void ThumbnailManager::WorkerLoop(bool isFastLane) {
     }
 }
 
-// Added to match planned API changes
-#include "FileNavigator.h"
-
-void ThumbnailManager::QueueRequest(size_t imageId, LPCWSTR path, int priority) {
-    // [v6.0.7] Fast non-locking check: if already in L2 cache, skip entirely.
-    // This avoids acquiring m_cacheMutex + m_queueMutex on every cached item.
+bool ThumbnailManager::QueueRequest(size_t imageId, LPCWSTR path, int priority,
+                                    int itemIndex, uint64_t fileSize) {
     {
         std::lock_guard<std::mutex> cacheLock(m_cacheMutex);
-        if (m_l1Cache.count(imageId) || m_l2Cache.count(imageId)) {
-            return;
+        if (m_l2Cache.count(imageId) || m_l1Cache.count(imageId)) {
+            return false;
+        }
+        auto mit = m_metaCache.find(imageId);
+        if (mit != m_metaCache.end() && mit->second.isFailed) {
+            return false;
         }
     }
 
     std::lock_guard<std::mutex> lock(m_queueMutex);
     
-    if (m_pendingTasks.count(imageId)) return; // Already queued
+    if (m_pendingTasks.count(imageId)) return false; // Already queued
     
+    const uint64_t gen = m_currentGeneration.load();
     Task t;
     t.imageId = imageId;
     t.path = path;
-    t.priorityDistance = priority;
-    t.generation = m_currentGeneration;
+    t.itemIndex = itemIndex;
+    t.fileSize = fileSize;
+    t.generation = gen;
+    if (itemIndex >= 0 && m_hasViewport) {
+        const bool visible = (itemIndex >= m_visStart && itemIndex <= m_visEnd);
+        t.priorityDistance = (visible ? 0 : 10000) + std::abs(itemIndex - m_visCenter);
+    } else {
+        t.priorityDistance = priority;
+    }
 
-    // Detect format for Lane Selection
-    // Fast Lane: JPEG (Optimized) + RAW/HEIC/PSD (Embedded Preview) + WebP (Scaled)
+    // Lane selection:
+    // Fast Lane: fast raster formats (JPEG/WebP/PNG/BMP/GIF/ICO/TGA/QOI/PCX/PNM <= 24MB),
+    //            plus formats with fast embedded preview extraction (RAW/HEIC/AVIF/PSD/CDR/CMX/DWG).
+    // Slow Lane: heavy documents/vectors/huge files (PDF/AI/DXF/PLT/SVG/TIFF/EXR/JXL or oversized PNG/CDR).
     const std::wstring_view e = QuickView::ExtensionOf(path);
-    const bool isFast =
+    constexpr uint64_t kFastRasterMaxBytes = 24ULL * 1024 * 1024;
+    constexpr uint64_t kFastEmbedMaxBytes  = 32ULL * 1024 * 1024;
+    const bool isSmallOrUnknown = (fileSize == 0 || fileSize <= kFastRasterMaxBytes);
+
+    const bool isFastRaster =
         QuickView::ExtEqualsIgnoreCase(e, L".jpg") || QuickView::ExtEqualsIgnoreCase(e, L".jpeg") ||
         QuickView::ExtEqualsIgnoreCase(e, L".jpe") || QuickView::ExtEqualsIgnoreCase(e, L".jfif") ||
+        QuickView::ExtEqualsIgnoreCase(e, L".webp") ||
+        (isSmallOrUnknown && (
+            QuickView::ExtEqualsIgnoreCase(e, L".png") || QuickView::ExtEqualsIgnoreCase(e, L".apng") ||
+            QuickView::ExtEqualsIgnoreCase(e, L".bmp") || QuickView::ExtEqualsIgnoreCase(e, L".dib") ||
+            QuickView::ExtEqualsIgnoreCase(e, L".gif") || QuickView::ExtEqualsIgnoreCase(e, L".ico") ||
+            QuickView::ExtEqualsIgnoreCase(e, L".tga") || QuickView::ExtEqualsIgnoreCase(e, L".qoi") ||
+            QuickView::ExtEqualsIgnoreCase(e, L".pcx") || QuickView::ExtEqualsIgnoreCase(e, L".ppm") ||
+            QuickView::ExtEqualsIgnoreCase(e, L".pgm") || QuickView::ExtEqualsIgnoreCase(e, L".pbm") ||
+            QuickView::ExtEqualsIgnoreCase(e, L".pnm") || QuickView::ExtEqualsIgnoreCase(e, L".pam")));
+
+    const bool isFastEmbedded =
         QuickView::IsRawExtension(e) || QuickView::IsHeifExtension(e) ||
-        QuickView::ExtEqualsIgnoreCase(e, L".avif") ||
+        QuickView::ExtEqualsIgnoreCase(e, L".avif") || QuickView::ExtEqualsIgnoreCase(e, L".avifs") ||
         QuickView::ExtEqualsIgnoreCase(e, L".psd") || QuickView::ExtEqualsIgnoreCase(e, L".psb") ||
-        QuickView::ExtEqualsIgnoreCase(e, L".webp");
+        ((fileSize == 0 || fileSize <= kFastEmbedMaxBytes) && (
+            QuickView::ExtEqualsIgnoreCase(e, L".cdr") || QuickView::ExtEqualsIgnoreCase(e, L".cmx") ||
+            QuickView::ExtEqualsIgnoreCase(e, L".dwg")));
+
+    const bool isFast = isFastRaster || isFastEmbedded;
     t.isFastLane = isFast;
 
     if (isFast) {
-        m_fastQueue.push(t);
+        m_fastQueue.push_back(std::move(t));
+        std::push_heap(m_fastQueue.begin(), m_fastQueue.end(), std::greater<Task>());
         m_cvFast.notify_one();
     } else {
-        m_slowQueue.push(t);
+        m_slowQueue.push_back(std::move(t));
+        std::push_heap(m_slowQueue.begin(), m_slowQueue.end(), std::greater<Task>());
         m_cvSlow.notify_one();
     }
     
-    m_pendingTasks[imageId] = true;
+    m_pendingTasks[imageId] = gen;
+    return true;
 }
 
 void ThumbnailManager::ClearQueue() {
     std::lock_guard<std::mutex> lock(m_queueMutex);
-    m_currentGeneration++; // [Fix] Increment generation to invalidate pending background extractions
-    m_fastQueue = std::priority_queue<Task, std::vector<Task>, std::greater<Task>>();
-    m_slowQueue = std::priority_queue<Task, std::vector<Task>, std::greater<Task>>();
-    m_pendingTasks.clear();
-
-    m_slowQueue = std::priority_queue<Task, std::vector<Task>, std::greater<Task>>();
+    m_currentGeneration++; // Invalidate pending background extractions
+    m_fastQueue.clear();
+    m_slowQueue.clear();
     m_pendingTasks.clear();
 }
 
-
-
-
 ThumbnailManager::ImageInfo ThumbnailManager::GetImageInfo(size_t imageId) {
     std::lock_guard<std::mutex> lock(m_cacheMutex);
+    auto mit = m_metaCache.find(imageId);
+    if (mit != m_metaCache.end()) {
+        ImageInfo info;
+        info.origWidth = mit->second.origWidth;
+        info.origHeight = mit->second.origHeight;
+        info.fileSize = mit->second.fileSize;
+        info.isValid = true;
+        info.isFailed = mit->second.isFailed;
+        return info;
+    }
     auto it = m_l1Cache.find(imageId);
     if (it != m_l1Cache.end()) {
         ImageInfo info;
@@ -377,4 +520,3 @@ bool ThumbnailManager::HasTransparency(size_t imageId) {
     }
     return false;
 }
-

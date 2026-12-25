@@ -5303,8 +5303,20 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
     return hrResult;
   };
 
-  const ImageHeaderInfo headerInfo = PeekHeader(filePath);
-  const uint64_t fallbackFileSize = static_cast<uint64_t>(headerInfo.fileSize);
+  ImageHeaderInfo headerInfo{};
+  uint64_t fallbackFileSize = 0;
+  {
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (GetFileAttributesExW(filePath, GetFileExInfoStandard, &fad)) {
+      if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        return E_FAIL;
+      fallbackFileSize =
+          (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+      if (fallbackFileSize == 0)
+        return E_FAIL;
+      headerInfo.fileSize = fallbackFileSize;
+    }
+  }
 
   const uint8_t *mappedData = nullptr;
   size_t mappedSize = 0;
@@ -5314,17 +5326,18 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
   std::wstring pathLower = filePath;
   std::transform(pathLower.begin(), pathLower.end(), pathLower.begin(),
                  ::towlower);
+  const std::wstring_view extLower = QuickView::ExtensionOf(pathLower);
+
+  const bool isJpegExt =
+      (extLower == L".jpg" || extLower == L".jpeg" ||
+       extLower == L".jpe" || extLower == L".jfif");
+  const bool isCdrExt = (extLower == L".cdr" || extLower == L".cmx");
+  const bool isDwgExt = (extLower == L".dwg");
+  const bool isRawExt = QuickView::IsRawExtension(extLower);
 
   // [Opt] 快格式（JPEG 1/8 DCT 降采样、RAW/DWG/CDR 内嵌预览）本地直解仅需 1~3ms，
   // 跳过 Shell INCACHEONLY 的两次 COM/IPC 查找开销，仅对慢格式优先复用系统缓存。
-  const bool skipShellCache =
-      (headerInfo.format == L"JPEG" || headerInfo.format == L"RAW" ||
-       headerInfo.format == L"DWG" || headerInfo.format == L"CDR" ||
-       headerInfo.format == L"CMX" ||
-       pathLower.ends_with(L".jpg") || pathLower.ends_with(L".jpeg") ||
-       pathLower.ends_with(L".jpe") || pathLower.ends_with(L".jfif") ||
-       pathLower.ends_with(L".dwg") || pathLower.ends_with(L".cdr") ||
-       pathLower.ends_with(L".cmx"));
+  const bool skipShellCache = isJpegExt || isRawExt || isDwgExt || isCdrExt;
 
   if (!skipShellCache && allowShellCache) {
     HRESULT shellHr = LoadShellThumbnail(filePath, targetSize, pData,
@@ -5340,8 +5353,7 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
   // [Opt] CDR/CMX fast path: seek directly to ZIP central directory / RIFF DISP
   // chunk BEFORE mapping the entire file, so 100MB+ or SMB CDR files only read
   // ~40KB to produce a crisp Explorer/gallery thumbnail in < 2ms.
-  if (headerInfo.format == L"CDR" || headerInfo.format == L"CMX" ||
-      pathLower.ends_with(L".cdr") || pathLower.ends_with(L".cmx")) {
+  if (isCdrExt) {
     PreviewExtractor::ExtractedData exData;
     if (PreviewExtractor::ExtractFromCDRFile(filePath, exData) &&
         exData.IsValid() &&
@@ -5360,16 +5372,34 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
     if (mapping->IsValid()) {
       mappedData = mapping->data();
       mappedSize = mapping->size();
+      if (fallbackFileSize == 0) {
+        fallbackFileSize = static_cast<uint64_t>(mappedSize);
+        headerInfo.fileSize = fallbackFileSize;
+      }
     }
   }
 
-  std::wstring format = headerInfo.format;
-  if (format.empty()) {
-    if (mappedData)
-      format = DetectFormatFromContent(mappedData,
-                                       std::min<size_t>(mappedSize, 1024));
-    else
-      format = DetectFormatFromContent(filePath);
+  // [Perf] Detect format directly from the already-mapped memory header (0 extra file opens),
+  // honoring extension-first formats (RAW/CDR/DWG/SVG/DXF/PLT) to match PeekHeader semantics.
+  std::wstring format;
+  if (isRawExt) {
+    format = L"RAW";
+  } else if (isCdrExt) {
+    format = (extLower == L".cmx") ? L"CMX" : L"CDR";
+  } else if (isDwgExt) {
+    format = L"DWG";
+  } else if (extLower == L".svg" || extLower == L".svgz") {
+    format = L"SVG";
+  } else if (extLower == L".dxf") {
+    format = L"DXF";
+  } else if (extLower == L".plt") {
+    format = L"PLT";
+  } else if (mappedData && mappedSize > 0) {
+    format = DetectFormatFromContent(mappedData,
+                                     std::min<size_t>(mappedSize, 1024));
+  }
+  if (format.empty() || format == L"Unknown") {
+    format = DetectFormatFromContent(filePath);
   }
 
   auto tryEmbeddedPreview = [&](const wchar_t *loaderName,

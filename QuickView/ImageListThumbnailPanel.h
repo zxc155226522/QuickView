@@ -68,5 +68,5 @@ private:
     FileNavigator* m_navigator = nullptr;
     int m_currentImageIndex = -1;
     uint32_t m_totalImages = 0;
-    std::vector<std::wstring> m_imagePaths;
+    std::wstring m_lastWatchedDir;
 };

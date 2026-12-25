@@ -217,16 +217,13 @@ private:
   std::map<std::wstring, float> m_barLabelWidths;
   IDWriteTextFormat *GetBarTextFormat(float sizePt);
   float MeasureBarLabelWidth(const std::wstring &label);
-  // 类型条（实色玻璃）画笔缓存：颜色无关层只随 DC/scale/条宽重建
-  float m_barBrushScale = 0.f;
-  float m_barBrushCellW = 0.f;
-  float m_barBrushBarH = 0.f;
+  // 类型条（实色玻璃）画笔缓存：只随 DC 重建，宽高变化通过 SetStartPoint/SetEndPoint 零分配更新
   void *m_barBrushDC = nullptr;
   ComPtr<ID2D1LinearGradientBrush> m_barGlossBrush;  // 上半光泽 + 下半轻压暗
   ComPtr<ID2D1LinearGradientBrush> m_barStreakBrush; // 斜向反光光带
   std::map<uint32_t, ComPtr<ID2D1LinearGradientBrush>> m_barColorBrushes;
-  void EnsureBarBrushes(ID2D1DeviceContext *pDC, float scale, float cellW, float barH);
-  ID2D1LinearGradientBrush *GetBarColorBrush(ID2D1DeviceContext *pDC, const D2D1_COLOR_F &color, float barH);
+  void EnsureBarBrushes(ID2D1DeviceContext *pDC);
+  ID2D1LinearGradientBrush *GetBarColorBrush(ID2D1DeviceContext *pDC, const D2D1_COLOR_F &color);
   void DrawGlassTypeBar(ID2D1DeviceContext *pDC, const D2D1_RECT_F &cellRect,
                         const std::wstring &label, const D2D1_COLOR_F &color,
                         float scale, float barH, float progress);

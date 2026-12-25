@@ -99,8 +99,19 @@ bool BuildBmp32Memory(const uint8_t* pixels, int width, int height, int stride,
   return true;
 }
 
-// [Server log] Append to C:\Windows\Temp\qvthumb_server.log for diagnosis.
+// [Server log] Diagnostic log gated behind QV_THUMB_LOG=1 so production browsing
+// incurs zero synchronous file opens/writes in C:\Windows\Temp.
+static bool IsThumbServerLogEnabled() {
+  static const bool enabled = [] {
+    wchar_t buf[8] = {};
+    DWORD n = GetEnvironmentVariableW(L"QV_THUMB_LOG", buf, 8);
+    return n > 0 && buf[0] != L'0';
+  }();
+  return enabled;
+}
+
 static void ServerLog(const std::wstring& msg) {
+  if (!IsThumbServerLogEnabled()) return;
   HANDLE h = CreateFileW(L"C:\\Windows\\Temp\\qvthumb_server.log",
                          FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                          OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);

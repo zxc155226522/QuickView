@@ -229,6 +229,8 @@ private:
     std::vector<std::wstring> m_files;
     std::vector<uintmax_t> m_sizes;
     std::vector<ImageID> m_ids;  // [ImageID] Precomputed path hashes
+    std::unordered_map<ImageID, int> m_idToIndex; // O(1) lookup for FindIndex
+    void RebuildIndexMap();
     // [RAW+JPEG Pairing] Hidden RAWs keyed by their rendered sibling's ImageID
     std::unordered_map<ImageID, PairedRaw> m_pairedRaws;
 

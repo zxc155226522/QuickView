@@ -746,6 +746,7 @@ void HeavyLanePool::CancelOthers(ImageID currentId, PaneSlot targetSlot) {
 // 1. Clear Job Queue of non-matching IDs
     auto it = m_pendingJobs.begin();
     int removedTiles = 0;
+    bool removedAny = false;
     while (it != m_pendingJobs.end()) {
         if (it->targetSlot == targetSlot && it->imageId != currentId) {
             if (it->type == JobType::Tile) {
@@ -755,9 +756,14 @@ void HeavyLanePool::CancelOthers(ImageID currentId, PaneSlot targetSlot) {
             }
             it = m_pendingJobs.erase(it);
             m_cancelCount++;
+            removedAny = true;
         } else {
             ++it;
         }
+    }
+    if (removedAny && !m_pendingJobs.empty()) {
+        // Restore max-heap invariant after erasing interior elements
+        std::make_heap(m_pendingJobs.begin(), m_pendingJobs.end());
     }
     if (removedTiles > 0) m_activeTileJobs.fetch_sub(removedTiles);
     
@@ -1877,9 +1883,18 @@ tile_decode_done: ; // [P14] Jump target for fast path (skip legacy TJ decode)
                     safeFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>(*rawFrame.svg);
                 } else {
                     bufferSize = rawFrame.GetBufferSize();
-                    uint8_t* heapPixels = new uint8_t[bufferSize];
-                    memcpy(heapPixels, rawFrame.pixels, bufferSize);
-                    safeFrame->pixels = heapPixels;
+                    if (rawFrame.memoryDeleter) {
+                        // Zero-copy ownership transfer for self-owned heap frames (e.g. aligned/CDR/MMF)
+                        safeFrame->pixels = rawFrame.pixels;
+                        safeFrame->memoryDeleter = std::move(rawFrame.memoryDeleter);
+                        rawFrame.pixels = nullptr;
+                        rawFrame.memoryDeleter.Clear();
+                    } else {
+                        uint8_t* heapPixels = new uint8_t[bufferSize];
+                        memcpy(heapPixels, rawFrame.pixels, bufferSize);
+                        safeFrame->pixels = heapPixels;
+                        safeFrame->memoryDeleter = QuickView::MemoryDeleter::FromDeleteArray();
+                    }
                     safeFrame->width = rawFrame.width;
                     safeFrame->height = rawFrame.height;
                     safeFrame->stride = rawFrame.stride;
@@ -1892,7 +1907,6 @@ tile_decode_done: ; // [P14] Jump target for fast path (skip legacy TJ decode)
                     safeFrame->srcHeight = rawFrame.srcHeight;
                     safeFrame->pageCount = rawFrame.pageCount;  // [PDF/AI/CDR] Preserve page count for cache
                     safeFrame->exifOrientation = rawFrame.exifOrientation; // [Fix] Propagate Orientation to cache
-                    safeFrame->memoryDeleter = QuickView::MemoryDeleter::FromDeleteArray();
 
                     // [CMS] Propagate color profile and HDR metadata
                     safeFrame->iccProfile = std::move(rawFrame.iccProfile);
@@ -1903,22 +1917,26 @@ tile_decode_done: ; // [P14] Jump target for fast path (skip legacy TJ decode)
                     safeFrame->animator = rawFrame.animator;
                     safeFrame->frameMeta = rawFrame.frameMeta;
 
-                    // [GPU Pipeline] Deep copy blend operation and payload
+                    // [GPU Pipeline] Transfer or deep-copy auxiliary layer
                     safeFrame->blendOp = rawFrame.blendOp;
                     safeFrame->shaderPayload = rawFrame.shaderPayload;
                     if (rawFrame.auxLayer && rawFrame.auxLayer->pixels) {
-                        auto safeAux = std::make_unique<QuickView::AuxLayer>();
-                        safeAux->width = rawFrame.auxLayer->width;
-                        safeAux->height = rawFrame.auxLayer->height;
-                        safeAux->stride = rawFrame.auxLayer->stride;
-                        safeAux->bytesPerPixel = rawFrame.auxLayer->bytesPerPixel;
-                        
-                        size_t auxSize = (size_t)safeAux->stride * safeAux->height;
-                        uint8_t* auxHeap = new uint8_t[auxSize];
-                        memcpy(auxHeap, rawFrame.auxLayer->pixels, auxSize);
-                        safeAux->pixels = auxHeap;
-                        safeAux->deleter = QuickView::MemoryDeleter::FromDeleteArray();
-                        safeFrame->auxLayer = std::move(safeAux);
+                        if (rawFrame.auxLayer->deleter) {
+                            safeFrame->auxLayer = std::move(rawFrame.auxLayer);
+                        } else {
+                            auto safeAux = std::make_unique<QuickView::AuxLayer>();
+                            safeAux->width = rawFrame.auxLayer->width;
+                            safeAux->height = rawFrame.auxLayer->height;
+                            safeAux->stride = rawFrame.auxLayer->stride;
+                            safeAux->bytesPerPixel = rawFrame.auxLayer->bytesPerPixel;
+                            
+                            size_t auxSize = (size_t)safeAux->stride * safeAux->height;
+                            uint8_t* auxHeap = new uint8_t[auxSize];
+                            memcpy(auxHeap, rawFrame.auxLayer->pixels, auxSize);
+                            safeAux->pixels = auxHeap;
+                            safeAux->deleter = QuickView::MemoryDeleter::FromDeleteArray();
+                            safeFrame->auxLayer = std::move(safeAux);
+                        }
                     }
                 }
                 

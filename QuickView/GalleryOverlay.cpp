@@ -415,6 +415,10 @@ void GalleryOverlay::DiscardDeviceResources() {
     m_brushOverlay.Reset();
     m_brushPinnedGradient.Reset();
     m_pinnedGradientStops.Reset();
+    m_barGlossBrush.Reset();
+    m_barStreakBrush.Reset();
+    m_barColorBrushes.clear();
+    m_barBrushDC = nullptr;
 }
 
 void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
@@ -665,8 +669,6 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
     // instead of iterating all files. This is the key fix for scroll lag.
     int visStart = 0;
     int visEnd = (int)count - 1;
-    int centerIdx = (int)m_selectedIndex;
-    if (centerIdx < 0) centerIdx = 0;
     {
         // Filmstrip mode: horizontal layout, item i at x = filmLeftMargin + i*(cellW+gap) - scrollLeft
         if (m_gridProgress < 0.5f) {
@@ -694,7 +696,9 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
         // Safety fallback
         if (visStart > visEnd) { visStart = 0; visEnd = (int)count - 1; }
     }
-    // Prioritize thumbnail loading around visible center index
+    // Prioritize thumbnail loading around the current visible viewport center
+    // (not m_selectedIndex, which may be hundreds of items away while scrolling).
+    const int centerIdx = (visStart + visEnd) / 2;
     m_pThumbMgr->UpdateOptimizedPriority(visStart, visEnd, centerIdx);
     
     // Clip drawing area to the visual panel area
@@ -710,9 +714,8 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
     D2D1_RECT_F thumbsClip = D2D1::RectF(currentLeftMargin - 6.0f * scale, clipTop, size.width - currentLeftMargin + 6.0f * scale, clipBottom);
     pDC->PushAxisAlignedClip(thumbsClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     
-    // [v6.0.7] Per-frame queue throttle: limit new QueueRequest calls to avoid
-    // lock contention storms while scrolling through thousands of uncached files.
-    int frameQueueBudget = 32;
+    // Per-frame queue budget: counts only truly new requests (already cached/queued items are free).
+    int frameQueueBudget = 96;
 
     // [v6.0.8] Pre-compute extension badges for visible range to avoid per-item
     // per-frame string operations (rfind + substr + towupper + BadgeColorFor).
@@ -881,11 +884,12 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             }
             
             // Queue request only if NOT actively columns-zooming (performance LOD)
-            // [v6.0.7] Throttle: limit new queue requests per frame to avoid lock storms
             if (!m_isZooming && frameQueueBudget > 0) {
                 int prio = std::abs(i - centerIdx);
-                m_pThumbMgr->QueueRequest(imgId, path.c_str(), prio);
-                --frameQueueBudget;
+                if (m_pThumbMgr->QueueRequest(imgId, path.c_str(), prio, i,
+                                              static_cast<uint64_t>(m_pNav->GetFileSize(i)))) {
+                    --frameQueueBudget;
+                }
             }
         }
         // [类型条] 顶部整宽实色玻璃条：每格式一色 + 反光高光（效果图 v2 定稿）
@@ -918,19 +922,23 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
 
     // Prefetch adjacent items just outside the visible viewport when budget remains
     if (!m_isZooming && frameQueueBudget > 0 && m_pThumbMgr) {
-        constexpr int kPrefetchCount = 8;
+        constexpr int kPrefetchCount = 12;
         for (int offset = 1; offset <= kPrefetchCount && frameQueueBudget > 0; ++offset) {
             const int afterIdx = visEnd + offset;
             if (afterIdx < static_cast<int>(count)) {
-                m_pThumbMgr->QueueRequest(m_pNav->GetImageID(afterIdx), m_pNav->GetFile(afterIdx).c_str(),
-                                          std::abs(afterIdx - centerIdx) + 100);
-                --frameQueueBudget;
+                if (m_pThumbMgr->QueueRequest(m_pNav->GetImageID(afterIdx), m_pNav->GetFile(afterIdx).c_str(),
+                                              10000 + offset, afterIdx,
+                                              static_cast<uint64_t>(m_pNav->GetFileSize(afterIdx)))) {
+                    --frameQueueBudget;
+                }
             }
             const int beforeIdx = visStart - offset;
             if (beforeIdx >= 0 && frameQueueBudget > 0) {
-                m_pThumbMgr->QueueRequest(m_pNav->GetImageID(beforeIdx), m_pNav->GetFile(beforeIdx).c_str(),
-                                          std::abs(beforeIdx - centerIdx) + 100);
-                --frameQueueBudget;
+                if (m_pThumbMgr->QueueRequest(m_pNav->GetImageID(beforeIdx), m_pNav->GetFile(beforeIdx).c_str(),
+                                              10000 + offset, beforeIdx,
+                                              static_cast<uint64_t>(m_pNav->GetFileSize(beforeIdx)))) {
+                    --frameQueueBudget;
+                }
             }
         }
     }
@@ -1938,17 +1946,10 @@ D2D1_RECT_F GalleryOverlay::GetItemRect(int index, float winW) const {
     return D2D1::RectF(cx, cy, cx + cw, cy + ch);
 }
 
-// 类型条画笔缓存：颜色无关层随 DC/scale/条宽重建
-void GalleryOverlay::EnsureBarBrushes(ID2D1DeviceContext *pDC, float scale, float cellW, float barH) {
-    const bool dirty = (m_barBrushDC != static_cast<void *>(pDC)) ||
-                       fabsf(m_barBrushScale - scale) >= 0.001f ||
-                       fabsf(m_barBrushBarH - barH) >= 0.01f ||
-                       fabsf(m_barBrushCellW - cellW) >= 0.5f;
-    if (!dirty && m_barGlossBrush) return;
+// 类型条画笔缓存：只在 DC 切换时重建，单元宽高变化走 SetStartPoint/SetEndPoint 零分配更新
+void GalleryOverlay::EnsureBarBrushes(ID2D1DeviceContext *pDC) {
+    if (m_barBrushDC == static_cast<void *>(pDC) && m_barGlossBrush && m_barStreakBrush) return;
     m_barBrushDC = static_cast<void *>(pDC);
-    m_barBrushScale = scale;
-    m_barBrushBarH = barH;
-    m_barBrushCellW = cellW;
     m_barColorBrushes.clear();
 
     // 上半光泽 → 下半轻压暗（玻璃顶面）
@@ -1962,7 +1963,7 @@ void GalleryOverlay::EnsureBarBrushes(ID2D1DeviceContext *pDC, float scale, floa
     ComPtr<ID2D1GradientStopCollection> gs;
     if (SUCCEEDED(pDC->CreateGradientStopCollection(gloss, ARRAYSIZE(gloss), &gs))) {
         pDC->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, barH)),
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 1.0f)),
             gs.Get(), &m_barGlossBrush);
     }
 
@@ -1976,13 +1977,13 @@ void GalleryOverlay::EnsureBarBrushes(ID2D1DeviceContext *pDC, float scale, floa
     gs.Reset();
     if (SUCCEEDED(pDC->CreateGradientStopCollection(streak, ARRAYSIZE(streak), &gs))) {
         pDC->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, barH), D2D1::Point2F(cellW, 0)),
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 1.0f), D2D1::Point2F(1.0f, 0)),
             gs.Get(), &m_barStreakBrush);
     }
 }
 
 // 每格式颜色渐变（顶 +16% 提亮 / 中基色 / 底 -14% 压暗，过渡平滑）
-ID2D1LinearGradientBrush *GalleryOverlay::GetBarColorBrush(ID2D1DeviceContext *pDC, const D2D1_COLOR_F &color, float barH) {
+ID2D1LinearGradientBrush *GalleryOverlay::GetBarColorBrush(ID2D1DeviceContext *pDC, const D2D1_COLOR_F &color) {
     const uint32_t key = (uint32_t(color.r * 255.f) << 16) | (uint32_t(color.g * 255.f) << 8) | uint32_t(color.b * 255.f);
     auto it = m_barColorBrushes.find(key);
     if (it != m_barColorBrushes.end()) return it->second.Get();
@@ -1999,7 +2000,7 @@ ID2D1LinearGradientBrush *GalleryOverlay::GetBarColorBrush(ID2D1DeviceContext *p
     if (FAILED(pDC->CreateGradientStopCollection(stops, ARRAYSIZE(stops), &gs))) return nullptr;
     ComPtr<ID2D1LinearGradientBrush> brush;
     if (FAILED(pDC->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, barH)),
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 1.0f)),
             gs.Get(), &brush))) return nullptr;
     auto ins = m_barColorBrushes.emplace(key, brush);
     return ins.first->second.Get();
@@ -2051,8 +2052,8 @@ void GalleryOverlay::DrawGlassTypeBar(ID2D1DeviceContext *pDC, const D2D1_RECT_F
                                       const std::wstring &label, const D2D1_COLOR_F &color,
                                       float scale, float barH, float progress) {
     const float cellW = cellRect.right - cellRect.left;
-    EnsureBarBrushes(pDC, scale, cellW, barH);
-    ID2D1LinearGradientBrush *colorBrush = GetBarColorBrush(pDC, color, barH);
+    EnsureBarBrushes(pDC);
+    ID2D1LinearGradientBrush *colorBrush = GetBarColorBrush(pDC, color);
     if (!colorBrush || !m_barGlossBrush) return;
 
     // 角标全直角：整条一个矩形（无圆角）
@@ -2062,18 +2063,22 @@ void GalleryOverlay::DrawGlassTypeBar(ID2D1DeviceContext *pDC, const D2D1_RECT_F
         pDC->FillRectangle(barRect, brush);
     };
 
-    // 1. 每格式颜色渐变
+    // 1. 每格式颜色渐变（通过 SetEndPoint 零分配适配不同 barH）
+    colorBrush->SetEndPoint(D2D1::Point2F(0.0f, barH));
     colorBrush->SetTransform(D2D1::Matrix3x2F::Translation(cellRect.left, cellRect.top));
     colorBrush->SetOpacity(progress);
     fillLayer(colorBrush);
     // 2. 上半光泽 + 下半轻压暗
     if (m_barGlossBrush) {
+        m_barGlossBrush->SetEndPoint(D2D1::Point2F(0.0f, barH));
         m_barGlossBrush->SetTransform(D2D1::Matrix3x2F::Translation(cellRect.left, cellRect.top));
         m_barGlossBrush->SetOpacity(progress);
         fillLayer(m_barGlossBrush.Get());
     }
-    // 3. 斜向反光光带
+    // 3. 斜向反光光带（通过 SetStartPoint/SetEndPoint 零分配适配不同 cellW/barH）
     if (m_barStreakBrush) {
+        m_barStreakBrush->SetStartPoint(D2D1::Point2F(0.0f, barH));
+        m_barStreakBrush->SetEndPoint(D2D1::Point2F(cellW, 0.0f));
         m_barStreakBrush->SetTransform(D2D1::Matrix3x2F::Translation(cellRect.left, cellRect.top));
         m_barStreakBrush->SetOpacity(progress);
         fillLayer(m_barStreakBrush.Get());
@@ -2137,20 +2142,78 @@ void GalleryOverlay::DrawGlassTypeBar(ID2D1DeviceContext *pDC, const D2D1_RECT_F
 int GalleryOverlay::HitTest(float x, float y) {
     size_t count = m_pNav ? m_pNav->Count() : 0;
     if (count == 0) return -1;
-    
+
+    const float scale = g_uiScale > 0.0f ? g_uiScale : 1.0f;
+    const float winW = m_lastSize.width;
     if (m_gridProgress < 0.2f) {
-        float scale = g_uiScale > 0.0f ? g_uiScale : 1.0f;
-        float filmLeftMargin = FILM_LEFT_MARGIN * scale;
-        if (x < filmLeftMargin || x > m_lastSize.width - filmLeftMargin) {
+        const float filmLeftMargin = FILM_LEFT_MARGIN * scale;
+        if (x < filmLeftMargin || x > winW - filmLeftMargin) {
             return -1;
         }
     }
 
-    for (size_t i = 0; i < count; ++i) {
-        D2D1_RECT_F rect = GetItemRect((int)i, m_lastSize.width);
-        if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
-            return (int)i;
+    constexpr float gapRatio = 0.10f;
+    const int gridCols = (std::max)(1, m_cols);
+    const float gridPadding = PADDING * scale;
+    const float availWidth = winW - gridPadding * 2.0f;
+    const float gridCellW = availWidth / (gridCols + (gridCols - 1) * gapRatio);
+    const float gridGap = gridCellW * gapRatio;
+    const float filmCellW = GetFilmCellSize() * scale;
+    const float filmGap = filmCellW * gapRatio;
+
+    auto hitMatches = [&](int idx) -> bool {
+        if (idx < 0 || idx >= static_cast<int>(count)) return false;
+        D2D1_RECT_F rect = GetItemRect(idx, winW);
+        return (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom);
+    };
+
+    // O(1) direct inverse mapping for steady-state Filmstrip or FullGrid
+    if (m_gridProgress < 0.01f) {
+        const float filmLeftMargin = FILM_LEFT_MARGIN * scale;
+        const float stride = filmCellW + filmGap;
+        if (stride > 0.5f) {
+            const int cand = static_cast<int>(std::floor((x + m_scrollLeft - filmLeftMargin) / stride));
+            for (int d = -1; d <= 1; ++d) {
+                if (hitMatches(cand + d)) return cand + d;
+            }
         }
+        return -1;
+    }
+
+    if (m_gridProgress > 0.99f) {
+        const float stride = gridCellW + gridGap;
+        if (stride > 0.5f) {
+            const int col = static_cast<int>(std::floor((x - gridPadding) / stride));
+            const int row = static_cast<int>(std::floor((y - m_gridTopOffset + m_scrollTop) / stride));
+            if (col >= 0 && col < gridCols && row >= 0) {
+                const int idx = row * gridCols + col;
+                if (hitMatches(idx)) return idx;
+            }
+        }
+        return -1;
+    }
+
+    // Mid-transition animation: scan only items around the visible viewport
+    const float currentGap = filmGap + (gridGap - filmGap) * m_gridProgress;
+    int scanStart = 0;
+    int scanEnd = static_cast<int>(count) - 1;
+    if (m_gridProgress < 0.5f) {
+        const float step = filmCellW + currentGap;
+        if (step > 0.5f) {
+            scanStart = (std::max)(0, static_cast<int>(std::floor((m_scrollLeft - FILM_LEFT_MARGIN * scale) / step)) - 4);
+            scanEnd = (std::min)(static_cast<int>(count) - 1, static_cast<int>(std::ceil((m_scrollLeft + winW) / step)) + 4);
+        }
+    } else {
+        const float step = gridCellW + currentGap;
+        if (step > 0.5f) {
+            const int r0 = (std::max)(0, static_cast<int>(std::floor(m_scrollTop / step)) - 2);
+            const int r1 = static_cast<int>(std::ceil((m_scrollTop + m_lastSize.height) / step)) + 2;
+            scanStart = (std::max)(0, r0 * gridCols);
+            scanEnd = (std::min)(static_cast<int>(count) - 1, (r1 + 1) * gridCols - 1);
+        }
+    }
+    for (int i = scanStart; i <= scanEnd; ++i) {
+        if (hitMatches(i)) return i;
     }
     return -1;
 }

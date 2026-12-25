@@ -140,8 +140,19 @@ static LONG g_cRefServer = 0;
 static HMODULE g_hModule = nullptr;
 // (g_tempCounter removed — IInitializeWithStream spill path eliminated)
 
-// [Debug] Log provider activity to diagnose shell invocation issues.
+// [Debug] Diagnostic log gated behind QV_THUMB_LOG=1 so production Explorer browsing
+// incurs zero synchronous disk I/O / lock contention on C:\Windows\Temp.
+static bool IsThumbProviderLogEnabled() {
+    static const bool enabled = [] {
+        wchar_t buf[8] = {};
+        DWORD n = GetEnvironmentVariableW(L"QV_THUMB_LOG", buf, 8);
+        return n > 0 && buf[0] != L'0';
+    }();
+    return enabled;
+}
+
 static void DbgLog(const wchar_t* msg) {
+    if (!IsThumbProviderLogEnabled()) return;
     HANDLE h = CreateFileW(L"C:\\Windows\\Temp\\qvthumb_provider.log",
                            FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -201,7 +212,7 @@ struct MasterEntry {
 };
 std::mutex g_masterMtx;
 std::list<MasterEntry> g_masterLru;   // front = 最近使用
-constexpr size_t kMasterCap = 32;      // 条数上限（母版 <= 256px，内存占用很小）
+constexpr size_t kMasterCap = 96;      // 条数上限（母版 <= 256px，覆盖常规目录换视图尺寸零重解）
 } // namespace
 
 // (path, mtime, size) —— 文件一变 key 就变，不会拿旧图糊新文件
@@ -788,8 +799,18 @@ namespace {
         return frame;
     }
 
-    // 读取 QuickView.ini 的 ThumbnailShowBadge 开关（便携版优先同目录，否则 %APPDATA%\QuickView）
+    // 读取 QuickView.ini 的 ThumbnailShowBadge 开关（带 3 秒 TTL 缓存，避免每张缩略图重复读盘解析 INI）
     bool ShouldShowThumbnailBadge() {
+        static std::atomic<uint64_t> s_lastCheckTick{0};
+        static std::atomic<int> s_cachedVal{1};
+        const uint64_t now = GetTickCount64();
+        const uint64_t prev = s_lastCheckTick.load(std::memory_order_relaxed);
+        if (prev != 0 && (now - prev) < 3000) {
+            return s_cachedVal.load(std::memory_order_relaxed) != 0;
+        }
+
+        int val = 1;
+        bool resolved = false;
         wchar_t dllPath[MAX_PATH] = {};
         if (GetModuleFileNameW(g_hModule, dllPath, MAX_PATH)) {
             std::wstring dir(dllPath);
@@ -797,18 +818,23 @@ namespace {
             if (slash != std::wstring::npos) {
                 std::wstring portableIni = dir.substr(0, slash) + L"\\QuickView.ini";
                 if (GetFileAttributesW(portableIni.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                    return GetPrivateProfileIntW(L"Thumbnail", L"ThumbnailShowBadge", 1, portableIni.c_str()) != 0;
+                    val = GetPrivateProfileIntW(L"Thumbnail", L"ThumbnailShowBadge", 1, portableIni.c_str()) != 0 ? 1 : 0;
+                    resolved = true;
                 }
             }
         }
-        wchar_t appData[MAX_PATH] = {};
-        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appData))) {
-            std::wstring appIni = std::wstring(appData) + L"\\QuickView\\QuickView.ini";
-            if (GetFileAttributesW(appIni.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                return GetPrivateProfileIntW(L"Thumbnail", L"ThumbnailShowBadge", 1, appIni.c_str()) != 0;
+        if (!resolved) {
+            wchar_t appData[MAX_PATH] = {};
+            if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appData))) {
+                std::wstring appIni = std::wstring(appData) + L"\\QuickView\\QuickView.ini";
+                if (GetFileAttributesW(appIni.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    val = GetPrivateProfileIntW(L"Thumbnail", L"ThumbnailShowBadge", 1, appIni.c_str()) != 0 ? 1 : 0;
+                }
             }
         }
-        return true;
+        s_cachedVal.store(val, std::memory_order_relaxed);
+        s_lastCheckTick.store(now, std::memory_order_relaxed);
+        return val != 0;
     }
 
     // 把解码出的原图（可能非正方形）等比重心缩放进 cx×cx 透明方块，再按开关决定是否叠加缓存画框
@@ -998,8 +1024,8 @@ public:
                 HBITMAP raw = BmpBytesToHBITMAP(cached.data(), cached.size());
                 if (raw) {
                     std::wstring ext = GetExtUpper(m_realPath.empty() ? m_path : m_realPath);
+                    // Note: ComposeSquareThumbnail takes ownership of raw (deletes it on canvas creation)
                     HBITMAP final = ComposeSquareThumbnail(raw, ext, cx);
-                    DeleteObject(raw);
                     if (final) {
                         PutMaster(inputPath, cx, cached.data(), cached.size());
                         *phbmp = final;
@@ -1019,8 +1045,8 @@ public:
                 HBITMAP raw = BmpBytesToHBITMAP(master.data(), master.size());
                 if (raw) {
                     std::wstring ext = GetExtUpper(m_realPath.empty() ? m_path : m_realPath);
+                    // Note: ComposeSquareThumbnail takes ownership of raw (deletes it on canvas creation)
                     HBITMAP final = ComposeSquareThumbnail(raw, ext, cx);
-                    DeleteObject(raw);
                     if (final) {
                         *phbmp = final;
                         *pdwAlpha = (ext == L"TIF" || ext == L"TIFF") ? WTSAT_RGB : WTSAT_ARGB;

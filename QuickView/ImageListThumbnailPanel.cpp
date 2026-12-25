@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "ImageListThumbnailPanel.h"
+#include "GalleryOverlay.h"
 #include "FileNavigator.h"
 #include "FormatIcons.h"
 #include "QvNavDiag.h"
@@ -10,6 +11,7 @@
 #include <cwctype>
 
 extern float g_uiScale;
+extern GalleryOverlay g_gallery;
 
 ImageListThumbnailPanel::~ImageListThumbnailPanel() {
     DiscardDeviceResources();
@@ -28,6 +30,9 @@ void ImageListThumbnailPanel::ShowImageThumbnails(FileNavigator* nav, int curren
     }
 
     const bool wasVisible = m_visible && m_isImageMode;
+    const std::wstring& watchedDir = nav->GetWatchedDir();
+    const bool sameDir = wasVisible && (m_navigator == nav) && (m_lastWatchedDir == watchedDir);
+
     m_visible = true;
     m_isImageMode = true;
     m_navigator = nav;
@@ -35,20 +40,9 @@ void ImageListThumbnailPanel::ShowImageThumbnails(FileNavigator* nav, int curren
     m_totalImages = totalFiles;
     m_totalPages = totalFiles;
     m_currentPage = static_cast<uint32_t>(std::max(0, currentIndex));
+    m_lastWatchedDir = watchedDir;
 
-    std::vector<std::wstring> newPaths(totalFiles);
-    for (uint32_t i = 0; i < totalFiles; ++i) {
-        newPaths[i] = nav->GetFile(static_cast<int>(i));
-    }
-
-    if (newPaths.size() == m_imagePaths.size() &&
-        std::equal(newPaths.begin(), newPaths.end(), m_imagePaths.begin())) {
-        ScrollToCurrentPage(true);
-        return;
-    }
-
-    m_imagePaths = std::move(newPaths);
-    if (!wasVisible) {
+    if (!sameDir) {
         m_scrollY = 0.0f;
         m_targetScrollY = 0.0f;
         m_scrollX = 0.0f;
@@ -57,7 +51,7 @@ void ImageListThumbnailPanel::ShowImageThumbnails(FileNavigator* nav, int curren
     ScrollToCurrentPage(true);
 
     if (QvNavDiag::On()) {
-        QvNavDiag::LogW(L"PANEL 胶卷列表重建 %.1fms (N=%u)", QvNavDiag::Ms() - dbgFnT0, totalFiles);
+        QvNavDiag::LogW(L"PANEL 胶卷列表刷新 %.1fms (N=%u)", QvNavDiag::Ms() - dbgFnT0, totalFiles);
     }
 }
 
@@ -69,7 +63,7 @@ void ImageListThumbnailPanel::OnDocumentClosed() {
     m_navigator = nullptr;
     m_currentImageIndex = -1;
     m_totalImages = 0;
-    m_imagePaths.clear();
+    m_lastWatchedDir.clear();
     m_scrollY = 0.0f;
     m_targetScrollY = 0.0f;
     m_scrollX = 0.0f;
@@ -87,22 +81,23 @@ void ImageListThumbnailPanel::SetCurrentImageIndex(int index) {
 
 uint32_t ImageListThumbnailPanel::GetAdaptiveBgColorForIndex(int index) const {
     if (index < 0 || !m_pThumbMgr || !m_navigator) return 0;
-    if (static_cast<uint32_t>(index) >= m_totalImages) return 0;
+    if (static_cast<size_t>(index) >= m_navigator->Count()) return 0;
     const ImageID imgId = m_navigator->GetImageID(index);
     return m_pThumbMgr->GetAdaptiveBgColor(imgId);
 }
 
 ComPtr<ID2D1Bitmap> ImageListThumbnailPanel::GetItemBitmap(uint32_t index) {
-    if (!m_pThumbMgr || !m_navigator || !m_currentRT || index >= m_imagePaths.size()) {
+    if (!m_pThumbMgr || !m_navigator || !m_currentRT || index >= m_navigator->Count()) {
         return nullptr;
     }
     const ImageID imgId = m_navigator->GetImageID(static_cast<int>(index));
-    return m_pThumbMgr->GetThumbnail(imgId, m_imagePaths[index].c_str(), m_currentRT);
+    const std::wstring& path = m_navigator->GetFile(static_cast<int>(index));
+    return m_pThumbMgr->GetThumbnail(imgId, path.c_str(), m_currentRT);
 }
 
 std::wstring ImageListThumbnailPanel::GetItemLabel(uint32_t index) const {
-    if (index < m_imagePaths.size()) {
-        const std::wstring& path = m_imagePaths[index];
+    if (m_navigator && index < m_navigator->Count()) {
+        const std::wstring& path = m_navigator->GetFile(static_cast<int>(index));
         size_t slashPos = path.find_last_of(L"\\/");
         if (slashPos != std::wstring::npos && slashPos + 1 < path.size()) {
             return path.substr(slashPos + 1);
@@ -113,15 +108,16 @@ std::wstring ImageListThumbnailPanel::GetItemLabel(uint32_t index) const {
 }
 
 std::wstring ImageListThumbnailPanel::GetItemFullPath(uint32_t index) const {
-    if (index < m_imagePaths.size()) {
-        return m_imagePaths[index];
+    if (m_navigator && index < m_navigator->Count()) {
+        return m_navigator->GetFile(static_cast<int>(index));
     }
     return L"";
 }
 
 void ImageListThumbnailPanel::DrawItems(ID2D1RenderTarget* pRT) {
-    if (!m_visible || !pRT) return;
-    const uint32_t itemCount = m_totalImages;
+    if (!m_visible || !pRT || !m_navigator) return;
+    const uint32_t itemCount = static_cast<uint32_t>((std::min)(
+        static_cast<size_t>(m_totalImages), m_navigator->Count()));
     if (itemCount == 0) return;
 
     const float itemHeight = kThumbnailTargetHeight * g_uiScale + kPageLabelHeight * g_uiScale + kItemSpacing;
@@ -153,11 +149,12 @@ void ImageListThumbnailPanel::DrawItems(ID2D1RenderTarget* pRT) {
         }
 
         const D2D1_RECT_F thumbRect = GetThumbnailRect(itemRect);
+        const std::wstring& path = m_navigator->GetFile(i);
         ComPtr<ID2D1Bitmap> pBitmap;
         ImageID imgId = 0;
-        if (m_pThumbMgr && m_navigator && pageIndex < m_imagePaths.size()) {
-            imgId = m_navigator->GetImageID(static_cast<int>(pageIndex));
-            pBitmap = m_pThumbMgr->GetThumbnail(imgId, m_imagePaths[pageIndex].c_str(), pRT);
+        if (m_pThumbMgr) {
+            imgId = m_navigator->GetImageID(i);
+            pBitmap = m_pThumbMgr->GetThumbnail(imgId, path.c_str(), pRT);
         }
 
         if (pBitmap) {
@@ -186,7 +183,7 @@ void ImageListThumbnailPanel::DrawItems(ID2D1RenderTarget* pRT) {
         } else {
             if (m_brushThumbnailBg) {
                 const D2D1_COLOR_F oldColor = m_brushThumbnailBg->GetColor();
-                if (pageIndex < m_imagePaths.size() && QuickView::WantsTransparentBackground(m_imagePaths[pageIndex])) {
+                if (!path.empty() && QuickView::WantsTransparentBackground(path)) {
                     m_brushThumbnailBg->SetColor(D2D1::ColorF(0.96f, 0.96f, 0.97f, 1.0f));
                 }
                 D2D1_ROUNDED_RECT bgRect = D2D1::RoundedRect(thumbRect, 3.0f * g_uiScale, 3.0f * g_uiScale);
@@ -200,8 +197,7 @@ void ImageListThumbnailPanel::DrawItems(ID2D1RenderTarget* pRT) {
             pRT->DrawRoundedRectangle(borderRect, m_brushBorder.Get(), 2.0f * g_uiScale);
         }
 
-        if (pageIndex < m_imagePaths.size()) {
-            const std::wstring& path = m_imagePaths[pageIndex];
+        if (!path.empty()) {
             size_t dot = path.rfind(L'.');
             if (dot != std::wstring::npos && dot + 1 < path.size()) {
                 std::wstring ext = path.substr(dot + 1);
@@ -241,6 +237,10 @@ int ImageListThumbnailPanel::OnItemClick(int index) {
 void ImageListThumbnailPanel::OnUpdateThumbnailRequests() {
     if (!m_visible || m_totalImages == 0 || !m_navigator || !m_pThumbMgr) return;
 
+    const int navCount = static_cast<int>((std::min)(
+        static_cast<size_t>(m_totalImages), m_navigator->Count()));
+    if (navCount <= 0) return;
+
     int visStart = 0;
     int visEnd = 0;
     if (m_panelSide == 3) {
@@ -253,14 +253,24 @@ void ImageListThumbnailPanel::OnUpdateThumbnailRequests() {
         visEnd = static_cast<int>((m_scrollY + m_panelHeight) / itemHeight) + 2;
     }
 
+    visStart = std::max(0, visStart);
+    visEnd = std::min(navCount - 1, visEnd);
+    const int center = (visStart + visEnd) / 2;
+
+    // Update viewport priority center when gallery overlay isn't driving it
+    if (!g_gallery.IsVisible()) {
+        m_pThumbMgr->UpdateOptimizedPriority(visStart, visEnd, center);
+    }
+
     const int prefetchStart = std::max(0, visStart - kPrefetchPadding);
-    const int prefetchEnd = std::min(static_cast<int>(m_totalImages) - 1, visEnd + kPrefetchPadding);
-    const int center = (m_currentImageIndex >= 0) ? m_currentImageIndex : (visStart + visEnd) / 2;
+    const int prefetchEnd = std::min(navCount - 1, visEnd + kPrefetchPadding);
 
     for (int i = prefetchStart; i <= prefetchEnd; ++i) {
-        if (static_cast<size_t>(i) >= m_imagePaths.size()) break;
         const ImageID imgId = m_navigator->GetImageID(i);
-        const int prio = std::abs(i - center);
-        m_pThumbMgr->QueueRequest(imgId, m_imagePaths[i].c_str(), prio);
+        const std::wstring& path = m_navigator->GetFile(i);
+        const bool visible = (i >= visStart && i <= visEnd);
+        const int prio = (visible ? 0 : 10000) + std::abs(i - center);
+        m_pThumbMgr->QueueRequest(imgId, path.c_str(), prio, i,
+                                  static_cast<uint64_t>(m_navigator->GetFileSize(i)));
     }
 }
