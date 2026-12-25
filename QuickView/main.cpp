@@ -2233,10 +2233,18 @@ static void RefreshSvgSurfaceAfterZoom(HWND hwnd) {
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+static bool IsPrimaryTitanBitmap(const ImageResource& res) {
+    if (res.isSvg || res.isMupdf || res.isResvg || res.isPdfium) return false;
+    const auto& meta = GetPaneContext(PaneSlot::Primary).metadata;
+    if (meta.Width > 8192 || meta.Height > 8192) return true;
+    return g_imageEngine && g_imageEngine->IsTitanModeEnabled() &&
+           meta.Width > 0 && meta.Height > 0;
+}
+
 static D2D1_SIZE_U ComputeDesiredBitmapSurfaceSize(UINT winW, UINT winH, const ImageResource& res) {
     if (!res.bitmap || res.isSvg) return D2D1::SizeU(0, 0);
     if (winW == 0 || winH == 0) return D2D1::SizeU(0, 0);
-    if (GetPaneContext(PaneSlot::Primary).metadata.Width > 8192 || GetPaneContext(PaneSlot::Primary).metadata.Height > 8192) return D2D1::SizeU(0, 0);
+    if (IsPrimaryTitanBitmap(res)) return D2D1::SizeU(0, 0);
 
     // [PDFium] PDF is vector — surface should follow zoom (like SVG/resvg/mupdf).
     // Skip the Titan check and bitmap qualityCap; use page points * zoom * fitScale.
@@ -2356,6 +2364,40 @@ static D2D1_SIZE_U ComputeDesiredBitmapSurfaceSize(UINT winW, UINT winH, const I
         }
     }
 
+    // [TIF/Bitmap Zoom Clarity] When a full-resolution bitmap is already in GPU
+    // memory, keeping the backing DComp surface at window size makes wheel-zoom
+    // blurry until the 150ms interaction debounce fires.
+    // - For <= 16MP bitmaps (<= 64MB VRAM), back directly at 1:1 original pixels.
+    // - For 16MP..50MP non-Titan bitmaps (e.g. 6000x8000 TIFF), start with at
+    //   least 4096px long edge so zoom starts crisp, then upgrade to full 1:1.
+    const double origPixels = (double)originalW * (double)originalH;
+    const D2D1_SIZE_F actualBmpSize = res.bitmap->GetSize();
+    const bool bmpIsFullRes =
+        (actualBmpSize.width >= originalW * 0.9f || actualBmpSize.height >= originalH * 0.9f);
+    if (bmpIsFullRes) {
+        if (origPixels <= 16'777'216.0 &&
+            originalW <= (float)g_maxBitmapSurfaceSize &&
+            originalH <= (float)g_maxBitmapSurfaceSize) {
+            desiredW = std::max(desiredW, originalW);
+            desiredH = std::max(desiredH, originalH);
+        } else {
+            const float curLong = std::max(desiredW, desiredH);
+            const float origLong = std::max(originalW, originalH);
+            const float minSharpLong = std::min(origLong, 4096.0f);
+            if (curLong < minSharpLong && curLong > 0.0f) {
+                const float boost = minSharpLong / curLong;
+                desiredW *= boost;
+                desiredH *= boost;
+            }
+        }
+        if (desiredW > (float)g_maxBitmapSurfaceSize || desiredH > (float)g_maxBitmapSurfaceSize) {
+            float ratio = std::min((float)g_maxBitmapSurfaceSize / desiredW,
+                                   (float)g_maxBitmapSurfaceSize / desiredH);
+            desiredW *= ratio;
+            desiredH *= ratio;
+        }
+    }
+
     UINT outW = (UINT)std::max(1.0f, std::round(desiredW));
     UINT outH = (UINT)std::max(1.0f, std::round(desiredH));
     return D2D1::SizeU(outW, outH);
@@ -2448,8 +2490,7 @@ static void TryUpgradeBitmapSurface(HWND hwnd) {
     if (g_isLoading) return;
     // [Mupdf Viewport] CDR/CMX 不受 Titan 尺寸门槛限制：视口模式必须跟随
     // 裁剪位图重建表面（viewBox >8192 的工艺单是主要使用场景）。
-    if (!GetPaneContext(PaneSlot::Primary).resource.isMupdf &&
-        (GetPaneContext(PaneSlot::Primary).metadata.Width > 8192 || GetPaneContext(PaneSlot::Primary).metadata.Height > 8192)) return;
+    if (IsPrimaryTitanBitmap(GetPaneContext(PaneSlot::Primary).resource)) return;
 
     RECT rc; GetClientRect(hwnd, &rc);
     if (rc.right <= 0 || rc.bottom <= 0) return;
@@ -2579,34 +2620,40 @@ bool RenderImageToDComp(HWND hwnd, ImageResource& res, bool isFastUpgrade) {
     }
 
     // [Titan Detection]
+    // Keep in exact lockstep with ImageEngine::IsTitanModeEnabled() (which triggers
+    // on >8192 OR >50MP). Previously checking only >8192 dropped all Titan tiles for
+    // 50MP..67MP images (e.g. 7500x7500 TIFF), leaving them stuck on a blurry base.
     bool isTitan = false;
     UINT fullWidth = 0;
     UINT fullHeight = 0;
-    // Only Bitmap mode supports Titan (SVG uses vector re-rasterization).
-    // [Mupdf Viewport] CDR/CMX 排除：Titan 按元数据尺寸(=viewBox，可 >8192)
-    // 接管图层缩放/分块，与视口模式的"表面=裁剪位图 + PhysicalSize/pan 放置"
-    // 冲突（实测 JXG71021 viewBox 16317 触发 Titan，画面被压成一小条）。
-    if (!res.isSvg && !res.isMupdf && (GetPaneContext(PaneSlot::Primary).metadata.Width > 8192 || GetPaneContext(PaneSlot::Primary).metadata.Height > 8192)) {
+    if (IsPrimaryTitanBitmap(res)) {
          isTitan = true;
          fullWidth = GetPaneContext(PaneSlot::Primary).metadata.Width;
          fullHeight = GetPaneContext(PaneSlot::Primary).metadata.Height;
-         
-         // [BugFix] Titan Base Image Aspect Ratio Fix
-         // If the window is maximized, targetWinW/targetWinH are set to the full window dimensions.
-         // DComp will stretch the surface non-uniformly to match fullWidth/fullHeight, causing distortion.
-         // We must force the target surface to exactly match the image's aspect ratio.
+
+         // Size the Titan base surface to preserve full aspect ratio and keep
+         // up to 4096px on the long edge (matching decoded base bitmap resolution
+         // so extreme aspect-ratio TIFFs like 5765x30012 aren't crushed to 207px).
          if (fullWidth > 0 && fullHeight > 0) {
              float fullAspect = (float)fullWidth / (float)fullHeight;
-             float winAspect = (float)targetWinW / (float)targetWinH;
-             if (fullAspect > winAspect) {
-                 surfW = targetWinW;
-                 surfH = (UINT)(targetWinW / fullAspect);
-             } else {
-                 surfW = (UINT)(targetWinH * fullAspect);
-                 surfH = targetWinH;
+             UINT bmpLong = 0;
+             if (res.bitmap) {
+                 D2D1_SIZE_F bs = res.bitmap->GetSize();
+                 bmpLong = (UINT)std::max(bs.width, bs.height);
              }
-             if (surfW == 0) surfW = 1;
-             if (surfH == 0) surfH = 1;
+             UINT winLong = std::max(targetWinW, targetWinH);
+             UINT desiredLong = std::max(winLong, bmpLong);
+             desiredLong = std::min(desiredLong, 4096u);
+             desiredLong = std::min(desiredLong, std::max(fullWidth, fullHeight));
+             if (desiredLong < 1) desiredLong = 1;
+
+             if (fullWidth >= fullHeight) {
+                 surfW = desiredLong;
+                 surfH = (UINT)std::max(1.0f, std::round((float)desiredLong / fullAspect));
+             } else {
+                 surfH = desiredLong;
+                 surfW = (UINT)std::max(1.0f, std::round((float)desiredLong * fullAspect));
+             }
          }
     }
 
@@ -15260,10 +15307,16 @@ TryUpgradeBitmapSurface(hwnd);
                  
                  QuickView::RegionRect vp = { (int)viewL, (int)viewT, (int)viewW, (int)viewH };
                  
-                 // Calculate Base Preview Ratio (Preview / Original)
+                 // Calculate Base Preview Ratio (Effective Base Surface / Original).
+                 // Use min(decoded bitmap, actual DComp base surface) so tiles trigger
+                 // as soon as the on-screen base surface starts upscaling (> 1:1).
                  float baseRatio = 0.0f;
                  float previewW = GetPaneContext(PaneSlot::Primary).resource.GetSize().width;
                  float previewH = GetPaneContext(PaneSlot::Primary).resource.GetSize().height;
+                 if (g_lastSurfaceSize.width > 0.0f && g_lastSurfaceSize.height > 0.0f) {
+                     previewW = std::min(previewW, g_lastSurfaceSize.width);
+                     previewH = std::min(previewH, g_lastSurfaceSize.height);
+                 }
                  if (titanMeta.Width > 0 && titanMeta.Height > 0) {
                      float ratioW = previewW / (float)titanMeta.Width;
                      float ratioH = previewH / (float)titanMeta.Height;

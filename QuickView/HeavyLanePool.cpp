@@ -1269,21 +1269,46 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                    if (dpiScale < 1.0f) dpiScale = 1.0f;
                    int screenW = static_cast<int>(GetSystemMetrics(SM_CXSCREEN) * dpiScale + 0.5f);
                    int screenH = static_cast<int>(GetSystemMetrics(SM_CYSCREEN) * dpiScale + 0.5f);
-                   
-                   float srcRatio = (float)m_titanSrcW / (float)m_titanSrcH;
-                   float screenRatio = (float)screenW / (float)screenH;
-                   
-                   if (srcRatio > screenRatio) {
-                       targetW = screenW;
-                       targetH = (int)(screenW / srcRatio);
+
+                   if (m_titanSrcW > 0 && m_titanSrcH > 0) {
+                       float srcRatio = (float)m_titanSrcW / (float)m_titanSrcH;
+                       float screenRatio = (float)screenW / (float)screenH;
+
+                       if (srcRatio > screenRatio) {
+                           targetW = screenW;
+                           targetH = (int)(screenW / srcRatio);
+                       } else {
+                           targetH = screenH;
+                           targetW = (int)(screenH * srcRatio);
+                       }
+
+                       // For extreme aspect-ratio giant images (e.g. 5765x30012 banner TIFFs),
+                       // fitting strictly inside screenH crushes the short side to ~200px.
+                       // Raise the base-layer long edge up to 4096px (capped at source size)
+                       // so the initial preview is sharp and tiles trigger cleanly.
+                       const int maxBaseLong = (std::min)(4096, (std::max)(m_titanSrcW, m_titanSrcH));
+                       const int curLong = (std::max)(targetW, targetH);
+                       if (curLong < maxBaseLong && curLong > 0) {
+                           const float aspect = (srcRatio >= 1.0f) ? srcRatio : (1.0f / srcRatio);
+                           const int desiredLong = (aspect >= 2.0f)
+                               ? maxBaseLong
+                               : (std::min)(maxBaseLong, (std::max)(curLong, 2560));
+                           if (desiredLong > curLong) {
+                               float boost = (float)desiredLong / (float)curLong;
+                               targetW = (int)(targetW * boost + 0.5f);
+                               targetH = (int)(targetH * boost + 0.5f);
+                           }
+                       }
+                       targetW = (std::min)(targetW, m_titanSrcW);
+                       targetH = (std::min)(targetH, m_titanSrcH);
                    } else {
+                       targetW = screenW;
                        targetH = screenH;
-                       targetW = (int)(screenH * srcRatio);
                    }
-                   
+
                    // SIMD Alignment (8-pixel boundary)
-                   targetW = (targetW + 7) & ~7;
-                   targetH = (targetH + 7) & ~7;
+                   targetW = (std::max)(8, (targetW + 7) & ~7);
+                   targetH = (std::max)(8, (targetH + 7) & ~7);
                }
               
               // [Phase 3] Titan Mode: Route Base Layer to killable subprocess

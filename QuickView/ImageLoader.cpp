@@ -3060,10 +3060,22 @@ HRESULT CImageLoader::LoadRegionToFrame(
         );
 
         if (SUCCEEDED(hrRegion)) {
-          ImageLoaderSimd::ResizeAreaAverageStreaming(
-              roiResult.pixels, roiResult.width, roiResult.height, roiResult.stride,
-              outFrame->pixels, plan.contentW, plan.contentH, outFrame->stride
-          );
+          if (roiResult.width == plan.contentW &&
+              roiResult.height == plan.contentH) {
+            // Exact 1:1 pixel match (e.g. LOD 0 tile or exact-step sampled tile):
+            // copy rows directly without extra ResizeBilinear softness.
+            const size_t rowCopyBytes = static_cast<size_t>(plan.contentW) * 4;
+            for (int y = 0; y < plan.contentH; ++y) {
+              std::memcpy(outFrame->pixels + static_cast<size_t>(y) * outFrame->stride,
+                          roiResult.pixels + static_cast<size_t>(y) * roiResult.stride,
+                          rowCopyBytes);
+            }
+          } else {
+            ImageLoaderSimd::ResizeAreaAverageStreaming(
+                roiResult.pixels, roiResult.width, roiResult.height, roiResult.stride,
+                outFrame->pixels, plan.contentW, plan.contentH, outFrame->stride
+            );
+          }
           if (roiResult.pixels) {
             _aligned_free(roiResult.pixels);
           }
