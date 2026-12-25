@@ -24,6 +24,7 @@ static constexpr const char* CURRENT_MODULE = "Main";
 #include "PrintManager.h"
 #include "PrintPreviewUI.h"
 #include "ImageLoader.h"
+#include "cdrcraft_ffi.h"
 #include "ThumbnailWorker.h"
 #include "ImageEngine.h"
 #include "MappedFile.h"
@@ -7275,6 +7276,11 @@ g_toolbar.SetImageThumbPanelState(g_config.ImageThumbPanelSide);
 
     ShowWindow(hwnd, nCmdShow); UpdateWindow(hwnd);
     ForceForegroundWindow(hwnd); // Ensure window takes focus
+
+    // [CDR-PERF] Pre-warm CDRcraft system font catalog asynchronously so the
+    // first text-bearing .cdr file avoids the ~360ms font enumeration stall.
+    // Because cdrcraft_ffi.dll is /DELAYLOAD, this never delays window startup.
+    std::thread([] { cdrcraft_warmup_fonts(); }).detach();
 
 
     if (!initialImagePath.empty()) {

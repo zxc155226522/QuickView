@@ -106,6 +106,94 @@ pub fn open_bytes(bytes: &[u8], title: &str) -> Result<(tracedraw_core::Document
     open_bytes_keeping(bytes, title).map(|(doc, report, _)| (doc, report))
 }
 
+/// Fast read-only viewer path: opens a `.cdr` file in a single ZIP pass,
+/// skips `raw::collect` (save-roundtrip unknown records), skips CMYK
+/// separation ink planes, and stores decoded bitmaps as raw premultiplied
+/// `TDRW` buffers so rendering never round-trips through PNG encode/decode.
+pub fn open_bytes_fast(bytes: &[u8], title: &str) -> Result<(tracedraw_core::Document, ParseReport)> {
+    if cmx::is_cmx(bytes) {
+        return cmx::open_bytes(bytes, title);
+    }
+    if wl::is_wl(bytes) {
+        return wl::open_bytes(bytes, title);
+    }
+    let (container, mut archive) = container::detect_with_zip(bytes)?;
+    let riff = container::riff_stream_in_zip(bytes, &container, &mut archive)?;
+    let externals = container::external_streams_in_zip(bytes, &container, &mut archive);
+    let root = riff::parse_with_externals(&riff, externals, container.version.0)?;
+    let cmyk_profile = archive.as_mut().and_then(container::cmyk_profile_in_zip);
+    let kept = archive
+        .as_mut()
+        .and_then(|ar| container::own_member_in_zip(ar, kept_blends::MEMBER, kept_blends::MAX_MEMBER))
+        .map(|b| kept_blends::decode(&b))
+        .unwrap_or_default();
+    let kept_effects = archive
+        .as_mut()
+        .and_then(|ar| {
+            container::own_member_in_zip(ar, kept_effects::MEMBER, kept_effects::MAX_MEMBER)
+        })
+        .map(|b| kept_effects::decode(&b))
+        .unwrap_or_default();
+    let kept_data = archive
+        .as_mut()
+        .and_then(|ar| container::own_member_in_zip(ar, kept_data::MEMBER, kept_data::MAX_MEMBER))
+        .map(|b| kept_data::decode(&b))
+        .unwrap_or_default();
+    let mut doc_report = parse::parse_document_kept_data_fast(
+        &root,
+        &riff,
+        container.version,
+        cmyk_profile.as_ref().map(|p| p.data.as_slice()),
+        (&kept, &kept_effects),
+        &kept_data,
+        true,
+    );
+    doc_report.0.title = title.to_string();
+    if let Some(ar) = archive.as_mut() {
+        doc_report.0.palette = container::document_palette_in_zip(ar)
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect();
+    }
+    if !doc_report.0.inks.is_empty() {
+        let thumbnail = || {
+            let mut found = None;
+            root.root.walk(&mut |c, _| {
+                if c.is(b"imhd") && found.is_none() {
+                    found = Some(c.clone());
+                }
+            });
+            let c = found?;
+            let mut p = spot::Preview::decode(root.data(&riff, &c))?;
+            p.covers_drawing = true;
+            Some(p)
+        };
+        let preview = if container.version.0 < 4 {
+            thumbnail()
+        } else {
+            archive.as_mut().and_then(container::page_preview_in_zip)
+        };
+        if let Some(preview) = preview {
+            let n = spot::colours_from_preview(&mut doc_report.0, &preview);
+            if n > 0 {
+                doc_report.1.warn(format!(
+                    "{n} spot colour(s) take their look from the file's preview"
+                ));
+            }
+        }
+    }
+    let (fonts, notes) = archive
+        .as_mut()
+        .map(container::embedded_fonts_in_zip)
+        .unwrap_or_default();
+    doc_report.0.fonts = fonts;
+    doc_report.0.cmyk_profile = cmyk_profile;
+    for n in notes {
+        doc_report.1.warn(n);
+    }
+    Ok(doc_report)
+}
+
 /// [`open_bytes`] that also hands back the records the reader left
 /// uninterpreted (the chunks and `loda` arguments it does not read),
 /// keyed by object, as bytes shared with the file's streams. Empty for

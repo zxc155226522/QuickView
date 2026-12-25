@@ -204,8 +204,48 @@ fn sample(src: &[u8], w: usize, h: usize, u: f64, v: f64) -> [u8; 4] {
     ]
 }
 
-/// The PNG's pixels as 8-bit RGBA, rows from the top.
+/// Fast uncompressed premultiplied RGBA8888 raw bitmap header used by read-only
+/// viewers to bypass PNG encode -> PNG decode round-trips.
+/// Layout: [0..4] = "TDRW", [4..8] = width u32 LE, [8..12] = height u32 LE,
+/// [12..16] = flags u32 LE (bit 0 = 1-bit black & white), [16..] = premul RGBA.
+pub const TDRW_MAGIC: &[u8; 4] = b"TDRW";
+pub const TDRW_FLAG_BW_1BIT: u32 = 1;
+pub const TDRW_HEADER_LEN: usize = 16;
+
+/// Parse a `TDRW` raw premultiplied RGBA buffer into `(width, height, flags, pixels)`.
+#[inline]
+pub fn parse_tdrw(data: &[u8]) -> Option<(u32, u32, u32, &[u8])> {
+    if data.len() < TDRW_HEADER_LEN || &data[..4] != TDRW_MAGIC {
+        return None;
+    }
+    let w = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    let h = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+    let flags = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let pixels = data.get(TDRW_HEADER_LEN..TDRW_HEADER_LEN + expected)?;
+    Some((w, h, flags, pixels))
+}
+
+/// The PNG's (or `TDRW` raw frame's) pixels as straight 8-bit RGBA, rows from the top.
 pub fn decode_rgba(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if let Some((w, h, _, premul)) = parse_tdrw(png) {
+        let mut out = Vec::with_capacity(premul.len());
+        for px in premul.chunks_exact(4) {
+            let a = px[3];
+            if a == 255 {
+                out.extend_from_slice(px);
+            } else if a == 0 {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let a16 = u16::from(a);
+                let r = ((u16::from(px[0]) * 255 + a16 / 2) / a16).min(255) as u8;
+                let g = ((u16::from(px[1]) * 255 + a16 / 2) / a16).min(255) as u8;
+                let b = ((u16::from(px[2]) * 255 + a16 / 2) / a16).min(255) as u8;
+                out.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        return Some((w, h, out));
+    }
     let mut d = png::Decoder::new(std::io::Cursor::new(png));
     d.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = d.read_info().ok()?;

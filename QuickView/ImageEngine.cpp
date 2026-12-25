@@ -1253,14 +1253,19 @@ void ImageEngine::FastLane::QueueWorker() {
                 }
             }
             // [CDR] Embedded preview first-paint: extract the file's embedded
-        // bitmap instantly so the main view stops spinning while libcdr parses
-        // a huge CDR (can take 50s+). The full vector frame follows below.
+        // bitmap via targeted file seek (no full-file read!) so the main view
+        // shows the preview immediately while the full vector render completes.
+        // Skip for background prefetch jobs so we don't waste I/O or stomp the
+        // currently viewed CDR's global multi-page cache.
+        const bool isCurrentNavTarget =
+            (cmd.id == m_parent->GetCurrentImageId(cmd.targetSlot));
+        bool isCdrFile = false;
         {
           std::wstring lowPath = cmd.path;
           std::transform(lowPath.begin(), lowPath.end(), lowPath.begin(),
                          ::towlower);
-          bool isCdr = lowPath.ends_with(L".cdr") || lowPath.ends_with(L".cmx");
-          if (isCdr) {
+          isCdrFile = lowPath.ends_with(L".cdr") || lowPath.ends_with(L".cmx");
+          if (isCdrFile && isCurrentNavTarget) {
             const auto tPrev0 = std::chrono::steady_clock::now();
             QuickView::RawImageFrame previewFrame;
             HRESULT prevHR = m_loader->LoadCdrEmbeddedPreviewFrame(
@@ -1289,17 +1294,24 @@ void ImageEngine::FastLane::QueueWorker() {
               pe.generationId = cmd.generationId;
 
               auto pf = std::make_shared<QuickView::RawImageFrame>();
-              size_t bs = previewFrame.GetBufferSize();
-              uint8_t* hp = new uint8_t[bs];
-              memcpy(hp, previewFrame.pixels, bs);
-              pf->pixels = hp;
+              if (previewFrame.memoryDeleter) {
+                pf->pixels = previewFrame.pixels;
+                pf->memoryDeleter = std::move(previewFrame.memoryDeleter);
+                previewFrame.pixels = nullptr;
+                previewFrame.memoryDeleter.Clear();
+              } else {
+                size_t bs = previewFrame.GetBufferSize();
+                uint8_t* hp = new uint8_t[bs];
+                memcpy(hp, previewFrame.pixels, bs);
+                pf->pixels = hp;
+                pf->memoryDeleter = QuickView::MemoryDeleter::FromDeleteArray();
+              }
               pf->width = previewFrame.width;
               pf->height = previewFrame.height;
               pf->stride = previewFrame.stride;
               pf->format = previewFrame.format;
               pf->formatDetails = previewFrame.formatDetails;
               pf->quality = QuickView::DecodeQuality::Preview;
-              pf->memoryDeleter = QuickView::MemoryDeleter::FromDeleteArray();
               pe.rawFrame = pf;
               pe.metadata.Format = info.format;
               pe.metadata.LoaderName = L"CDR Embed";
@@ -1319,7 +1331,12 @@ void ImageEngine::FastLane::QueueWorker() {
           }
         }
 
+        const bool prevPopulateCdrCache = m_loader->m_bPopulateCdrCache;
+        if (isCdrFile && !isCurrentNavTarget) {
+            m_loader->m_bPopulateCdrCache = false;
+        }
         HRESULT hr = m_loader->LoadToFrame(cmd.path.c_str(), &rawFrame, &arena, targetW, targetH, &loaderName, {}, &decodeMeta, true, false, cmd.targetHdrHeadroomStops);
+        m_loader->m_bPopulateCdrCache = prevPopulateCdrCache;
             
             int decodeMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - start).count();
 
@@ -1356,11 +1373,20 @@ void ImageEngine::FastLane::QueueWorker() {
                     safeFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>(*rawFrame.svg);
                     safeFrame->pageCount = rawFrame.pageCount; // [PDF/AI/CDR] Preserve page count
                 } else {
-                    size_t bufferSize = rawFrame.GetBufferSize();
-                    uint8_t* heapPixels = new uint8_t[bufferSize];
-                    memcpy(heapPixels, rawFrame.pixels, bufferSize);
+                    if (rawFrame.memoryDeleter) {
+                        // Zero-copy ownership transfer for self-owned heap frames (e.g. CDRcraft BGRA).
+                        safeFrame->pixels = rawFrame.pixels;
+                        safeFrame->memoryDeleter = std::move(rawFrame.memoryDeleter);
+                        rawFrame.pixels = nullptr;
+                        rawFrame.memoryDeleter.Clear();
+                    } else {
+                        size_t bufferSize = rawFrame.GetBufferSize();
+                        uint8_t* heapPixels = new uint8_t[bufferSize];
+                        memcpy(heapPixels, rawFrame.pixels, bufferSize);
+                        safeFrame->pixels = heapPixels;
+                        safeFrame->memoryDeleter = QuickView::MemoryDeleter::FromDeleteArray();
+                    }
                     
-                    safeFrame->pixels = heapPixels;
                     safeFrame->width = rawFrame.width;
                     safeFrame->height = rawFrame.height;
                     if (rawFrame.svg) {
@@ -1371,7 +1397,6 @@ void ImageEngine::FastLane::QueueWorker() {
                     safeFrame->formatDetails = rawFrame.formatDetails;
                     safeFrame->quality = QuickView::DecodeQuality::Preview; 
                     safeFrame->exifOrientation = rawFrame.exifOrientation;
-                    safeFrame->memoryDeleter = QuickView::MemoryDeleter::FromDeleteArray();
                     
                     // [CMS] Propagate color profile and HDR metadata
                     safeFrame->iccProfile = std::move(rawFrame.iccProfile);

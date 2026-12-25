@@ -43,6 +43,11 @@ public:
     //   header so WIC can decode it.
     static bool ExtractFromCDR(const uint8_t* fileData, size_t fileSize, ExtractedData& out);
 
+    // Fast file-based CDR/CMX preview extractor: seeks directly to ZIP EOCD /
+    // Central Directory (or skips non-preview RIFF chunks) so huge local or SMB
+    // files only transfer a few dozen KB instead of reading the entire file.
+    static bool ExtractFromCDRFile(const wchar_t* filePath, ExtractedData& out);
+
 private:
     // RAW/RIFF helpers
     static bool InflateRaw(const uint8_t* src, size_t srcSize,

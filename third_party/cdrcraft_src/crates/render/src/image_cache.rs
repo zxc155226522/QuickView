@@ -121,6 +121,10 @@ fn decode_in(png: &[u8], budget: usize) -> Option<Arc<Pixmap>> {
     made_once(key, budget, || {
         #[cfg(test)]
         count_decode(key);
+        if let Some((w, h, _, pixels)) = tracedraw_core::bitmap_warp::parse_tdrw(png) {
+            let size = tiny_skia::IntSize::from_wh(w, h)?;
+            return Pixmap::from_vec(pixels.to_vec(), size).map(Arc::new);
+        }
         Pixmap::decode_png(png).ok().map(Arc::new)
     })
 }
@@ -179,27 +183,30 @@ pub(crate) fn halve(src: &Pixmap) -> Option<Pixmap> {
     let mut out = Pixmap::new(w as u32, h as u32)?;
     let from = src.data();
     let to = out.data_mut();
+    let row_bytes = sw * 4;
+    let out_row_bytes = w * 4;
+    let even_w = sw / 2;
+    let odd_x = sw & 1 == 1;
     for y in 0..h {
-        let ys = [2 * y, (2 * y + 1).min(sh - 1)];
-        for x in 0..w {
-            let xs = [2 * x, (2 * x + 1).min(sw - 1)];
-            let mut sum = [0u32; 4];
-            for yy in ys {
-                for xx in xs {
-                    let i = (yy * sw + xx) * 4;
-                    if let Some(px) = from.get(i..i + 4) {
-                        for (s, v) in sum.iter_mut().zip(px) {
-                            *s += *v as u32;
-                        }
-                    }
-                }
-            }
-            let o = (y * w + x) * 4;
-            if let Some(px) = to.get_mut(o..o + 4) {
-                for (d, s) in px.iter_mut().zip(sum) {
-                    *d = ((s + 2) / 4) as u8;
-                }
-            }
+        let r0 = &from[(2 * y) * row_bytes..(2 * y + 1) * row_bytes];
+        let y1 = (2 * y + 1).min(sh - 1);
+        let r1 = &from[y1 * row_bytes..(y1 + 1) * row_bytes];
+        let dst = &mut to[y * out_row_bytes..(y + 1) * out_row_bytes];
+        for x in 0..even_w {
+            let s0 = x * 8;
+            let o = x * 4;
+            dst[o] = ((r0[s0] as u32 + r0[s0 + 4] as u32 + r1[s0] as u32 + r1[s0 + 4] as u32 + 2) >> 2) as u8;
+            dst[o + 1] = ((r0[s0 + 1] as u32 + r0[s0 + 5] as u32 + r1[s0 + 1] as u32 + r1[s0 + 5] as u32 + 2) >> 2) as u8;
+            dst[o + 2] = ((r0[s0 + 2] as u32 + r0[s0 + 6] as u32 + r1[s0 + 2] as u32 + r1[s0 + 6] as u32 + 2) >> 2) as u8;
+            dst[o + 3] = ((r0[s0 + 3] as u32 + r0[s0 + 7] as u32 + r1[s0 + 3] as u32 + r1[s0 + 7] as u32 + 2) >> 2) as u8;
+        }
+        if odd_x {
+            let s = even_w * 8;
+            let o = even_w * 4;
+            dst[o] = ((r0[s] as u32 + r1[s] as u32 + 1) >> 1) as u8;
+            dst[o + 1] = ((r0[s + 1] as u32 + r1[s + 1] as u32 + 1) >> 1) as u8;
+            dst[o + 2] = ((r0[s + 2] as u32 + r1[s + 2] as u32 + 1) >> 1) as u8;
+            dst[o + 3] = ((r0[s + 3] as u32 + r1[s + 3] as u32 + 1) >> 1) as u8;
         }
     }
     Some(out)

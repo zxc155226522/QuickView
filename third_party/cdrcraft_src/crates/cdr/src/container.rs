@@ -19,11 +19,9 @@ const MAX_EMBEDDED: u64 = 64 << 20;
 /// `None` for RIFF files and files without one.
 /// The picture of the first page a ZIP container keeps (`previews/` from
 /// version 17, `metadata/thumbnails/` before), when there is one.
-pub fn page_preview(bytes: &[u8], container: &Container) -> Option<crate::spot::Preview> {
-    if container.kind == ContainerKind::Riff {
-        return None;
-    }
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+pub fn page_preview_in_zip(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+) -> Option<crate::spot::Preview> {
     for name in ["previews/page1.png", "metadata/thumbnails/page1.bmp"] {
         let Ok(f) = archive.by_name(name) else {
             continue;
@@ -31,7 +29,7 @@ pub fn page_preview(bytes: &[u8], container: &Container) -> Option<crate::spot::
         if f.size() > MAX_PROFILE {
             continue;
         }
-        let mut data = Vec::new();
+        let mut data = Vec::with_capacity(f.size() as usize);
         if std::io::Read::read_to_end(&mut f.take(MAX_PROFILE), &mut data).is_err() {
             continue;
         }
@@ -42,14 +40,17 @@ pub fn page_preview(bytes: &[u8], container: &Container) -> Option<crate::spot::
     None
 }
 
-pub fn cmyk_profile(
-    bytes: &[u8],
-    container: &Container,
-) -> Option<tracedraw_core::DocumentProfile> {
+pub fn page_preview(bytes: &[u8], container: &Container) -> Option<crate::spot::Preview> {
     if container.kind == ContainerKind::Riff {
         return None;
     }
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    page_preview_in_zip(&mut archive)
+}
+
+pub fn cmyk_profile_in_zip(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+) -> Option<tracedraw_core::DocumentProfile> {
     let mut names: Vec<String> = archive
         .file_names()
         .filter_map(|n| n.ok())
@@ -68,7 +69,7 @@ pub fn cmyk_profile(
         if f.size() > MAX_PROFILE {
             continue;
         }
-        let mut data = Vec::new();
+        let mut data = Vec::with_capacity(f.size() as usize);
         if f.take(MAX_PROFILE).read_to_end(&mut data).is_err() {
             continue;
         }
@@ -88,29 +89,26 @@ pub fn cmyk_profile(
     None
 }
 
+pub fn cmyk_profile(
+    bytes: &[u8],
+    container: &Container,
+) -> Option<tracedraw_core::DocumentProfile> {
+    if container.kind == ContainerKind::Riff {
+        return None;
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    cmyk_profile_in_zip(&mut archive)
+}
+
 /// The largest colour profile read from a file.
 const MAX_PROFILE: u64 = 16 << 20;
 
-/// The fonts a ZIP file embeds: each `embed/embedding<n>` member holds a
-/// header of its own and then an EOT structure (see [`crate::eot`]).
-/// Returns the fonts, without repeats, and a note for each member that
-/// could not be read.
-pub fn embedded_fonts(
-    bytes: &[u8],
-    container: &Container,
+/// The fonts a ZIP file embeds, reusing an already-opened ZIP archive.
+pub fn embedded_fonts_in_zip(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
 ) -> (Vec<tracedraw_core::DocumentFont>, Vec<String>) {
     let mut fonts: Vec<tracedraw_core::DocumentFont> = Vec::new();
     let mut notes = Vec::new();
-    if container.kind == ContainerKind::Riff {
-        return (fonts, notes);
-    }
-    let cursor = std::io::Cursor::new(bytes);
-    let Ok(mut archive) = zip::ZipArchive::new(cursor) else {
-        return (fonts, notes);
-    };
-    // Next to each font, newer files keep pictures of it and a sample
-    // ("embedding0.png", "embedding0-Extended.png",
-    // "embedding0.sample.curve"): not fonts, left alone.
     const NOT_FONTS: [&str; 7] = [".png", ".curve", ".jpg", ".jpeg", ".bmp", ".xml", ".json"];
     let mut names: Vec<String> = archive
         .file_names()
@@ -132,7 +130,7 @@ pub fn embedded_fonts(
             notes.push(format!("embedded member {name} is too large, skipped"));
             continue;
         }
-        let mut member = Vec::new();
+        let mut member = Vec::with_capacity(f.size() as usize);
         if f.take(MAX_EMBEDDED).read_to_end(&mut member).is_err() {
             notes.push(format!("embedded member {name} could not be unpacked"));
             continue;
@@ -156,6 +154,41 @@ pub fn embedded_fonts(
     (fonts, notes)
 }
 
+/// The fonts a ZIP file embeds: each `embed/embedding<n>` member holds a
+/// header of its own and then an EOT structure (see [`crate::eot`]).
+/// Returns the fonts, without repeats, and a note for each member that
+/// could not be read.
+pub fn embedded_fonts(
+    bytes: &[u8],
+    container: &Container,
+) -> (Vec<tracedraw_core::DocumentFont>, Vec<String>) {
+    if container.kind == ContainerKind::Riff {
+        return (Vec::new(), Vec::new());
+    }
+    let cursor = std::io::Cursor::new(bytes);
+    let Ok(mut archive) = zip::ZipArchive::new(cursor) else {
+        return (Vec::new(), Vec::new());
+    };
+    embedded_fonts_in_zip(&mut archive)
+}
+
+/// The document palette of a version 14+ ZIP file, reusing an already-opened ZIP archive.
+pub fn document_palette_in_zip(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+) -> Vec<(String, Color)> {
+    let mut xml = String::new();
+    for name in ["color/docPalette.xml", "color/DocumentPalette.xml"] {
+        if let Ok(f) = archive.by_name(name) {
+            let mut raw = Vec::with_capacity(f.size().min(MAX_PROFILE) as usize);
+            if f.take(MAX_PROFILE).read_to_end(&mut raw).is_ok() {
+                xml = String::from_utf8_lossy(&raw).into_owned();
+                break;
+            }
+        }
+    }
+    parse_palette_xml(&xml)
+}
+
 /// The document palette of an version 14+ ZIP file (`color/docPalette.xml`):
 /// each `<color cs=".." name=".." tints=".."/>` with its name. CMYK, RGB
 /// and grey colours are read; other colour spaces are skipped.
@@ -167,17 +200,7 @@ pub fn document_palette(bytes: &[u8], container: &Container) -> Vec<(String, Col
     let Ok(mut archive) = zip::ZipArchive::new(cursor) else {
         return Vec::new();
     };
-    let mut xml = String::new();
-    for name in ["color/docPalette.xml", "color/DocumentPalette.xml"] {
-        if let Ok(f) = archive.by_name(name) {
-            let mut raw = Vec::new();
-            if f.take(MAX_PROFILE).read_to_end(&mut raw).is_ok() {
-                xml = String::from_utf8_lossy(&raw).into_owned();
-                break;
-            }
-        }
-    }
-    parse_palette_xml(&xml)
+    document_palette_in_zip(&mut archive)
 }
 
 /// The colours of a palette XML document, in order.

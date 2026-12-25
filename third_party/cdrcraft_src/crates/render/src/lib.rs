@@ -5294,6 +5294,64 @@ pub fn render_area_image(doc: &Document, page: PageId, area: Rect, dpi: f64) -> 
     Some(out)
 }
 
+/// Fast direct opaque BGRA8888 rendering of `area` on white background.
+/// Composites premultiplied RGBA over white and swaps R/B in place in a single
+/// pass, eliminating the second full-frame Pixmap allocation and `draw_pixmap` blend.
+pub fn render_area_bgra(
+    doc: &Document,
+    page: PageId,
+    area: Rect,
+    dpi: f64,
+) -> Option<(u32, u32, Vec<u8>)> {
+    doc.page(page).ok()?;
+    let zoom = dpi / 25.4;
+    if !(area.width() > 0.0 && area.height() > 0.0) || !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    let w = (area.width() * zoom).ceil().clamp(1.0, 8192.0) as u32;
+    let h = (area.height() * zoom).ceil().clamp(1.0, 8192.0) as u32;
+    let view = ViewTransform {
+        zoom,
+        origin_x: -area.x0 * zoom,
+        origin_y: h as f64 + area.y0 * zoom,
+        stretch_y: 1.0,
+    };
+    let objects = render_page(
+        doc,
+        page,
+        &RenderOptions {
+            width: w,
+            height: h,
+            view,
+            ..RenderOptions::default()
+        },
+    )?;
+    let mut buf = objects.take();
+    for px in buf.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 255 {
+            let r = px[0];
+            px[0] = px[2];
+            px[2] = r;
+        } else if a == 0 {
+            px[0] = 255;
+            px[1] = 255;
+            px[2] = 255;
+            px[3] = 255;
+        } else {
+            let inv = 255 - a;
+            let r = px[0].saturating_add(inv);
+            let g = px[1].saturating_add(inv);
+            let b = px[2].saturating_add(inv);
+            px[0] = b;
+            px[1] = g;
+            px[2] = r;
+            px[3] = 255;
+        }
+    }
+    Some((w, h, buf))
+}
+
 /// How far around the page, in page sizes, [`whole_page_area`] reaches:
 /// an object left far out on the desktop does not shrink the rest to dots.
 pub const WHOLE_PAGE_REACH: f64 = 3.0;
@@ -5404,6 +5462,9 @@ fn page_image_in(
 /// bit per pixel, or one marked "TraceDraw color mode" = "BlackWhite" in a
 /// `tEXt` chunk before its pixels (#2922).
 fn png_is_black_white(png: &[u8]) -> bool {
+    if let Some((_, _, flags, _)) = tracedraw_core::bitmap_warp::parse_tdrw(png) {
+        return (flags & tracedraw_core::bitmap_warp::TDRW_FLAG_BW_1BIT) != 0;
+    }
     const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     if png.get(..8) != Some(SIGNATURE) || png.get(12..16) != Some(b"IHDR".as_slice()) {
         return false;

@@ -73,6 +73,10 @@ void cdrcraft_free_bytes(void* ptr, size_t len);
 /// Close and free a document returned by cdrcraft_open_cdr.
 void cdrcraft_close_doc(CdrCraftDoc* doc);
 
+/// Pre-warm the system font database on a background thread so the first
+/// text-bearing CDR document does not stall waiting for font enumeration.
+void cdrcraft_warmup_fonts(void);
+
 #ifdef __cplusplus
 }
 #endif

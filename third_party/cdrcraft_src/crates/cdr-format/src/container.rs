@@ -183,14 +183,11 @@ pub fn external_streams(bytes: &[u8], container: &Container) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Read an external data member (`content/data/<name>`) from a ZIP file.
-/// Returns None for a RIFF container or a missing member.
-pub fn external_member(bytes: &[u8], container: &Container, name: &str) -> Option<Vec<u8>> {
-    if container.kind == ContainerKind::Riff {
-        return None;
-    }
-    let cursor = std::io::Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(cursor).ok()?;
+/// Read an external data member (`content/data/<name>`) from an already-opened ZIP archive.
+pub fn external_member_in_zip(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    name: &str,
+) -> Option<Vec<u8>> {
     let candidates = [
         format!("content/data/{name}"),
         format!("content/{name}"),
@@ -198,14 +195,10 @@ pub fn external_member(bytes: &[u8], container: &Container, name: &str) -> Optio
     ];
     for c in candidates {
         if let Ok(f) = archive.by_name(&c) {
-            // The member's own size, as the archive declares it, within
-            // the ceiling: a drawing of large bitmaps declares its
-            // `Bitmaps.dat` honestly (850 MB in a version 27 file of two
-            // pictures on a 1.5 m page, #323), a bomb claims less than it
-            // inflates to and stops there.
             let declared = f.size();
             let limit = member_limit(declared);
-            let mut out = Vec::new();
+            let cap = declared.min(limit) as usize;
+            let mut out = Vec::with_capacity(cap);
             if f.take(limit).read_to_end(&mut out).is_ok() {
                 if cut_short(out.len() as u64, limit, declared) {
                     log::warn!("{c} inflates past {limit} bytes; cut off there");
@@ -215,6 +208,153 @@ pub fn external_member(bytes: &[u8], container: &Container, name: &str) -> Optio
         }
     }
     None
+}
+
+/// Detect the container and open its ZIP archive (if ZIP) once so callers
+/// avoid re-parsing the central directory for every member.
+pub fn detect_with_zip(
+    bytes: &[u8],
+) -> Result<(Container, Option<zip::ZipArchive<std::io::Cursor<&[u8]>>>)> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" {
+        let form: [u8; 4] = bytes[8..12].try_into().map_err(|_| Error::NotCdr)?;
+        let version = Version::from_form_type(&form).ok_or(Error::NotCdr)?;
+        return Ok((
+            Container {
+                kind: ContainerKind::Riff,
+                version,
+            },
+            None,
+        ));
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"PK\x03\x04" {
+        let cursor = std::io::Cursor::new(bytes);
+        let mut archive = zip::ZipArchive::new(cursor)?;
+        let member = RIFF_MEMBERS
+            .iter()
+            .find(|m| archive.by_name(m).is_ok())
+            .map(|m| m.to_string())
+            .or_else(|| {
+                archive
+                    .file_names()
+                    .filter_map(|n| n.ok())
+                    .find(|n| n.to_ascii_lowercase().ends_with("riffdata.cdr"))
+                    .map(String::from)
+            })
+            .ok_or_else(|| {
+                Error::UnsupportedContainer("ZIP without a riffData.cdr member".into())
+            })?;
+        let mut head = [0u8; 12];
+        {
+            let mut f = archive.by_name(&member)?;
+            f.read_exact(&mut head).map_err(|_| Error::Truncated(0))?;
+        }
+        if &head[0..4] != b"RIFF" {
+            return Err(Error::UnsupportedContainer(format!(
+                "{member} is not a RIFF stream"
+            )));
+        }
+        let form: [u8; 4] = head[8..12].try_into().map_err(|_| Error::NotCdr)?;
+        let version = Version::from_form_type(&form).ok_or(Error::NotCdr)?;
+        let mut data_files = Vec::new();
+        if let Ok(mut list) = archive.by_name(DATA_FILE_LIST) {
+            let mut text = String::new();
+            if list.read_to_string(&mut text).is_ok() {
+                data_files = text
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+            }
+        }
+        return Ok((
+            Container {
+                kind: ContainerKind::Zip {
+                    riff_member: member,
+                    data_files,
+                },
+                version,
+            },
+            Some(archive),
+        ));
+    }
+    Err(Error::NotCdr)
+}
+
+/// Read the RIFF stream reusing an already-opened ZIP archive.
+pub fn riff_stream_in_zip(
+    bytes: &[u8],
+    container: &Container,
+    archive: &mut Option<zip::ZipArchive<std::io::Cursor<&[u8]>>>,
+) -> Result<Vec<u8>> {
+    match &container.kind {
+        ContainerKind::Riff => Ok(bytes.to_vec()),
+        ContainerKind::Zip { riff_member, .. } => {
+            if let Some(ar) = archive.as_mut() {
+                let f = ar.by_name(riff_member)?;
+                let declared = f.size();
+                let limit = member_limit(declared);
+                let mut out = Vec::with_capacity(declared.min(limit) as usize);
+                f.take(limit).read_to_end(&mut out)?;
+                if cut_short(out.len() as u64, limit, declared) {
+                    log::warn!("{riff_member} inflates past {limit} bytes; cut off there");
+                }
+                Ok(out)
+            } else {
+                riff_stream(bytes, container)
+            }
+        }
+    }
+}
+
+/// Read all external data streams reusing an already-opened ZIP archive.
+pub fn external_streams_in_zip(
+    bytes: &[u8],
+    container: &Container,
+    archive: &mut Option<zip::ZipArchive<std::io::Cursor<&[u8]>>>,
+) -> Vec<Vec<u8>> {
+    let ContainerKind::Zip { data_files, .. } = &container.kind else {
+        return Vec::new();
+    };
+    if let Some(ar) = archive.as_mut() {
+        data_files
+            .iter()
+            .map(|name| {
+                external_member_in_zip(ar, name).unwrap_or_else(|| {
+                    log::warn!("data stream {name} listed but missing from the archive");
+                    Vec::new()
+                })
+            })
+            .collect()
+    } else {
+        external_streams(bytes, container)
+    }
+}
+
+/// Read an own member reusing an already-opened ZIP archive.
+pub fn own_member_in_zip(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    name: &str,
+    limit: u64,
+) -> Option<Vec<u8>> {
+    let f = archive.by_name(name).ok()?;
+    if f.size() > limit {
+        log::warn!("{name} declares {} bytes; left out", f.size());
+        return None;
+    }
+    let mut out = Vec::with_capacity(f.size() as usize);
+    f.take(limit + 1).read_to_end(&mut out).ok()?;
+    (out.len() as u64 <= limit).then_some(out)
+}
+
+/// Read an external data member (`content/data/<name>`) from a ZIP file.
+/// Returns None for a RIFF container or a missing member.
+pub fn external_member(bytes: &[u8], container: &Container, name: &str) -> Option<Vec<u8>> {
+    if container.kind == ContainerKind::Riff {
+        return None;
+    }
+    let cursor = std::io::Cursor::new(bytes);
+    let mut archive = zip::ZipArchive::new(cursor).ok()?;
+    external_member_in_zip(&mut archive, name)
 }
 
 /// A member of the ZIP package by its exact name, read up to `limit`

@@ -16,6 +16,41 @@ fn ensure_text_installed() {
 pub struct CdrCraftDoc {
     doc: Document,
     version: u16,
+    page_areas: std::sync::Mutex<Vec<Option<Option<tracedraw_core::geometry::Rect>>>>,
+}
+
+impl CdrCraftDoc {
+    fn new(doc: Document, version: u16) -> Self {
+        let pages = doc.pages.len();
+        Self {
+            doc,
+            version,
+            page_areas: std::sync::Mutex::new(vec![None; pages]),
+        }
+    }
+
+    fn cached_page_area(&self, page_index: usize) -> Option<tracedraw_core::geometry::Rect> {
+        if let Ok(guard) = self.page_areas.lock() {
+            if let Some(Some(cached)) = guard.get(page_index) {
+                return *cached;
+            }
+        }
+        let area = page_content_area(&self.doc, page_index);
+        if let Ok(mut guard) = self.page_areas.lock() {
+            if let Some(slot) = guard.get_mut(page_index) {
+                *slot = Some(area);
+            }
+        }
+        area
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cdrcraft_warmup_fonts() {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        ensure_text_installed();
+        let _ = tracedraw_text::fonts();
+    }));
 }
 
 fn alloc_boxed_bytes(mut bytes: Vec<u8>) -> (*mut u8, usize) {
@@ -43,7 +78,7 @@ pub unsafe extern "C" fn cdrcraft_open_cdr(
     let res = catch_unwind(AssertUnwindSafe(|| {
         ensure_text_installed();
         let bytes = slice::from_raw_parts(data, len);
-        match tracedraw_cdr::open_bytes(bytes, "QuickView") {
+        match tracedraw_cdr::open_bytes_fast(bytes, "QuickView") {
             Ok((doc, report)) => {
                 if doc.pages.is_empty() {
                     return -2;
@@ -52,7 +87,7 @@ pub unsafe extern "C" fn cdrcraft_open_cdr(
                     tracedraw_text::fonts().add_document_fonts(&doc.fonts);
                 }
                 let ver = report.version.map_or(0, |v| v.0);
-                let boxed = Box::new(CdrCraftDoc { doc, version: ver });
+                let boxed = Box::new(CdrCraftDoc::new(doc, ver));
                 *out_doc = Box::into_raw(boxed);
                 0
             }
@@ -108,7 +143,7 @@ pub unsafe extern "C" fn cdrcraft_open_eps(
         if !doc.fonts.is_empty() {
             tracedraw_text::fonts().add_document_fonts(&doc.fonts);
         }
-        let boxed = Box::new(CdrCraftDoc { doc, version: 0 });
+        let boxed = Box::new(CdrCraftDoc::new(doc, 0));
         *out_doc = Box::into_raw(boxed);
         0
     }));
@@ -132,6 +167,48 @@ pub unsafe extern "C" fn cdrcraft_get_cdr_version(doc: *const CdrCraftDoc) -> i3
     catch_unwind(AssertUnwindSafe(|| i32::from((&*doc).version))).unwrap_or(0)
 }
 
+fn ensure_png_shape(shape: &mut tracedraw_core::Shape) {
+    match &mut shape.kind {
+        tracedraw_core::ShapeKind::Bitmap { png, .. } => {
+            if let Some((w, h, rgba)) = tracedraw_core::bitmap_warp::decode_rgba(png) {
+                if png.starts_with(tracedraw_core::bitmap_warp::TDRW_MAGIC) {
+                    if let Some(encoded) = tracedraw_core::bitmap_warp::encode_rgba(w, h, &rgba) {
+                        *png = encoded.into();
+                    }
+                }
+            }
+        }
+        tracedraw_core::ShapeKind::Group { children } => {
+            for c in children.iter_mut() {
+                ensure_png_shape(c);
+            }
+        }
+        tracedraw_core::ShapeKind::ClipFrame { frame, contents } => {
+            ensure_png_shape(frame);
+            for c in contents.iter_mut() {
+                ensure_png_shape(c);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn page_has_tdrw(page: &tracedraw_core::Page) -> bool {
+    fn shape_has(s: &tracedraw_core::Shape) -> bool {
+        match &s.kind {
+            tracedraw_core::ShapeKind::Bitmap { png, .. } => {
+                png.starts_with(tracedraw_core::bitmap_warp::TDRW_MAGIC)
+            }
+            tracedraw_core::ShapeKind::Group { children } => children.iter().any(shape_has),
+            tracedraw_core::ShapeKind::ClipFrame { frame, contents } => {
+                shape_has(frame) || contents.iter().any(shape_has)
+            }
+            _ => false,
+        }
+    }
+    page.layers.iter().any(|l| l.shapes.iter().any(shape_has))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn cdrcraft_export_page_svg(
     doc: *const CdrCraftDoc,
@@ -150,7 +227,17 @@ pub unsafe extern "C" fn cdrcraft_export_page_svg(
         if page_index >= d.pages.len() {
             return -2;
         }
-        let mut svg = tracedraw_io::svg::page_to_svg(d, page_index);
+        let mut svg = if page_has_tdrw(&d.pages[page_index]) {
+            let mut cloned = d.clone();
+            for layer in &mut cloned.pages[page_index].layers {
+                for s in &mut layer.shapes {
+                    ensure_png_shape(s);
+                }
+            }
+            tracedraw_io::svg::page_to_svg(&cloned, page_index)
+        } else {
+            tracedraw_io::svg::page_to_svg(d, page_index)
+        };
         if svg.is_empty() {
             return -3;
         }
@@ -315,11 +402,12 @@ pub unsafe extern "C" fn cdrcraft_render_page_bgra(
     *out_h = 0;
 
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let d = &(&*doc).doc;
+        let holder = &*doc;
+        let d = &holder.doc;
         let Some(page) = d.pages.get(page_index) else {
             return -2;
         };
-        let Some(area) = page_content_area(d, page_index) else {
+        let Some(area) = holder.cached_page_area(page_index) else {
             return -3;
         };
         let longest = area.width().max(area.height());
@@ -327,16 +415,9 @@ pub unsafe extern "C" fn cdrcraft_render_page_bgra(
             return -3;
         }
         let dpi = f64::from(max_long_px) * 25.4 / longest;
-        let Some(pixmap) = tracedraw_render::render_area_image(d, page.id, area, dpi) else {
+        let Some((w, h, buf)) = tracedraw_render::render_area_bgra(d, page.id, area, dpi) else {
             return -4;
         };
-
-        let w = pixmap.width();
-        let h = pixmap.height();
-        let mut buf = pixmap.take();
-        for px in buf.chunks_exact_mut(4) {
-            px.swap(0, 2);
-        }
         let (ptr, _) = alloc_boxed_bytes(buf);
         *out_bgra = ptr;
         *out_w = w;
@@ -375,11 +456,12 @@ pub unsafe extern "C" fn cdrcraft_render_region_bgra(
     *out_h = 0;
 
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let d = &(&*doc).doc;
+        let holder = &*doc;
+        let d = &holder.doc;
         let Some(page) = d.pages.get(page_index) else {
             return -2;
         };
-        let Some(area) = page_content_area(d, page_index) else {
+        let Some(area) = holder.cached_page_area(page_index) else {
             return -3;
         };
         if u1 <= u0 || v1 <= v0 || !u0.is_finite() || !v0.is_finite() || !u1.is_finite() || !v1.is_finite() {
@@ -387,7 +469,7 @@ pub unsafe extern "C" fn cdrcraft_render_region_bgra(
         }
 
         // Do NOT clamp [u0, v0, u1, v1] to [0, 1]: CdrViewportGeometry adds
-        // margin outside the content bounds, and render_area_image naturally
+        // margin outside the content bounds, and render_area_bgra naturally
         // fills out-of-bounds areas with white so viewX/Y/W/H match 1:1.
         // Screen/SVG Y goes top->bottom (v0..v1); TraceDraw page Y goes bottom->top.
         let sub_x0 = area.x0 + area.width() * u0;
@@ -401,7 +483,7 @@ pub unsafe extern "C" fn cdrcraft_render_region_bgra(
         let dpi_x = f64::from(target_w) * 25.4 / sub.width();
         let dpi_y = f64::from(target_h) * 25.4 / sub.height();
         let mut dpi = 0.5 * (dpi_x + dpi_y);
-        // Keep within render_area_image's 8192px cap uniformly so aspect ratio never skews.
+        // Keep within render_area_bgra's 8192px cap uniformly so aspect ratio never skews.
         let max_zoom = (8192.0 / sub.width()).min(8192.0 / sub.height());
         if dpi / 25.4 > max_zoom {
             dpi = max_zoom * 25.4;
@@ -409,15 +491,9 @@ pub unsafe extern "C" fn cdrcraft_render_region_bgra(
         if !(dpi.is_finite() && dpi > 0.0) {
             return -3;
         }
-        let Some(pixmap) = tracedraw_render::render_area_image(d, page.id, sub, dpi) else {
+        let Some((w, h, buf)) = tracedraw_render::render_area_bgra(d, page.id, sub, dpi) else {
             return -4;
         };
-        let w = pixmap.width();
-        let h = pixmap.height();
-        let mut buf = pixmap.take();
-        for px in buf.chunks_exact_mut(4) {
-            px.swap(0, 2);
-        }
         let (ptr, _) = alloc_boxed_bytes(buf);
         *out_bgra = ptr;
         *out_w = w;

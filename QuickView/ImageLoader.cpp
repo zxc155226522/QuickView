@@ -5325,6 +5325,24 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
     pData->pixels.clear();
   }
 
+  // [Opt] CDR/CMX fast path: seek directly to ZIP central directory / RIFF DISP
+  // chunk BEFORE mapping the entire file, so 100MB+ or SMB CDR files only read
+  // ~40KB to produce a crisp Explorer/gallery thumbnail in < 2ms.
+  if (headerInfo.format == L"CDR" || headerInfo.format == L"CMX" ||
+      pathLower.ends_with(L".cdr") || pathLower.ends_with(L".cmx")) {
+    PreviewExtractor::ExtractedData exData;
+    if (PreviewExtractor::ExtractFromCDRFile(filePath, exData) &&
+        exData.IsValid() &&
+        SUCCEEDED(LoadThumbImageFromMemoryWIC(exData.pData, exData.size,
+                                              targetSize, pData)) &&
+        pData->isValid) {
+      pData->loaderName = L"CDR Embed";
+      pData->isBlurry = false;
+      PopulateThumbOriginalInfo(headerInfo, fallbackFileSize, pData);
+      return finishSuccess();
+    }
+  }
+
   if (!mappedData) {
     mapping = std::make_unique<QuickView::MappedFile>(filePath);
     if (mapping->IsValid()) {
@@ -13621,13 +13639,16 @@ bool CImageLoader::EmitCdrEmbeddedPreviewFrame(
 }
 
 // [CDRcraft] Shared native BGRA8888 renderer for an opened CdrCraftDoc (CDR/EPS/legacy AI).
+// Uses zero-copy MemoryDeleter directly backed by cdrcraft_free_bytes (fixing both
+// the redundant 16MB memcpy and the missing memoryDeleter leak).
 static bool TryLoadCdrCraftDoc(
     CdrCraftDoc *doc, bool populateCache,
     const wchar_t *fmtName, const wchar_t *fmtDetails,
     const wchar_t *loaderName,
     QuickView::RawImageFrame *outFrame, std::wstring *pLoaderName,
     CImageLoader::ImageMetadata *pMetadata,
-    CImageLoader::CancelPredicate checkCancel, HRESULT *outHr) {
+    CImageLoader::CancelPredicate checkCancel, HRESULT *outHr,
+    uint32_t maxLongPx = 2048, bool keepNativeDoc = true) {
   *outHr = E_FAIL;
   if (!doc)
     return false;
@@ -13637,62 +13658,64 @@ static bool TryLoadCdrCraftDoc(
     cdrcraft_close_doc(doc);
     return false;
   }
-  if (checkCancel) {
+  if (checkCancel && checkCancel()) {
     cdrcraft_close_doc(doc);
     *outHr = E_ABORT;
     return true;
   }
 
-  constexpr uint32_t kNativeLongPx = 2048;
+  const uint32_t clampedLongPx =
+      (maxLongPx > 0) ? (std::clamp)(maxLongPx, 64u, 2048u) : 2048u;
 
   uint8_t *bgraPtr = nullptr;
   uint32_t w = 0, h = 0;
-  if (cdrcraft_render_page_bgra(doc, 0, kNativeLongPx, &bgraPtr, &w, &h) != 0 ||
+  if (cdrcraft_render_page_bgra(doc, 0, clampedLongPx, &bgraPtr, &w, &h) != 0 ||
       !bgraPtr || w == 0 || h == 0) {
     cdrcraft_close_doc(doc);
     return false;
   }
 
   const size_t byteSize = static_cast<size_t>(w) * h * 4;
-  uint8_t *heap = new (std::nothrow) uint8_t[byteSize];
-  if (!heap) {
-    cdrcraft_free_bytes(bgraPtr, byteSize);
-    cdrcraft_close_doc(doc);
-    return false;
-  }
-  memcpy(heap, bgraPtr, byteSize);
-  cdrcraft_free_bytes(bgraPtr, byteSize);
 
   std::shared_ptr<QuickView::CdrCraftDocHolder> docHolder;
-  if (populateCache) {
+  if (populateCache || keepNativeDoc) {
     docHolder = std::make_shared<QuickView::CdrCraftDocHolder>(doc);
     doc = nullptr;
-    ClearCdrPageCache();
-    if (pageCount > 1) {
-      std::lock_guard<std::mutex> cacheLock(g_cdrPageCacheMutex);
-      auto &cache = GetCdrPageCache();
-      cache.resize(pageCount);
-      for (size_t i = 0; i < pageCount; ++i) {
-        cache[i].isNativeRaster = true;
-        cache[i].nativeDoc = docHolder;
+    if (populateCache) {
+      ClearCdrPageCache();
+      if (pageCount > 1) {
+        std::lock_guard<std::mutex> cacheLock(g_cdrPageCacheMutex);
+        auto &cache = GetCdrPageCache();
+        cache.resize(pageCount);
+        for (size_t i = 0; i < pageCount; ++i) {
+          cache[i].isNativeRaster = true;
+          cache[i].nativeDoc = docHolder;
+        }
+        cache[0].nativeBgra.assign(bgraPtr, bgraPtr + byteSize);
+        cache[0].nativeWidth = w;
+        cache[0].nativeHeight = h;
       }
-      cache[0].nativeBgra.assign(heap, heap + byteSize);
-      cache[0].nativeWidth = w;
-      cache[0].nativeHeight = h;
+      std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
+      g_cdrNativeDoc = docHolder;
     }
-    std::lock_guard<std::mutex> lock(g_cdrNativeDocMutex);
-    g_cdrNativeDoc = docHolder;
   }
   if (doc) {
     cdrcraft_close_doc(doc);
   }
 
-  outFrame->pixels = heap;
+  outFrame->pixels = bgraPtr;
   outFrame->width = static_cast<int>(w);
   outFrame->height = static_cast<int>(h);
   outFrame->stride = static_cast<int>(w * 4);
   outFrame->format = QuickView::PixelFormat::BGRA8888;
-  if (populateCache) {
+  outFrame->memoryDeleter = {
+      [](uint8_t *p, void *ctx) {
+        if (p)
+          cdrcraft_free_bytes(p, reinterpret_cast<size_t>(ctx));
+      },
+      reinterpret_cast<void *>(byteSize),
+      nullptr};
+  if (docHolder) {
     outFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>();
     outFrame->svg->nativeCdrPageIndex = 0;
     outFrame->svg->nativeCdrDoc = std::move(docHolder);
@@ -13732,18 +13755,28 @@ static bool TryLoadCdrWithCdrCraft(
     const std::vector<uint8_t> &fileData, bool populateCache,
     QuickView::RawImageFrame *outFrame, std::wstring *pLoaderName,
     CImageLoader::ImageMetadata *pMetadata,
-    CImageLoader::CancelPredicate checkCancel, HRESULT *outHr) {
+    CImageLoader::CancelPredicate checkCancel, HRESULT *outHr,
+    uint32_t maxLongPx = 2048, bool keepNativeDoc = true) {
   *outHr = E_FAIL;
   CdrCraftDoc *doc = nullptr;
+  QvCdrTimer tOpen;
   if (cdrcraft_open_cdr(fileData.data(), fileData.size(), &doc) != 0 || !doc)
     return false;
+  const double openMs = tOpen.ms();
   const int cdrVer = cdrcraft_get_cdr_version(doc);
   const std::wstring details =
       cdrVer > 0 ? (L"CDR v" + std::to_wstring(cdrVer) + L" (Native)")
                  : L"CDR (Native)";
-  return TryLoadCdrCraftDoc(doc, populateCache, L"CDR", details.c_str(),
-                            L"CDRcraft Native (tiny-skia)", outFrame,
-                            pLoaderName, pMetadata, checkCancel, outHr);
+  QvCdrTimer tRender;
+  bool ok = TryLoadCdrCraftDoc(doc, populateCache, L"CDR", details.c_str(),
+                               L"CDRcraft Native (tiny-skia)", outFrame,
+                               pLoaderName, pMetadata, checkCancel, outHr,
+                               maxLongPx, keepNativeDoc);
+  QV_CDR_TIME("cdrcraft open=%.1fms render=%.1fms longPx=%u out=%dx%d\n",
+              openMs, tRender.ms(), maxLongPx,
+              outFrame ? outFrame->width : 0,
+              outFrame ? outFrame->height : 0);
+  return ok;
 }
 
 // [CDRcraft] Native EPS / legacy PostScript .ai loader.
@@ -13771,12 +13804,16 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
                                QuickView::RawImageFrame *outFrame,
                                std::wstring *pLoaderName,
                                CImageLoader::ImageMetadata *pMetadata,
-                               CancelPredicate checkCancel) {
+                               CancelPredicate checkCancel,
+                               int targetWidth, int targetHeight) {
+  // Check cancel before disk I/O
+  if (checkCancel && checkCancel())
+    return E_ABORT;
+
   // [Fix] RVNGFileStream uses fopen() which does NOT support UTF-8 paths on
   // Windows (fopen uses ANSI/GBK). When the CDR file path contains Chinese
   // characters, fopen fails silently → isSupported/parse all return false.
-  // Solution: read file via CreateFileW (wide-char native) into memory, then
-  // use RVNGStringStream (memory-backed) to feed libcdr.
+  // Solution: read file via CreateFileW (wide-char native) into memory.
   std::vector<uint8_t> fileData;
   if (!ReadFileToVector(filePath, fileData) || fileData.empty()) {
     if (pMetadata)
@@ -13784,25 +13821,35 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
     return E_FAIL;
   }
 
-  librevenge::RVNGStringStream input(fileData.data(),
-                                     (unsigned)fileData.size());
-
   // Check cancel before heavy parsing
-  if (checkCancel)
+  if (checkCancel && checkCancel())
     return E_ABORT;
 
   // [CDRcraft] Prefer TraceDraw/CDRcraft for .cdr files (supports v1-v27).
-  // Skip CMX files so they continue using libcdr's mature CMXDocument path.
+  // Skip CMX files (by extension or RIFF....CMX1 magic) without invoking libcdr.
   const bool isCmxExt =
       filePath &&
       (_wcsicmp(PathFindExtensionW(filePath), L".cmx") == 0);
-  if (!isCmxExt && !libcdr::CMXDocument::isSupported(&input)) {
+  const bool isCmxMagic =
+      fileData.size() >= 12 &&
+      memcmp(fileData.data(), "RIFF", 4) == 0 &&
+      memcmp(fileData.data() + 8, "CMX1", 4) == 0;
+  const bool isThumbnailTarget = (targetWidth > 0 || targetHeight > 0);
+  const uint32_t craftLongPx =
+      isThumbnailTarget
+          ? static_cast<uint32_t>((std::max)(targetWidth, targetHeight))
+          : 2048u;
+  if (!isCmxExt && !isCmxMagic) {
     HRESULT craftHr = E_FAIL;
     if (TryLoadCdrWithCdrCraft(fileData, m_bPopulateCdrCache, outFrame,
-                               pLoaderName, pMetadata, checkCancel, &craftHr)) {
+                               pLoaderName, pMetadata, checkCancel, &craftHr,
+                               craftLongPx, !isThumbnailTarget)) {
       return craftHr;
     }
   }
+
+  librevenge::RVNGStringStream input(fileData.data(),
+                                     (unsigned)fileData.size());
 
   // Check format support (fallback to libcdr)
   bool isCdr = libcdr::CDRDocument::isSupported(&input);
@@ -13824,7 +13871,7 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
   }
 
   // Check cancel before parse (can be slow for large CDR files)
-  if (checkCancel)
+  if (checkCancel && checkCancel())
     return E_ABORT;
 
   // Generate SVG via librevenge's built-in RVNGSVGDrawingGenerator
@@ -14116,12 +14163,8 @@ HRESULT CImageLoader::LoadCdrEmbeddedPreviewFrame(LPCWSTR filePath,
                                                   QuickView::RawImageFrame *outFrame) {
   if (!outFrame) return E_INVALIDARG;
 
-  std::vector<uint8_t> data;
-  if (!ReadFileToVector(filePath, data) || data.empty())
-    return E_FAIL;
-
   PreviewExtractor::ExtractedData exData;
-  if (!PreviewExtractor::ExtractFromCDR(data.data(), data.size(), exData) ||
+  if (!PreviewExtractor::ExtractFromCDRFile(filePath, exData) ||
       !exData.IsValid())
     return E_FAIL;
 
@@ -17603,7 +17646,8 @@ HRESULT CImageLoader::LoadToFrame(
     auto ext = QuickView::ExtensionOf(filePath);
     if (QuickView::ExtEqualsIgnoreCase(ext, L".cdr") ||
         QuickView::ExtEqualsIgnoreCase(ext, L".cmx")) {
-      return LoadCDR(filePath, outFrame, pLoaderName, pMetadata, checkCancel);
+      return LoadCDR(filePath, outFrame, pLoaderName, pMetadata, checkCancel,
+                     targetWidth, targetHeight);
     }
 
     // ========================================================================

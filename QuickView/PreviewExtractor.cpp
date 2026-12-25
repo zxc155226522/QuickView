@@ -580,6 +580,253 @@ bool PreviewExtractor::ExtractFromCDR(const uint8_t* data, size_t size, Extracte
     return true;
 }
 
+namespace {
+
+bool ReadExactAt(HANDLE hFile, uint64_t offset, void* dst, size_t len) {
+    LARGE_INTEGER li;
+    li.QuadPart = static_cast<LONGLONG>(offset);
+    if (!SetFilePointerEx(hFile, li, nullptr, FILE_BEGIN))
+        return false;
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    size_t remain = len;
+    while (remain > 0) {
+        DWORD chunk = remain > 0x40000000u ? 0x40000000u : static_cast<DWORD>(remain);
+        DWORD got = 0;
+        if (!ReadFile(hFile, p, chunk, &got, nullptr) || got == 0)
+            return false;
+        p += got;
+        remain -= got;
+    }
+    return true;
+}
+
+struct RiffChunkRange {
+    uint64_t start;
+    uint32_t size;
+    bool isDisp;
+};
+
+void WalkRiffFileCollect(HANDLE hFile, uint64_t fileSize, uint64_t off, uint64_t end,
+                         int depth, int& budget, std::vector<RiffChunkRange>& out) {
+    if (depth > 8 || budget <= 0) return;
+    while (off + 8 <= end && off + 8 <= fileSize && budget > 0) {
+        --budget;
+        uint8_t hdr[8];
+        if (!ReadExactAt(hFile, off, hdr, 8)) break;
+        uint32_t csize = U32LE(hdr + 4);
+        uint64_t dstart = off + 8;
+        uint64_t dend = dstart + csize;
+        if (dend > fileSize) dend = fileSize;
+        bool isContainer = (std::memcmp(hdr, "RIFF", 4) == 0 ||
+                            std::memcmp(hdr, "LIST", 4) == 0 ||
+                            std::memcmp(hdr, "FORM", 4) == 0 ||
+                            std::memcmp(hdr, "CAT ", 4) == 0);
+        if (!isContainer) {
+            bool isDisp = (std::memcmp(hdr, "DISP", 4) == 0);
+            bool hit = isDisp ||
+                       std::memcmp(hdr, "PRE8", 4) == 0 ||
+                       std::memcmp(hdr, "PRE9", 4) == 0 ||
+                       std::memcmp(hdr, "PRE ", 4) == 0 ||
+                       std::memcmp(hdr, "PRV8", 4) == 0 ||
+                       std::memcmp(hdr, "PRV9", 4) == 0 ||
+                       std::memcmp(hdr, "PRV ", 4) == 0 ||
+                       std::memcmp(hdr, "THMB", 4) == 0 ||
+                       std::memcmp(hdr, "PTI_", 4) == 0;
+            if (hit && csize >= 40 && csize <= 16u * 1024u * 1024u && dend > dstart) {
+                out.push_back({dstart, static_cast<uint32_t>(dend - dstart), isDisp});
+            }
+        } else if (csize >= 4) {
+            // Skip compressed RIFF lists ("cmpr") which never hold top-level DISP
+            uint8_t listType[4];
+            if (ReadExactAt(hFile, dstart, listType, 4) &&
+                std::memcmp(listType, "cmpr", 4) != 0) {
+                WalkRiffFileCollect(hFile, fileSize, dstart + 4,
+                                    (std::min)(dstart + csize, end),
+                                    depth + 1, budget, out);
+            }
+        }
+        if (csize == 0) break;
+        uint64_t step = static_cast<uint64_t>(csize) + (csize & 1u);
+        if (dstart + step <= off) break;
+        off = dstart + step;
+    }
+}
+
+} // namespace
+
+bool PreviewExtractor::ExtractFromCDRFile(const wchar_t* filePath, ExtractedData& out) {
+    if (!filePath || !filePath[0]) return false;
+
+    HANDLE hFile = CreateFileW(
+        filePath, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    struct HandleGuard {
+        HANDLE h;
+        ~HandleGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    } guard{hFile};
+
+    LARGE_INTEGER liSize = {};
+    if (!GetFileSizeEx(hFile, &liSize) || liSize.QuadPart < 16) return false;
+    const uint64_t fileSize = static_cast<uint64_t>(liSize.QuadPart);
+
+    uint8_t head[12] = {};
+    if (!ReadExactAt(hFile, 0, head, 12)) return false;
+
+    // ---- RIFF (older CorelDRAW) ----
+    if (std::memcmp(head, "RIFF", 4) == 0) {
+        uint32_t formSize = U32LE(head + 4);
+        uint64_t formEnd = 12ull + formSize;
+        if (formEnd > fileSize) formEnd = fileSize;
+        std::vector<RiffChunkRange> ranges;
+        int budget = 2048;
+        WalkRiffFileCollect(hFile, fileSize, 12, formEnd, 0, budget, ranges);
+        // Prefer DISP chunks first, then other preview chunk tags.
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool wantDisp = (pass == 0);
+            for (const auto& r : ranges) {
+                if (r.isDisp != wantDisp) continue;
+                std::vector<uint8_t> chunkBuf(r.size);
+                if (!ReadExactAt(hFile, r.start, chunkBuf.data(), r.size)) continue;
+                size_t dibOff = 0, pixOff = 0, dibSize = 0;
+                if (FindDibInRange(chunkBuf.data(), 0, chunkBuf.size(), dibOff, pixOff, dibSize)) {
+                    out.buffer.resize(14 + dibSize);
+                    out.buffer[0] = 'B'; out.buffer[1] = 'M';
+                    uint32_t bfSize = static_cast<uint32_t>(14 + dibSize);
+                    uint32_t bfOffBits = static_cast<uint32_t>(14 + pixOff);
+                    uint32_t zero = 0;
+                    std::memcpy(&out.buffer[2], &bfSize, 4);
+                    std::memcpy(&out.buffer[6], &zero, 4);
+                    std::memcpy(&out.buffer[10], &bfOffBits, 4);
+                    std::memcpy(out.buffer.data() + 14, chunkBuf.data() + dibOff, dibSize);
+                    out.pData = out.buffer.data();
+                    out.size = out.buffer.size();
+                    out.isCopy = true;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // ---- ZIP (CorelDRAW X4+) ----
+    if (std::memcmp(head, "PK\x03\x04", 4) != 0)
+        return false;
+
+    const size_t tailLen = fileSize > 66000 ? 66000 : static_cast<size_t>(fileSize);
+    const uint64_t tailOff = fileSize - tailLen;
+    std::vector<uint8_t> tail(tailLen);
+    if (!ReadExactAt(hFile, tailOff, tail.data(), tailLen)) return false;
+
+    uint32_t cdOff = 0, cdSize = 0;
+    uint16_t cdCount = 0;
+    bool foundEocd = false;
+    for (int64_t p = static_cast<int64_t>(tailLen) - 22; p >= 0; --p) {
+        if (U32LE(tail.data() + p) == 0x06054b50) {
+            uint16_t cnt = U16LE(tail.data() + p + 10);
+            uint32_t sz = U32LE(tail.data() + p + 12);
+            uint32_t off = U32LE(tail.data() + p + 16);
+            if (static_cast<uint64_t>(off) + sz <= fileSize && sz >= 46 && sz <= 8u * 1024u * 1024u) {
+                cdCount = cnt;
+                cdSize = sz;
+                cdOff = off;
+                foundEocd = true;
+                break;
+            }
+        }
+    }
+    if (!foundEocd) return false;
+
+    std::vector<uint8_t> cd(cdSize);
+    if (!ReadExactAt(hFile, cdOff, cd.data(), cdSize)) return false;
+    if (U32LE(cd.data()) != 0x02014b50) return false;
+
+    struct Cand { uint32_t localOff; uint32_t compSize; uint32_t uncompSize; uint16_t method; int score; };
+    Cand best{}; best.score = -1;
+    Cand thumbCand{}; thumbCand.score = -1;
+
+    size_t j = 0;
+    for (uint32_t n = 0; n < cdCount && j + 46 <= cd.size(); ++n) {
+        if (U32LE(cd.data() + j) != 0x02014b50) break;
+        uint16_t method = U16LE(cd.data() + j + 10);
+        uint32_t compSize = U32LE(cd.data() + j + 20);
+        uint32_t uncompSize = U32LE(cd.data() + j + 24);
+        uint16_t nameLen = U16LE(cd.data() + j + 28);
+        uint16_t extraLen = U16LE(cd.data() + j + 30);
+        uint16_t commLen = U16LE(cd.data() + j + 32);
+        uint32_t localOff = U32LE(cd.data() + j + 42);
+
+        if (j + 46 + nameLen > cd.size()) break;
+        std::string nl;
+        nl.reserve(nameLen);
+        for (uint16_t k = 0; k < nameLen; ++k)
+            nl += static_cast<char>(::tolower(static_cast<unsigned char>(cd[j + 46 + k])));
+
+        bool isMatch = false, isPng = false;
+        if (nl.find("thumb") != std::string::npos ||
+            nl.find("preview") != std::string::npos ||
+            nl.find("page") != std::string::npos) {
+            if (nl.size() >= 4 && nl.compare(nl.size() - 4, 4, ".png") == 0) {
+                isMatch = true; isPng = true;
+            } else if ((nl.size() >= 4 &&
+                        (nl.compare(nl.size() - 4, 4, ".bmp") == 0 ||
+                         nl.compare(nl.size() - 4, 4, ".jpg") == 0)) ||
+                       (nl.size() >= 5 && nl.compare(nl.size() - 5, 5, ".jpeg") == 0)) {
+                isMatch = true;
+            }
+        }
+        if (isMatch && compSize <= 32u * 1024u * 1024u) {
+            int score = 0;
+            if (isPng) score += 2;
+            if (nl.find("thumb") != std::string::npos) score += 4;
+            else if (nl.find("page") != std::string::npos) score += 1;
+            if (nl.find("thumb") != std::string::npos &&
+                (thumbCand.score < 0 || uncompSize < thumbCand.uncompSize)) {
+                thumbCand = {localOff, compSize, uncompSize, method, score};
+            }
+            if (score > best.score ||
+                (score == best.score && uncompSize < best.uncompSize)) {
+                best = {localOff, compSize, uncompSize, method, score};
+            }
+        }
+        j += 46 + nameLen + extraLen + commLen;
+    }
+
+    const Cand* pick = (thumbCand.score >= 0) ? &thumbCand
+                      : ((best.score >= 0) ? &best : nullptr);
+    if (!pick) return false;
+    if (static_cast<uint64_t>(pick->localOff) + 30 > fileSize) return false;
+
+    uint8_t lhdr[30] = {};
+    if (!ReadExactAt(hFile, pick->localOff, lhdr, 30)) return false;
+    uint16_t lNameLen = U16LE(lhdr + 26);
+    uint16_t lExtraLen = U16LE(lhdr + 28);
+    uint64_t dataStart = static_cast<uint64_t>(pick->localOff) + 30 + lNameLen + lExtraLen;
+    if (dataStart > fileSize || dataStart + pick->compSize > fileSize) return false;
+
+    if (pick->method == 0) {
+        out.buffer.resize(pick->compSize);
+        if (!ReadExactAt(hFile, dataStart, out.buffer.data(), pick->compSize))
+            return false;
+    } else if (pick->method == 8) {
+        std::vector<uint8_t> comp(pick->compSize);
+        if (!ReadExactAt(hFile, dataStart, comp.data(), pick->compSize))
+            return false;
+        if (!InflateRaw(comp.data(), comp.size(), out.buffer,
+                        pick->uncompSize ? pick->uncompSize : pick->compSize * 4)) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    out.pData = out.buffer.data();
+    out.size = out.buffer.size();
+    out.isCopy = true;
+    return true;
+}
+
 // --- JPEG (EXIF Thumbnail) ---
 
 bool PreviewExtractor::ExtractFromJPEG(const uint8_t* data, size_t size, ExtractedData& out) {

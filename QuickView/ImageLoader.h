@@ -717,11 +717,12 @@ private:
   // NanoSVG (SVG)
   HRESULT LoadSVG(LPCWSTR filePath, IWICBitmap **ppBitmap);
 
-  // libcdr (CDR/CMX → SVG via librevenge)
+  // libcdr / CDRcraft (CDR/CMX)
   HRESULT LoadCDR(LPCWSTR filePath, QuickView::RawImageFrame *outFrame,
                   std::wstring *pLoaderName = nullptr,
                   CImageLoader::ImageMetadata *pMetadata = nullptr,
-                  CancelPredicate checkCancel = {});
+                  CancelPredicate checkCancel = {},
+                  int targetWidth = 0, int targetHeight = 0);
 
   // PLT (HPGL) → SVG via VectorLoader
   HRESULT LoadPLT(LPCWSTR filePath, QuickView::RawImageFrame *outFrame,

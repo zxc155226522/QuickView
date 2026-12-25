@@ -1804,6 +1804,41 @@ pub struct CmykLut {
     n: usize,
     /// RGB (0..1) at each grid point, C the slowest index, K the fastest.
     grid: Vec<[f32; 3]>,
+    /// Precomputed `(base_index, frac)` for 8-bit channel values 0..=255.
+    u8_table: [(usize, f32); 256],
+}
+
+#[inline(always)]
+fn sort4_desc(frac: [f32; 4]) -> [usize; 4] {
+    let mut o = [0usize, 1, 2, 3];
+    if frac[o[0]] < frac[o[1]] {
+        o.swap(0, 1);
+    }
+    if frac[o[2]] < frac[o[3]] {
+        o.swap(2, 3);
+    }
+    if frac[o[0]] < frac[o[2]] {
+        o.swap(0, 2);
+    }
+    if frac[o[1]] < frac[o[3]] {
+        o.swap(1, 3);
+    }
+    if frac[o[1]] < frac[o[2]] {
+        o.swap(1, 2);
+    }
+    o
+}
+
+fn build_u8_table(n: usize) -> [(usize, f32); 256] {
+    let last = (n - 1) as f32;
+    let max_b = n - 2;
+    let mut table = [(0usize, 0.0f32); 256];
+    for (i, slot) in table.iter_mut().enumerate() {
+        let v = (i as f32 / 255.0) * last;
+        let b = (v.floor() as usize).min(max_b);
+        *slot = (b, v - b as f32);
+    }
+    table
 }
 
 impl CmykLut {
@@ -1811,8 +1846,114 @@ impl CmykLut {
     pub const POINTS: usize = 17;
 
     /// Sample `t`; `None` unless it takes CMYK to RGB.
+    /// Parallelizes across the outermost C axis on multi-core hosts.
     pub fn new(t: &Transform) -> Option<CmykLut> {
-        Self::with_points(Self::POINTS, |cmyk| t.cmyk_to_rgb(cmyk))
+        let n = Self::POINTS;
+        let step = 1.0 / (n - 1) as f32;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let threads = std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+                .min(n);
+            if threads > 1 {
+                let plane = n * n * n;
+                let next_c = std::sync::atomic::AtomicUsize::new(0);
+                let failed = std::sync::atomic::AtomicBool::new(false);
+                let mut slices: Vec<(usize, Vec<[f32; 3]>)> = std::thread::scope(|sc| {
+                    let handles: Vec<_> = (0..threads)
+                        .map(|_| {
+                            sc.spawn(|| {
+                                let mut local = Vec::new();
+                                loop {
+                                    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let c = next_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if c >= n {
+                                        break;
+                                    }
+                                    let cf = c as f32 * step;
+                                    let mut block = Vec::with_capacity(plane);
+                                    for m in 0..n {
+                                        let mf = m as f32 * step;
+                                        for y in 0..n {
+                                            let yf = y as f32 * step;
+                                            for k in 0..n {
+                                                let Some(rgb) = t.cmyk_to_rgb([cf, mf, yf, k as f32 * step]) else {
+                                                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                                    return local;
+                                                };
+                                                block.push(rgb.map(|v| {
+                                                    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+                                                }));
+                                            }
+                                        }
+                                    }
+                                    local.push((c, block));
+                                }
+                                local
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().unwrap_or_default())
+                        .collect()
+                });
+                if !failed.load(std::sync::atomic::Ordering::Relaxed) && slices.len() == n {
+                    slices.sort_by_key(|(c, _)| *c);
+                    let mut grid = Vec::with_capacity(n * plane);
+                    for (_, mut block) in slices {
+                        grid.append(&mut block);
+                    }
+                    return Some(CmykLut {
+                        n,
+                        grid,
+                        u8_table: build_u8_table(n),
+                    });
+                }
+                return None;
+            }
+        }
+        Self::with_points(n, |cmyk| t.cmyk_to_rgb(cmyk))
+    }
+
+    /// Cached 4D CMYK->sRGB LUT keyed by raw ICC profile bytes fingerprint.
+    /// Avoids rebuilding the 83,521-point grid when opening files that share
+    /// the same CMYK ICC profile (e.g. JapanColor2001Coated).
+    pub fn cached_for_profile_bytes(profile_bytes: &[u8]) -> Option<std::sync::Arc<CmykLut>> {
+        use std::collections::HashMap;
+        use std::hash::{Hash, Hasher};
+        use std::sync::{Arc, Mutex, OnceLock};
+
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        profile_bytes.len().hash(&mut h);
+        profile_bytes.hash(&mut h);
+        let key = h.finish();
+
+        static CACHE: OnceLock<Mutex<HashMap<u64, Arc<CmykLut>>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(hit) = guard.get(&key) {
+                return Some(Arc::clone(hit));
+            }
+        }
+
+        let p = Profile::parse(profile_bytes).ok()?;
+        if p.color_space() != ColorSpace::Cmyk {
+            return None;
+        }
+        let t = Transform::new(&p, &Profile::srgb(), Intent::default(), false)?;
+        let lut = Arc::new(CmykLut::new(&t)?);
+
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&lut));
+        }
+        Some(lut)
     }
 
     /// Sample `f` on `n` points per channel (2 at least).
@@ -1843,7 +1984,69 @@ impl CmykLut {
                 }
             }
         }
-        Some(CmykLut { n, grid })
+        Some(CmykLut {
+            n,
+            grid,
+            u8_table: build_u8_table(n),
+        })
+    }
+
+    /// Fast 8-bit CMYK -> opaque RGBA8888 using precomputed u8 table and
+    /// branchless 4-element sorting network.
+    #[inline]
+    pub fn eval_u8_rgba(&self, ink: [u8; 4]) -> [u8; 4] {
+        let n = self.n;
+        let (b0, f0) = self.u8_table[ink[0] as usize];
+        let (b1, f1) = self.u8_table[ink[1] as usize];
+        let (b2, f2) = self.u8_table[ink[2] as usize];
+        let (b3, f3) = self.u8_table[ink[3] as usize];
+        let frac = [f0, f1, f2, f3];
+        let s2 = n * n;
+        let s3 = s2 * n;
+        let strides = [s3, s2, n, 1];
+        let mut index = b0 * s3 + b1 * s2 + b2 * n + b3;
+        let order = sort4_desc(frac);
+        let grid = self.grid.as_slice();
+        let c0 = grid[index];
+        let w0 = 1.0 - frac[order[0]];
+        let mut r = c0[0] * w0;
+        let mut g = c0[1] * w0;
+        let mut b = c0[2] * w0;
+
+        index += strides[order[0]];
+        let c1 = grid[index];
+        let w1 = frac[order[0]] - frac[order[1]];
+        r += c1[0] * w1;
+        g += c1[1] * w1;
+        b += c1[2] * w1;
+
+        index += strides[order[1]];
+        let c2 = grid[index];
+        let w2 = frac[order[1]] - frac[order[2]];
+        r += c2[0] * w2;
+        g += c2[1] * w2;
+        b += c2[2] * w2;
+
+        index += strides[order[2]];
+        let c3 = grid[index];
+        let w3 = frac[order[2]] - frac[order[3]];
+        r += c3[0] * w3;
+        g += c3[1] * w3;
+        b += c3[2] * w3;
+
+        index += strides[order[3]];
+        let c4 = grid[index];
+        let w4 = frac[order[3]];
+        r += c4[0] * w4;
+        g += c4[1] * w4;
+        b += c4[2] * w4;
+
+        [
+            (r * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+            (g * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+            (b * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+            255,
+        ]
     }
 
     /// RGB (0..1) of a CMYK colour (0..1, clamped).
@@ -1863,19 +2066,20 @@ impl CmykLut {
             frac[i] = v - b as f32;
         }
         let strides = [n * n * n, n * n, n, 1];
-        let mut index: usize = (0..4).map(|i| base[i] * strides[i]).sum();
-        // Walk from the base corner along the axes, largest fraction first.
-        let mut order = [0usize, 1, 2, 3];
-        order.sort_by(|a, b| frac[*b].total_cmp(&frac[*a]));
-        let at = |i: usize| self.grid.get(i).copied().unwrap_or([0.0; 3]);
-        let mut out = at(index).map(|v| v * (1.0 - frac[order[0]]));
-        for (j, &axis) in order.iter().enumerate() {
+        let mut index: usize = base[0] * strides[0] + base[1] * strides[1] + base[2] * strides[2] + base[3];
+        let order = sort4_desc(frac);
+        let grid = self.grid.as_slice();
+        let c0 = grid[index];
+        let w0 = 1.0 - frac[order[0]];
+        let mut out = [c0[0] * w0, c0[1] * w0, c0[2] * w0];
+        for j in 0..4 {
+            let axis = order[j];
             index += strides[axis];
-            let next = at(index);
-            let w = frac[axis] - order.get(j + 1).map(|a| frac[*a]).unwrap_or(0.0);
-            for ch in 0..3 {
-                out[ch] += next[ch] * w;
-            }
+            let next = grid[index];
+            let w = frac[axis] - if j + 1 < 4 { frac[order[j + 1]] } else { 0.0 };
+            out[0] += next[0] * w;
+            out[1] += next[1] * w;
+            out[2] += next[2] * w;
         }
         out
     }

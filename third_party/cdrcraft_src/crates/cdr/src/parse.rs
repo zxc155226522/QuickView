@@ -565,10 +565,15 @@ struct Ctx<'a> {
     /// The node types a curve's node bytes give where its handles read
     /// otherwise, for the shape being read.
     pending_node_types: std::collections::BTreeMap<usize, tracedraw_core::nodes::NodeType>,
+    /// The CMYK profile raw bytes the file carries, for cached LUT lookup.
+    cmyk_profile_bytes: Option<&'a [u8]>,
     /// The CMYK profile the file carries, for CMYK bitmaps.
     cmyk_profile: Option<tracedraw_core::icc::Profile>,
-    /// CMYK to RGB through that profile, built for the first CMYK bitmap.
-    cmyk_lut: Option<tracedraw_core::icc::CmykLut>,
+    /// CMYK to RGB through that profile, built/cached for the first CMYK bitmap.
+    cmyk_lut: Option<std::sync::Arc<tracedraw_core::icc::CmykLut>>,
+    /// Fast read-only viewer mode: emit uncompressed `TDRW` premultiplied RGBA
+    /// buffers and skip CMYK separation ink planes.
+    fast_view: bool,
     /// The shape each static id (`usdn`) was read as, gathered only when
     /// the package names blends by them (#986).
     static_ids: Option<HashMap<u32, tracedraw_core::ShapeId>>,
@@ -639,8 +644,10 @@ impl<'a> Ctx<'a> {
             facing_pages: false,
 
             pending_node_types: Default::default(),
+            cmyk_profile_bytes: None,
             cmyk_profile: None,
             cmyk_lut: None,
+            fast_view: false,
             static_ids: None,
             report: ParseReport::default(),
         }
@@ -685,20 +692,39 @@ pub(crate) fn parse_document_kept_data(
     main: &[u8],
     version: Version,
     cmyk_profile: Option<&[u8]>,
-    (kept, kept_effects): (
+    kept_pair: (
         &[crate::kept_blends::KeptBlend],
         &[crate::kept_effects::KeptEffect],
     ),
     kept_data: &[crate::kept_data::KeptData],
 ) -> (Document, ParseReport) {
+    parse_document_kept_data_fast(tree, main, version, cmyk_profile, kept_pair, kept_data, false)
+}
+
+pub(crate) fn parse_document_kept_data_fast(
+    tree: &Tree,
+    main: &[u8],
+    version: Version,
+    cmyk_profile: Option<&[u8]>,
+    (kept, kept_effects): (
+        &[crate::kept_blends::KeptBlend],
+        &[crate::kept_effects::KeptEffect],
+    ),
+    kept_data: &[crate::kept_data::KeptData],
+    fast_view: bool,
+) -> (Document, ParseReport) {
     let mut ctx = Ctx::new(main, tree, version.0);
+    ctx.fast_view = fast_view;
+    ctx.cmyk_profile_bytes = cmyk_profile;
     if !kept.is_empty() || !kept_effects.is_empty() || !kept_data.is_empty() {
         ctx.static_ids = Some(HashMap::new());
     }
     ctx.report.version = Some(version);
-    ctx.cmyk_profile = cmyk_profile
-        .and_then(|b| tracedraw_core::icc::Profile::parse(b).ok())
-        .filter(|p| p.color_space() == tracedraw_core::icc::ColorSpace::Cmyk);
+    if !fast_view {
+        ctx.cmyk_profile = cmyk_profile
+            .and_then(|b| tracedraw_core::icc::Profile::parse(b).ok())
+            .filter(|p| p.color_space() == tracedraw_core::icc::ColorSpace::Cmyk);
+    }
 
     // The `vrsn` chunk carries the version as a number (1300 = version 13, 801 =
     // CDR 8 bidi); prefer it over the form-type letter when it is sane.
@@ -5830,23 +5856,28 @@ impl<'a> Ctx<'a> {
     /// spends most of its time here).
     fn read_bitmaps(&mut self, chunks: &[&Chunk]) {
         let v = self.v;
+        let fast_view = self.fast_view;
         let datas: Vec<&'a [u8]> = chunks.iter().map(|c| self.data(c)).collect();
         let cmyk = datas
             .iter()
             .any(|d| bitmap_header(d, v).is_some_and(|h| h.model == BITMAP_CMYK && h.bpp == 32));
         if cmyk && self.cmyk_lut.is_none() {
-            self.cmyk_lut = self.cmyk_profile.as_ref().and_then(|p| {
-                let t = tracedraw_core::icc::Transform::new(
+            if let Some(raw_icc) = self.cmyk_profile_bytes {
+                self.cmyk_lut = tracedraw_core::icc::CmykLut::cached_for_profile_bytes(raw_icc);
+            } else if let Some(p) = self.cmyk_profile.as_ref() {
+                self.cmyk_lut = tracedraw_core::icc::Transform::new(
                     p,
                     &tracedraw_core::icc::Profile::srgb(),
                     tracedraw_core::icc::Intent::default(),
                     false,
-                )?;
-                tracedraw_core::icc::CmykLut::new(&t)
-            });
+                )
+                .and_then(|t| tracedraw_core::icc::CmykLut::new(&t))
+                .map(std::sync::Arc::new);
+            }
         }
-        let lut = self.cmyk_lut.as_ref();
-        for decoded in parallel_map(&datas, |d| decode_bitmap(d, v, lut)) {
+        let lut = self.cmyk_lut.as_deref();
+        let single_big_parallel = datas.len() <= 2;
+        for decoded in parallel_map(&datas, |d| decode_bitmap(d, v, lut, fast_view, single_big_parallel)) {
             match decoded {
                 Some(Ok((id, def))) => {
                     self.bitmaps.insert(id, def);
@@ -5916,6 +5947,8 @@ fn decode_bitmap(
     d: &[u8],
     v: u16,
     lut: Option<&tracedraw_core::icc::CmykLut>,
+    fast_view: bool,
+    allow_row_parallel: bool,
 ) -> Option<Result<(u32, BitmapDef), String>> {
     let h = bitmap_header(d, v)?;
     let (image_id, width, height, bpp) = (h.id, h.width, h.height, h.bpp);
@@ -5953,23 +5986,173 @@ fn decode_bitmap(
         )));
     }
     let cmyk = h.model == BITMAP_CMYK && bpp == 32;
-    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    let w = width as usize;
+    let ht = height as usize;
+
+    // Fast read-only viewer path: write directly into a 16-byte TDRW header +
+    // premultiplied RGBA buffer, completely bypassing PNG compression and CMYK
+    // separation plane encoding.
+    if fast_view {
+        let total_px = w * ht;
+        let mut buf = vec![0u8; tracedraw_core::bitmap_warp::TDRW_HEADER_LEN + total_px * 4];
+        buf[0..4].copy_from_slice(tracedraw_core::bitmap_warp::TDRW_MAGIC);
+        buf[4..8].copy_from_slice(&width.to_le_bytes());
+        buf[8..12].copy_from_slice(&height.to_le_bytes());
+        let flags = if bpp == 1 {
+            tracedraw_core::bitmap_warp::TDRW_FLAG_BW_1BIT
+        } else {
+            0
+        };
+        buf[12..16].copy_from_slice(&flags.to_le_bytes());
+        let dst_all = &mut buf[tracedraw_core::bitmap_warp::TDRW_HEADER_LEN..];
+
+        let convert_rows = |y0: usize, y1: usize, out_slice: &mut [u8]| {
+            let pal = palette.as_slice();
+            for (local_row, row) in (y0..y1).enumerate() {
+                let src = &pixels[(ht - 1 - row) * stride..][..stride];
+                let dst = &mut out_slice[local_row * w * 4..(local_row + 1) * w * 4];
+                match bpp {
+                    32 if cmyk => {
+                        for x in 0..w {
+                            let s = x * 4;
+                            let px = cmyk_pixel([src[s], src[s + 1], src[s + 2], src[s + 3]], lut);
+                            dst[s..s + 4].copy_from_slice(&px);
+                        }
+                    }
+                    32 => {
+                        for x in 0..w {
+                            let s = x * 4;
+                            dst[s] = src[s + 2];
+                            dst[s + 1] = src[s + 1];
+                            dst[s + 2] = src[s];
+                            dst[s + 3] = 255;
+                        }
+                    }
+                    24 => {
+                        for x in 0..w {
+                            let s = x * 3;
+                            let o = x * 4;
+                            dst[o] = src[s + 2];
+                            dst[o + 1] = src[s + 1];
+                            dst[o + 2] = src[s];
+                            dst[o + 3] = 255;
+                        }
+                    }
+                    8 => {
+                        for x in 0..w {
+                            let o = x * 4;
+                            let idx = src[x] as usize;
+                            let rgb = pal.get(idx).copied().unwrap_or([src[x], src[x], src[x]]);
+                            dst[o] = rgb[0];
+                            dst[o + 1] = rgb[1];
+                            dst[o + 2] = rgb[2];
+                            dst[o + 3] = 255;
+                        }
+                    }
+                    _ => {
+                        for x in 0..w {
+                            let o = x * 4;
+                            let bit = (src[x / 8] >> (7 - (x % 8))) & 1;
+                            let rgb = pal.get(bit as usize).copied().unwrap_or_else(|| {
+                                let g = if bit == 0 { 0 } else { 255 };
+                                [g, g, g]
+                            });
+                            dst[o] = rgb[0];
+                            dst[o + 1] = rgb[1];
+                            dst[o + 2] = rgb[2];
+                            dst[o + 3] = 255;
+                        }
+                    }
+                }
+            }
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let used_parallel = if allow_row_parallel && total_px >= 1_500_000 && ht >= 64 {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(12)
+                .min(ht / 16);
+            if threads > 1 {
+                let rows_per = ht.div_ceil(threads);
+                let row_bytes = w * 4;
+                std::thread::scope(|sc| {
+                    let mut rest: &mut [u8] = &mut *dst_all;
+                    let mut y0 = 0usize;
+                    while y0 < ht {
+                        let y1 = (y0 + rows_per).min(ht);
+                        let take = (y1 - y0) * row_bytes;
+                        let (chunk, tail) = rest.split_at_mut(take);
+                        rest = tail;
+                        let sy0 = y0;
+                        let sy1 = y1;
+                        sc.spawn(move || convert_rows(sy0, sy1, chunk));
+                        y0 = y1;
+                    }
+                });
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(target_arch = "wasm32")]
+        let used_parallel = false;
+
+        if !used_parallel {
+            convert_rows(0, ht, dst_all);
+        }
+
+        if let Some(alpha) = bitmap_mask(d, width, height) {
+            for (px, a) in dst_all.chunks_exact_mut(4).zip(alpha) {
+                if a == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                    px[3] = 0;
+                } else if a < 255 {
+                    let a16 = u16::from(a);
+                    px[0] = ((u16::from(px[0]) * a16 + 127) / 255) as u8;
+                    px[1] = ((u16::from(px[1]) * a16 + 127) / 255) as u8;
+                    px[2] = ((u16::from(px[2]) * a16 + 127) / 255) as u8;
+                    px[3] = a;
+                } else {
+                    px[3] = 255;
+                }
+            }
+        }
+
+        return Some(Ok((
+            image_id,
+            BitmapDef {
+                width_px: width,
+                height_px: height,
+                png: buf.into(),
+                cmyk,
+                inks: None,
+            },
+        )));
+    }
+
+    let mut rgba = Vec::with_capacity(w * ht * 4);
     // A CMYK image's inks, plane after plane (cyan, magenta, yellow,
     // black), for separations (#1659).
-    let plane = width as usize * height as usize;
+    let plane = w * ht;
     let mut planes = if cmyk {
         vec![0u8; plane * 4]
     } else {
         Vec::new()
     };
-    for row in 0..height as usize {
+    for row in 0..ht {
         // Bottom-up rows.
-        let src = &pixels[(height as usize - 1 - row) * stride..][..stride];
-        for x in 0..width as usize {
+        let src = &pixels[(ht - 1 - row) * stride..][..stride];
+        for x in 0..w {
             let px: [u8; 4] = match bpp {
                 32 if cmyk => {
                     let ink = [src[x * 4], src[x * 4 + 1], src[x * 4 + 2], src[x * 4 + 3]];
-                    let at = row * width as usize + x;
+                    let at = row * w + x;
                     for (i, v) in ink.iter().enumerate() {
                         if let Some(p) = planes.get_mut(i * plane + at) {
                             *p = *v;
@@ -6022,15 +6205,14 @@ fn decode_bitmap(
     )))
 }
 
-/// `f` over `items` in order, on up to four threads where the platform
-/// has them (a browser does not).
+/// `f` over `items` in order, on up to available cores (capped at 16).
 fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .min(4)
+            .min(16)
             .min(items.len());
         if threads > 1 {
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -6185,21 +6367,14 @@ const BITMAP_CMYK: u32 = 3;
 
 /// One CMYK pixel (ink bytes, 255 = full ink) as opaque RGBA: through
 /// `lut` when given, else one minus the ink times one minus the black.
+#[inline]
 fn cmyk_pixel(ink: [u8; 4], lut: Option<&tracedraw_core::icc::CmykLut>) -> [u8; 4] {
-    let f = |v: u8| v as f32 / 255.0;
-    let rgb = match lut {
-        Some(l) => l.eval([f(ink[0]), f(ink[1]), f(ink[2]), f(ink[3])]),
-        None => {
-            let k = 1.0 - f(ink[3]);
-            [
-                (1.0 - f(ink[0])) * k,
-                (1.0 - f(ink[1])) * k,
-                (1.0 - f(ink[2])) * k,
-            ]
-        }
-    };
-    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    [b(rgb[0]), b(rgb[1]), b(rgb[2]), 255]
+    if let Some(l) = lut {
+        return l.eval_u8_rgba(ink);
+    }
+    let k = 255u32 - u32::from(ink[3]);
+    let ch = |c: u8| (((255u32 - u32::from(c)) * k + 127) / 255) as u8;
+    [ch(ink[0]), ch(ink[1]), ch(ink[2]), 255]
 }
 
 /// A bitmap with a crop outline becomes a clip frame whose frame is that

@@ -11,6 +11,7 @@
 // ============================================================================
 #include "ThumbnailWorker.h"
 #include "ImageLoader.h"
+#include "cdrcraft_ffi.h"
 #include "SupportedExtensions.h"
 #include <wincodec.h>
 
@@ -598,6 +599,10 @@ int QuickView::RunThumbnailServer(int argc, LPWSTR* argv) {
   g_cfg = ReadServerConfig();
   g_smallFileBytes.store(g_cfg.smallFileBytes);
   g_shutdown = false;
+
+  // [CDR-PERF] Pre-warm CDRcraft font catalog asynchronously for the
+  // persistent thumbnail server so fallback CDR renders stay fast.
+  std::thread([] { cdrcraft_warmup_fonts(); }).detach();
 
   HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
