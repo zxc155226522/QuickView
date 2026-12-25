@@ -505,6 +505,16 @@ public:
   HRESULT LoadCdrEmbeddedPreviewFrame(LPCWSTR filePath,
                                       QuickView::RawImageFrame *outFrame);
 
+  // [PSD/PSB] Extract embedded JPEG preview (8BIM 1036/1033) for instant first paint
+  // of massive PSD/PSB files before full/base composite decode completes.
+  HRESULT LoadPsdEmbeddedPreviewFrame(const uint8_t *mappedData,
+                                      size_t mappedSize, LPCWSTR filePath,
+                                      QuickView::RawImageFrame *outFrame);
+
+  // [PSD/PSB] Fast header probe: true when composite uses Raw (0) or RLE (1)
+  // compression and supports native zero-copy ROI tile decoding.
+  static bool CanDecodePsdRegionNatively(const uint8_t *data, size_t size);
+
   // [CDR/CMX Page Switch] Render a cached SVG page to a BGRA frame via MuPDF.
   // Called by HandleCdrPageStep for multi-page CDR/CMX navigation.
   // pageData: cached SVG XML + viewBox dimensions.
@@ -525,7 +535,9 @@ public:
                                 int targetWidth = 0, int targetHeight = 0,
                                 std::wstring *pLoaderName = nullptr,
                                 ImageMetadata *pMetadata = nullptr,
-                                float targetHdrHeadroomStops = -1.0f);
+                                float targetHdrHeadroomStops = -1.0f,
+                                CancelPredicate checkCancel = {},
+                                bool isTitanMode = false);
 
   // ============================================================================
   // [Titan Engine] Region Decoding API
@@ -684,7 +696,7 @@ private:
 
   // [CDR Fallback] libcdr 解析失败/版本未支持时,提取容器内嵌预览成帧兜底,
   // 返回 true 表示 outFrame 已填好(调用方返回 S_OK,加载态得以收场)。
-  bool EmitCdrEmbeddedPreviewFrame(const std::vector<uint8_t> &fileData,
+  bool EmitCdrEmbeddedPreviewFrame(const uint8_t *fileData, size_t fileSize,
                                    bool isCdr,
                                    QuickView::RawImageFrame *outFrame,
                                    std::wstring *pLoaderName,

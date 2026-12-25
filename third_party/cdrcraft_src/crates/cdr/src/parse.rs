@@ -5876,7 +5876,7 @@ impl<'a> Ctx<'a> {
             }
         }
         let lut = self.cmyk_lut.as_deref();
-        let single_big_parallel = datas.len() <= 2;
+        let single_big_parallel = datas.len() <= 4;
         for decoded in parallel_map(&datas, |d| decode_bitmap(d, v, lut, fast_view, single_big_parallel)) {
             match decoded {
                 Some(Ok((id, def))) => {

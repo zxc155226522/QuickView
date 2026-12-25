@@ -307,6 +307,8 @@ pub fn riff_stream_in_zip(
 }
 
 /// Read all external data streams reusing an already-opened ZIP archive.
+/// Uses multi-threaded parallel decompression when multiple `.dat` streams
+/// are present (cloning `ZipArchive<Cursor<&[u8]>>` is O(1) via `Arc`).
 pub fn external_streams_in_zip(
     bytes: &[u8],
     container: &Container,
@@ -316,6 +318,56 @@ pub fn external_streams_in_zip(
         return Vec::new();
     };
     if let Some(ar) = archive.as_mut() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if data_files.len() >= 2 {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(8)
+                .min(data_files.len());
+            if threads > 1 {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let mut results: Vec<Vec<u8>> = (0..data_files.len()).map(|_| Vec::new()).collect();
+                let mut parts: Vec<(usize, Vec<u8>)> = std::thread::scope(|scope| {
+                    let workers: Vec<_> = (0..threads)
+                        .map(|_| {
+                            let mut local_ar = ar.clone();
+                            let next_ref = &next;
+                            let files_ref = data_files.as_slice();
+                            scope.spawn(move || {
+                                let mut out = Vec::new();
+                                loop {
+                                    let idx = next_ref
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some(name) = files_ref.get(idx) else {
+                                        break;
+                                    };
+                                    let data = external_member_in_zip(&mut local_ar, name)
+                                        .unwrap_or_else(|| {
+                                            log::warn!(
+                                                "data stream {name} listed but missing from the archive"
+                                            );
+                                            Vec::new()
+                                        });
+                                    out.push((idx, data));
+                                }
+                                out
+                            })
+                        })
+                        .collect();
+                    workers
+                        .into_iter()
+                        .flat_map(|w| w.join().unwrap_or_default())
+                        .collect()
+                });
+                for (idx, data) in parts.drain(..) {
+                    if let Some(slot) = results.get_mut(idx) {
+                        *slot = data;
+                    }
+                }
+                return results;
+            }
+        }
         data_files
             .iter()
             .map(|name| {

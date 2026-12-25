@@ -195,6 +195,7 @@ namespace QuickView {
         WEBP,
         AVIF,
         TIFF,
+        PSD,
         BMP,
         TGA,
         GIF,
@@ -209,6 +210,7 @@ namespace QuickView {
         if (fmt == L"WEBP" || fmt == L"WebP") return TitanFormat::WEBP;
         if (fmt == L"AVIF") return TitanFormat::AVIF;
         if (fmt == L"TIFF") return TitanFormat::TIFF;
+        if (fmt == L"PSD" || fmt == L"PSB") return TitanFormat::PSD;
         if (fmt == L"BMP")  return TitanFormat::BMP;
         if (fmt == L"TGA")  return TitanFormat::TGA;
         if (fmt == L"GIF")  return TitanFormat::GIF;
@@ -224,6 +226,7 @@ namespace QuickView {
             case TitanFormat::WEBP: return L"WEBP";
             case TitanFormat::AVIF: return L"AVIF";
             case TitanFormat::TIFF: return L"TIFF";
+            case TitanFormat::PSD:  return L"PSD";
             case TitanFormat::BMP:  return L"BMP";
             case TitanFormat::TGA:  return L"TGA";
             case TitanFormat::GIF:  return L"GIF";
@@ -240,6 +243,7 @@ namespace QuickView {
             case TitanFormat::WEBP:
             case TitanFormat::AVIF:
             case TitanFormat::TIFF:
+            case TitanFormat::PSD:
             case TitanFormat::BMP:
             case TitanFormat::TGA:
             case TitanFormat::GIF:

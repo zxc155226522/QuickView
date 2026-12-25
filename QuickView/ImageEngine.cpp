@@ -218,6 +218,68 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
         }
     }
 
+    // [v9.0] Explicit Force Refresh (Toolbar Toggle)
+    if (m_forceRefresh.exchange(false)) {
+        InvalidateCache(path);
+    }
+
+    // [Perf] Fast Zero-IO Cache Check BEFORE PeekHeader / MappedFile!
+    // Regular (non-Titan, non-JXL, non-RAW-upgrade) cache hits return immediately
+    // with zero filesystem I/O and zero UI-thread stalling.
+    auto preCachedFrame = GetCachedImage(path);
+    if (preCachedFrame && preCachedFrame->IsValid()) {
+        const int origW = (preCachedFrame->srcWidth > 0) ? preCachedFrame->srcWidth : preCachedFrame->width;
+        const int origH = (preCachedFrame->srcHeight > 0) ? preCachedFrame->srcHeight : preCachedFrame->height;
+        const bool maybeTitan = !preCachedFrame->IsSvg() &&
+            (origW > 8192 || origH > 8192 || ((uint64_t)origW * (uint64_t)origH > 50000000ULL));
+        const auto ext = QuickView::ExtensionOf(path);
+        const bool isJxlExt = QuickView::ExtEqualsIgnoreCase(ext, L".jxl");
+        const bool needsRawFullUpgrade = m_config.ForceRawDecode &&
+            preCachedFrame->quality != QuickView::DecodeQuality::Full &&
+            QuickView::IsRawPath(path);
+
+        if (!maybeTitan && !isJxlExt && !needsRawFullUpgrade) {
+            if (m_mmf) {
+                HeavyLanePool::TrashBag bag;
+                bag.mmf = std::move(m_mmf);
+                m_heavyPool->EnqueueTrash(std::move(bag));
+            }
+            m_heavyPool->SetTitanMode(false, 0, 0, L"", 0);
+            m_enablePadding = true;
+
+            EngineEvent e;
+            e.type = EventType::FullReady;
+            e.filePath = path;
+            e.imageId = imageId;
+            e.targetSlot = targetSlot;
+            e.generationId = generationId;
+            e.rawFrame = preCachedFrame;
+            e.metadata.Width = origW;
+            e.metadata.Height = origH;
+            e.metadata.FileSize = fileSize;
+            e.metadata.FormatDetails = preCachedFrame->formatDetails;
+            e.metadata.colorInfo = preCachedFrame->colorInfo;
+            e.metadata.hdrMetadata = preCachedFrame->hdrMetadata;
+            if (!e.metadata.HasEmbeddedColorProfile.has_value()) {
+                e.metadata.HasEmbeddedColorProfile =
+                    preCachedFrame->colorInfo.hasEmbeddedIcc || !preCachedFrame->iccProfile.empty();
+            }
+            if (preCachedFrame->IsSvg()) {
+                e.metadata.Format = L"SVG";
+            } else if (!ext.empty()) {
+                std::wstring extFmt(ext.substr(1));
+                std::transform(extFmt.begin(), extFmt.end(), extFmt.begin(), ::towupper);
+                if (extFmt == L"JPG") extFmt = L"JPEG";
+                else if (extFmt == L"TIF") extFmt = L"TIFF";
+                e.metadata.Format = std::move(extFmt);
+            }
+            e.metadata.ExifOrientation = preCachedFrame->exifOrientation;
+            e.metadata.pageCount = preCachedFrame->pageCount;
+            QueueEvent(std::move(e));
+            return;
+        }
+    }
+
     // 1. Peek Header
     CImageLoader::ImageHeaderInfo info = m_loader->PeekHeader(path.c_str());
 
@@ -240,34 +302,19 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
         }
     }
 
-    // [v9.0] Explicit Force Refresh (Toolbar Toggle)
-    if (m_forceRefresh.exchange(false)) {
-        InvalidateCache(path);
-    }
-    
     // [Titan] Initialize Tile Scheduler
-    // Threshold: > 8K in any dimension OR > 50MP total?
-    // Let's start conservative: Only explicit Titan triggering for now?
-    // No, logic should be automatic.
-    // For V1 Titan: Enable for images > 8192 on either side AND supported format (JPEG).
-    // TODO: Add Wuffs/LibRaw support for PNG/WebP/Raw tiling in V2.
     std::wstring fmtUpper = info.format;
     std::transform(fmtUpper.begin(), fmtUpper.end(), fmtUpper.begin(), ::toupper);
-    
-    // [Map First] Create MMF immediately for this image
-    // This allows Zero-Copy decoding for Base Layer AND Zero-Copy for Tiles
-    std::shared_ptr<QuickView::MappedFile> primaryMMF = std::make_shared<QuickView::MappedFile>(path);
-    if (!primaryMMF->IsValid()) primaryMMF.reset(); // Fallback if map fails
 
     // [Titan] Trigger Conditions
-    // 1. Format support: JPEG, WebP, PNG, JXL, TIFF, AVIF
+    // 1. Format support: JPEG, WebP, PNG, JXL, TIFF, PSD/PSB, AVIF
     bool isSupportedFormat = (fmtUpper == L"JPEG" || fmtUpper == L"JPG" || 
                               fmtUpper == L"WEBP" || fmtUpper == L"PNG" || 
                               fmtUpper == L"JXL" || fmtUpper == L"TIF" || 
-                              fmtUpper == L"TIFF" || fmtUpper == L"AVIF");
+                              fmtUpper == L"TIFF" || fmtUpper == L"PSD" ||
+                              fmtUpper == L"PSB" || fmtUpper == L"AVIF");
 
     // 2. Size triggers: Any side > 8192 OR Total pixels > 50MP
-    //    For multi-channel/CMYK TIFFs, file size >= 64MB also enables Titan on-demand tiling.
     bool sizeTrigger = (info.width > 8192 || info.height > 8192);
     size_t pixelCount = (size_t)info.width * info.height;
     bool pixelTrigger = (pixelCount > 50000000);
@@ -276,7 +323,17 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
     bool fallbackFileTrigger = unknownDims && observedFileSize >= (32ull * 1024ull * 1024ull);
 
     bool enableTitan = (sizeTrigger || pixelTrigger || fallbackFileTrigger) && isSupportedFormat;
-    
+
+    // [Perf] Lazy Zero-Copy MMF helper: only created when Titan or HeavyLane actually needs it,
+    // using forceMapOnly=true so UI thread NEVER blocks on synchronous full-file ReadFile.
+    std::shared_ptr<QuickView::MappedFile> primaryMMF;
+    auto ensurePrimaryMMF = [&]() -> const std::shared_ptr<QuickView::MappedFile>& {
+        if (!primaryMMF) {
+            primaryMMF = std::make_shared<QuickView::MappedFile>(path, /*forceMapOnly=*/true);
+            if (!primaryMMF->IsValid()) primaryMMF.reset();
+        }
+        return primaryMMF;
+    };
 
     if (enableTitan) {
          // [Phase 5] Keep MMF alive for Tile Manager usage. If old MMF exists, send to GC.
@@ -285,7 +342,7 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
              bag.mmf = std::move(m_mmf);
              m_heavyPool->EnqueueTrash(std::move(bag));
          }
-         m_mmf = primaryMMF;
+         m_mmf = ensurePrimaryMMF();
          
          m_tileManager->InvalidateAll(); // Reset generation
          QV_LOG("Dispatch_Titan",
@@ -314,10 +371,9 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
          m_enablePadding = true; 
     }
 
-    // [Prefetch System] Cache Check ...
-    // If the image is already in memory (from prefetch), use it immediately!
+    // [Prefetch System] Cache Check (for Titan/JXL/RAW paths that bypassed pre-cache check)
     {
-        auto cachedFrame = GetCachedImage(path);
+        auto cachedFrame = preCachedFrame ? preCachedFrame : GetCachedImage(path);
 
         // Guard: do not reuse JXL placeholder/scaled cache as a final hit.
         // Large JXL revisit must re-enter decode pipeline to ensure proper tile activation.
@@ -448,7 +504,7 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
         if (m_config.ForceRawDecode) {
             // [Fix] Explicitly request Full Decode
             // This ensures we bypass IDCT scaling and get the full sensor resolution
-            m_heavyPool->SubmitFullDecode(path, imageId, primaryMMF, targetSlot, generationId);
+            m_heavyPool->SubmitFullDecode(path, imageId, ensurePrimaryMMF(), targetSlot, generationId);
             return; 
         }
         else if (info.hasEmbeddedThumb) {
@@ -490,7 +546,7 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
              } else {
                 // [v7.2 Fix] Large WebP -> Force Heavy Direct (non-Titan is full decode).
                  QV_LOG("Dispatch_Route", TraceLoggingString("WebP Large HeavyDirect", "Action"));
-                 m_heavyPool->Submit(path, imageId, primaryMMF, targetSlot, generationId);
+                 m_heavyPool->Submit(path, imageId, ensurePrimaryMMF(), targetSlot, generationId);
                  return; 
              }
         }
@@ -505,7 +561,7 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
         
         if (fmtLower == L"webp") {
              QV_LOG("Dispatch_Route", TraceLoggingString("WebP Heavy HeavyDirect", "Action"));
-             m_heavyPool->Submit(path, imageId, primaryMMF, targetSlot, generationId); // Base Layer Scaled
+             m_heavyPool->Submit(path, imageId, ensurePrimaryMMF(), targetSlot, generationId); // Base Layer Scaled
              return;
         }
         
@@ -544,12 +600,12 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
                 m_pendingJxlHeavySlot = targetSlot;
                 m_pendingJxlHeavyGenerationId = generationId;
                 
-                m_heavyPool->Submit(path, imageId, primaryMMF, targetSlot, generationId);
+                m_heavyPool->Submit(path, imageId, ensurePrimaryMMF(), targetSlot, generationId);
             } else {
                 // [v3.2.5 Restore] Ordinary non-Titan large images, run FullDecode directly like the old version
                 // Eliminates 300ms latency, fastest speed, and naturally shows the embedded preview from the decoder!
                 QV_LOG("Dispatch_Route", TraceLoggingString("JXL Large HeavyFullDecode", "Action"));
-                m_heavyPool->SubmitFullDecode(path, imageId, primaryMMF, targetSlot, generationId);
+                m_heavyPool->SubmitFullDecode(path, imageId, ensurePrimaryMMF(), targetSlot, generationId);
             }
         }
         return; // JXL dispatched
@@ -599,26 +655,31 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
         if (isSmall) {
             QV_LOG("Dispatch_Route", TraceLoggingString("FormatSmall FastLane", "Action"));
             m_fastLane.Push(path, imageId, m_targetHdrHeadroomStops.load(std::memory_order_relaxed), targetSlot, generationId);
-        } else if (info.format == L"TIFF" && !enableTitan) {
-            QV_LOG("Dispatch_Route", TraceLoggingString("TiffFullDecode HeavyLane", "Action"));
-            m_heavyPool->SubmitFullDecode(path, imageId, primaryMMF, targetSlot, generationId);
+        } else if ((info.format == L"TIFF" || info.format == L"PSD" || info.format == L"PSB") && !enableTitan) {
+            QV_LOG("Dispatch_Route", TraceLoggingString("TiffPsdFullDecode HeavyLane", "Action"));
+            m_heavyPool->SubmitFullDecode(path, imageId, ensurePrimaryMMF(), targetSlot, generationId);
         } else {
             QV_LOG("Dispatch_Route", TraceLoggingString("FormatLarge HeavyLane", "Action"));
-            m_heavyPool->Submit(path, imageId, primaryMMF, targetSlot, generationId);
+            m_heavyPool->Submit(path, imageId, ensurePrimaryMMF(), targetSlot, generationId);
         }
         return;
     }
 
-    // [Vector/SVG Fix] SVG-producing formats produce RawImageFrame with
-    // format=SVG_XML and no pixels (stride*height==0).  The HeavyLane
-    // worker's SVG transport branch (IsSvg deep-copy of SvgData +
-    // formatDetails) carries these frames to the main view, so heavy CAD
-    // formats can safely run on the pool; light vector formats stay on the
-    // in-process FastLane, overriding any prior TypeA/TypeB classification.
-    // [v6.30.13] DXF/DWG 例外: LibreDWG 解析大文件可达数秒, 走 HeavyLane
-    // 后台线程池避免独占 FastLane; CDR/CMX/PLT/SVG 解析很快, 维持 FastLane。
-    if (fmtUpper == L"CDR" || fmtUpper == L"CMX" || fmtUpper == L"PLT" ||
-        fmtUpper == L"SVG") {
+    // [Vector/SVG Fix] Large CDR/CMX (>= 8MB) route to HeavyLanePool so they never
+    // stall FastLane navigation, while keeping instant embedded-preview first paint.
+    // Small CDR/CMX and PLT/SVG stay on FastLane; DXF/DWG stay on HeavyLane.
+    if (fmtUpper == L"CDR" || fmtUpper == L"CMX") {
+        if (observedFileSize >= (8ull * 1024ull * 1024ull)) {
+            useFastLane = false;
+            useHeavy = true;
+            QV_LOG("Dispatch_Route", TraceLoggingString("LargeCdrHeavyLane", "Action"),
+                   TraceLoggingUInt64((uint64_t)observedFileSize, "FileSize"));
+        } else {
+            useFastLane = true;
+            useHeavy = false;
+            QV_LOG("Dispatch_Route", TraceLoggingString("SmallCdrFastLane", "Action"));
+        }
+    } else if (fmtUpper == L"PLT" || fmtUpper == L"SVG") {
         useFastLane = true;
         useHeavy = false;
         QV_LOG("Dispatch_Route", TraceLoggingString("VectorForceFastLane", "Action"),
@@ -633,7 +694,15 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
     // 7. Standard Routing
     if (useHeavy) {
         QV_LOG("Dispatch_Route", TraceLoggingString("HeavyLane", "Action"));
-        m_heavyPool->Submit(path, imageId, primaryMMF, targetSlot, generationId);
+        // CDR/CMX must use SubmitFullDecode so LoadCDR keeps nativeCdrDoc for crisp zoom
+        // and reports isScaled=false; DXF/DWG/PDF/AI also decode via file path without eager MMF.
+        if (fmtUpper == L"CDR" || fmtUpper == L"CMX") {
+            m_heavyPool->SubmitFullDecode(path, imageId, nullptr, targetSlot, generationId);
+        } else {
+            const bool isVectorHeavy = (fmtUpper == L"DXF" || fmtUpper == L"DWG" ||
+                                        fmtUpper == L"PDF" || fmtUpper == L"AI");
+            m_heavyPool->Submit(path, imageId, isVectorHeavy ? nullptr : ensurePrimaryMMF(), targetSlot, generationId);
+        }
     }
     if (useFastLane) {
         // Avoid parallel duplicate work if Heavy is already taking it?
@@ -1642,7 +1711,8 @@ void ImageEngine::ScheduleJob(int index, QuickView::Priority pri) {
         (fmtUpper == L"JPEG" || fmtUpper == L"JPG" ||
          fmtUpper == L"WEBP" || fmtUpper == L"PNG" ||
          fmtUpper == L"JXL" || fmtUpper == L"TIF" ||
-         fmtUpper == L"TIFF" || fmtUpper == L"AVIF");
+         fmtUpper == L"TIFF" || fmtUpper == L"PSD" ||
+         fmtUpper == L"PSB" || fmtUpper == L"AVIF");
     const bool isTitanCandidate =
         isTitanFormat &&
         ((info.width > 8192 || info.height > 8192) ||

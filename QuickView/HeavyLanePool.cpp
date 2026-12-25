@@ -1268,6 +1268,64 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
     }
 
          if (job.type == JobType::Standard) {
+              // [Instant First-Paint] For large CDR/CMX and large PSD/PSB routed to HeavyLane,
+              // emit the embedded preview via EventType::PreviewReady in milliseconds so the
+              // main viewport shows the image immediately while full/base decoding runs.
+              const bool isCurrentTarget =
+                  (job.imageId == m_parent->GetCurrentImageId(job.targetSlot));
+              if (isCurrentTarget && !cancelPred()) {
+                  const auto ext = QuickView::ExtensionOf(job.path);
+                  const bool isCdrOrCmx = QuickView::ExtEqualsIgnoreCase(ext, L".cdr") ||
+                                          QuickView::ExtEqualsIgnoreCase(ext, L".cmx");
+                  const bool isPsdOrPsb = QuickView::ExtEqualsIgnoreCase(ext, L".psd") ||
+                                          QuickView::ExtEqualsIgnoreCase(ext, L".psb");
+
+                  if (isCdrOrCmx) {
+                      QuickView::RawImageFrame previewFrame;
+                      if (SUCCEEDED(m_loader->LoadCdrEmbeddedPreviewFrame(job.path.c_str(), &previewFrame)) &&
+                          previewFrame.IsValid() && !previewFrame.IsSvg() && !cancelPred()) {
+                          EngineEvent pe;
+                          pe.type = EventType::PreviewReady;
+                          pe.filePath = job.path;
+                          pe.imageId = job.imageId;
+                          pe.targetSlot = job.targetSlot;
+                          pe.generationId = job.generationId;
+                          auto pf = std::make_shared<QuickView::RawImageFrame>(std::move(previewFrame));
+                          pe.rawFrame = pf;
+                          pe.metadata.Format = QuickView::ExtEqualsIgnoreCase(ext, L".cmx") ? L"CMX" : L"CDR";
+                          pe.metadata.LoaderName = L"CDR Embed";
+                          pe.metadata.Width = static_cast<UINT>(pf->width);
+                          pe.metadata.Height = static_cast<UINT>(pf->height);
+                          pe.isScaled = false;
+                          QueueResult(std::move(pe));
+                      }
+                  } else if (isPsdOrPsb) {
+                      const size_t mmfSz = (job.mmf && job.mmf->IsValid()) ? job.mmf->size() : 0;
+                      if (m_isTitanMode || mmfSz >= (10ULL * 1024ULL * 1024ULL)) {
+                          QuickView::RawImageFrame previewFrame;
+                          if (SUCCEEDED(m_loader->LoadPsdEmbeddedPreviewFrame(
+                                  (job.mmf && job.mmf->IsValid()) ? job.mmf->data() : nullptr,
+                                  mmfSz, job.path.c_str(), &previewFrame)) &&
+                              previewFrame.IsValid() && !previewFrame.IsSvg() && !cancelPred()) {
+                              EngineEvent pe;
+                              pe.type = EventType::PreviewReady;
+                              pe.filePath = job.path;
+                              pe.imageId = job.imageId;
+                              pe.targetSlot = job.targetSlot;
+                              pe.generationId = job.generationId;
+                              auto pf = std::make_shared<QuickView::RawImageFrame>(std::move(previewFrame));
+                              pe.rawFrame = pf;
+                              pe.metadata.Format = QuickView::ExtEqualsIgnoreCase(ext, L".psb") ? L"PSB" : L"PSD";
+                              pe.metadata.LoaderName = L"PSD Embed";
+                              pe.metadata.Width = (m_titanSrcW > 0) ? static_cast<UINT>(m_titanSrcW) : static_cast<UINT>(pf->width);
+                              pe.metadata.Height = (m_titanSrcH > 0) ? static_cast<UINT>(m_titanSrcH) : static_cast<UINT>(pf->height);
+                              pe.isScaled = true;
+                              QueueResult(std::move(pe));
+                          }
+                      }
+                  }
+              }
+
               // --- Standard Decode (Full/Scaled) ---
               int targetW = 0, targetH = 0;
               if (!job.isFullDecode) {
@@ -1371,10 +1429,12 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                    }
 
                    if (!warmupResolved) {
-                       const bool bypassWorkerForTiff =
-                           (m_titanFormat.load() == QuickView::TitanFormat::TIFF) &&
+                       const auto curTitanFmt = m_titanFormat.load();
+                       const bool bypassWorkerForTiffOrPsd =
+                           (curTitanFmt == QuickView::TitanFormat::TIFF ||
+                            curTitanFmt == QuickView::TitanFormat::PSD) &&
                            job.mmf && job.mmf->IsValid();
-                       if (!bypassWorkerForTiff) {
+                       if (!bypassWorkerForTiffOrPsd) {
                            QV_LOG("Worker_Route", TraceLoggingString("Phase3 TitanBaseLayer DecodeWorker", "Action"));
                            hr = LaunchDecodeWorker(self, job, targetW, targetH, rawFrame, meta, cancelPred);
                            if (SUCCEEDED(hr)) {
@@ -1384,7 +1444,7 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                                return;
                            }
                        }
-                       // On failure or TIFF MMF bypass, fall through to inline MMF decode below
+                       // On failure or TIFF/PSD MMF bypass, fall through to inline MMF decode below
                    }
               }
 
@@ -1417,6 +1477,24 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
 
               const auto fmt = m_titanFormat.load();
               bool supportsMmfDecode = QuickView::SupportsTitanMemoryDecode(fmt);
+              if (!supportsMmfDecode && job.mmf && job.mmf->IsValid() && job.mmf->size() >= 12) {
+                  // For non-Titan jobs (where m_titanFormat is Unknown), sniff magic bytes
+                  // so large non-Titan TIFF/PSD/JPEG/PNG/WebP reuse the existing zero-copy MMF
+                  // instead of re-opening and reading the file a second time in LoadToFrame.
+                  const uint8_t* d = job.mmf->data();
+                  const bool isTiffMagic = (d[0] == 0x49 && d[1] == 0x49 && (d[2] == 0x2A || d[2] == 0x2B) && d[3] == 0x00) ||
+                                           (d[0] == 0x4D && d[1] == 0x4D && d[2] == 0x00 && (d[3] == 0x2A || d[3] == 0x2B));
+                  const bool isPsdMagic = (d[0] == '8' && d[1] == 'B' && d[2] == 'P' && (d[3] == 'S' || d[3] == 'B'));
+                  const bool isJpgMagic = (d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF);
+                  const bool isPngMagic = (d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G');
+                  const bool isWebpMagic = (memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0);
+                  if (isTiffMagic || isPsdMagic || isJpgMagic || isPngMagic || isWebpMagic) {
+                      // Exclude RAW extensions that happen to use TIFF headers
+                      if (!isTiffMagic || !QuickView::IsRawPath(job.path)) {
+                          supportsMmfDecode = true;
+                      }
+                  }
+              }
                                         
               if (job.mmf && job.mmf->IsValid() && supportsMmfDecode) {
                    // [Fix] Animation probe for MMF path: animated files need an Animator
@@ -1476,13 +1554,20 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                    }
 
                    if (!animResolved) {
-                       hr = m_loader->LoadToFrameFromMemory(job.mmf->data(), job.mmf->size(), &rawFrame, &arena, targetW, targetH, &loaderName, &meta);
-                       if (FAILED(hr)) {
+                       hr = m_loader->LoadToFrameFromMemory(
+                           job.mmf->data(), job.mmf->size(), &rawFrame, &arena,
+                           targetW, targetH, &loaderName, &meta,
+                           job.targetHdrHeadroomStops, cancelPred, m_isTitanMode);
+                       if (hr == E_ABORT) {
+                           // User switched image — do not fall back to disk decode
+                       } else if (FAILED(hr)) {
                            // Fallback to file if MMF decode fails
                            hr = m_loader->LoadToFrame(job.path.c_str(), &rawFrame, &arena, targetW, targetH, &loaderName, cancelPred, &meta, !job.isFullDecode, m_isTitanMode, job.targetHdrHeadroomStops);
                        } else {
-                           // MMF Decode Success -> Trigger Touch-Up Prefetch (skip remote SMB & TIFF)
-                           if (!job.mmf->IsRemote() && fmt != QuickView::TitanFormat::TIFF) {
+                           // MMF Decode Success -> Trigger Touch-Up Prefetch (skip remote SMB, TIFF & PSD)
+                           if (!job.mmf->IsRemote() &&
+                               fmt != QuickView::TitanFormat::TIFF &&
+                               fmt != QuickView::TitanFormat::PSD) {
                                TriggerPrefetch(job.mmf);
                            }
                        }
@@ -1586,19 +1671,26 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                     const bool isWebp = (titanFmt == QuickView::TitanFormat::WEBP);
                     const bool isJxl = (titanFmt == QuickView::TitanFormat::JXL);
                     const bool isTiff = (titanFmt == QuickView::TitanFormat::TIFF);
+                    const bool isPsd = (titanFmt == QuickView::TitanFormat::PSD);
+                    const bool psdNativeRoi = isPsd && job.mmf && job.mmf->IsValid() &&
+                        CImageLoader::CanDecodePsdRegionNatively(job.mmf->data(), job.mmf->size());
                     const bool isProgressiveJpeg = isJpeg && m_isProgressiveJPEG;
                     const bool hasNativeRegionDecoder =
                         (isJpeg && !isProgressiveJpeg) ||
                         isWebp ||
                         (isJxl && m_isProgressiveJXL) ||
-                        isTiff;
+                        isTiff ||
+                        psdNativeRoi;
                     const bool canFallbackToROI =
-                        isJpeg || isWebp || (isJxl && m_isProgressiveJXL) || isTiff;
+                        isJpeg || isWebp || (isJxl && m_isProgressiveJXL) || isTiff || psdNativeRoi;
 
                     bool isSingleDecodeMandatory = false;
                     if (isJxl && !m_isProgressiveJXL) {
                         isSingleDecodeMandatory = true;
-                    } else if (!isJpeg && !isWebp && !isJxl && !isTiff) {
+                    } else if (isPsd && !psdNativeRoi) {
+                        // ZIP/ZIP+Pred PSD has no random row access: decode once per LOD.
+                        isSingleDecodeMandatory = true;
+                    } else if (!isJpeg && !isWebp && !isJxl && !isTiff && !psdNativeRoi) {
                         isSingleDecodeMandatory = true;
                     }
 
@@ -1759,8 +1851,9 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
                               job.mmf->data(), job.mmf->size()
                           );
                           loaderName = SUCCEEDED(hr) ? L"JXL ROI" : L"JXL Failed -> Fallback";
-                      } else if (titanFmt == QuickView::TitanFormat::TIFF) {
-                          // [Native ROI] MiniTIFF Zero-Copy MMF Region Decode
+                      } else if (titanFmt == QuickView::TitanFormat::TIFF ||
+                                 titanFmt == QuickView::TitanFormat::PSD) {
+                          // [Native ROI] MiniTIFF / PsdComposite Zero-Copy MMF Region Decode
                           hr = m_loader->LoadRegionToFrame(
                               job.path.c_str(), rect, scale, &rawFrame, &m_tileMemory, nullptr, &loaderName,
                               cancelPred, targetTileSize, targetTileSize,
@@ -1949,11 +2042,8 @@ tile_decode_done: ; // [P14] Jump target for fast path (skip legacy TJ decode)
                     TraceLoggingUInt64((uint64_t)bufferSize, "BufferSize"));
             }
 
-            // [Fix] Compute histogram for HeavyLane results
-            if (evt.rawFrame && evt.rawFrame->IsValid() && !evt.rawFrame->IsSvg() && job.type == JobType::Standard) {
-                m_loader->ComputeHistogramFromFrame(*evt.rawFrame, &meta);
-            }
-
+            // [Perf] Skip eager histogram computation on HeavyLane standard decode
+            // (matches FastLane & cache hit: main.cpp computes lazily when InfoPanel is visible).
             evt.metadata = std::move(meta);
             
             QueueResult(std::move(evt));
@@ -2157,8 +2247,8 @@ bool HeavyLanePool::ShouldWarmupMasterBacking() const {
     if (m_titanSrcW < 8000 && m_titanSrcH < 8000) return false;
 
     const auto fmt = m_titanFormat.load();
-    // TIFF 已支持多线程采样预览与原生 ROI 瓦片按需解码，无需全图 MasterWarmup 阻塞首屏。
-    if (fmt == QuickView::TitanFormat::TIFF) return false;
+    // TIFF & PSD 已支持多线程采样预览与原生 ROI 瓦片按需解码，无需全图 MasterWarmup 阻塞首屏。
+    if (fmt == QuickView::TitanFormat::TIFF || fmt == QuickView::TitanFormat::PSD) return false;
 
     // [Tier 2: Medium-Large] If the unpacked image is < 1.5 GB, ALWAYS use Direct-to-MMF full decode.
     // This entirely bypasses DecodeWorker for images up to ~384 MP, removing IPC and double-decode overhead.

@@ -771,6 +771,12 @@ static HRESULT LoadHdr(const uint8_t *data, size_t size,
 namespace PsdComposite {
 static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
                     DecodeResult &result);
+static HRESULT LoadRegion(const uint8_t *data, size_t size,
+                          const DecodeContext &ctx, DecodeResult &result,
+                          int cropX, int cropY, int cropW, int cropH);
+static bool GetDimensions(const uint8_t *data, size_t size,
+                          uint32_t *outWidth, uint32_t *outHeight);
+static bool CanNativeRegion(const uint8_t *data, size_t size);
 } // namespace PsdComposite
 
 } // namespace Codec
@@ -794,6 +800,12 @@ inline constexpr HRESULT kPsdScaledOverBudget =
 namespace PsdComposite {
 static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
                     DecodeResult &result);
+static HRESULT LoadRegion(const uint8_t *data, size_t size,
+                          const DecodeContext &ctx, DecodeResult &result,
+                          int cropX, int cropY, int cropW, int cropH);
+static bool GetDimensions(const uint8_t *data, size_t size,
+                          uint32_t *outWidth, uint32_t *outHeight);
+static bool CanNativeRegion(const uint8_t *data, size_t size);
 } // namespace PsdComposite
 } // namespace Codec
 } // namespace QuickView
@@ -827,6 +839,8 @@ static std::wstring DetectFormatFromContent(const uint8_t *magic, size_t size) {
   static const uint8_t sig_ico[] = {0x00, 0x00, 0x01, 0x00};
   static const uint8_t sig_tif1[] = {0x49, 0x49, 0x2A, 0x00};
   static const uint8_t sig_tif2[] = {0x4D, 0x4D, 0x00, 0x2A};
+  static const uint8_t sig_tif3[] = {0x49, 0x49, 0x2B, 0x00}; // BigTIFF LE
+  static const uint8_t sig_tif4[] = {0x4D, 0x4D, 0x00, 0x2B}; // BigTIFF BE
   static const uint8_t sig_pdf[] = {'%', 'P', 'D', 'F', '-'};
 
   static const MagicSignature signatures[] = {
@@ -847,6 +861,8 @@ static std::wstring DetectFormatFromContent(const uint8_t *magic, size_t size) {
       {L"ICO", 0, sig_ico, sizeof(sig_ico)},
       {L"TIFF", 0, sig_tif1, sizeof(sig_tif1)},
       {L"TIFF", 0, sig_tif2, sizeof(sig_tif2)},
+      {L"TIFF", 0, sig_tif3, sizeof(sig_tif3)},
+      {L"TIFF", 0, sig_tif4, sizeof(sig_tif4)},
       {L"PDF", 0, sig_pdf, sizeof(sig_pdf)}};
 
   for (const auto &sig : signatures) {
@@ -1063,6 +1079,12 @@ void MoveDecodeResultToFrame(const QuickView::Codec::DecodeResult &result,
   if (!result.metadata.iccProfileData.empty()) {
       outFrame->iccProfile.assign(result.metadata.iccProfileData.begin(), result.metadata.iccProfileData.end());
   }
+  if (result.metadata.Width > 0 && result.metadata.Height > 0 &&
+      (result.metadata.Width != static_cast<UINT>(outFrame->width) ||
+       result.metadata.Height != static_cast<UINT>(outFrame->height))) {
+      outFrame->srcWidth = static_cast<int>(result.metadata.Width);
+      outFrame->srcHeight = static_cast<int>(result.metadata.Height);
+  }
 
   if (arena && arena->Owns(result.pixels)) {
     outFrame->memoryDeleter.Clear();
@@ -1277,7 +1299,9 @@ HRESULT CImageLoader::LoadToFrameFromMemory(const uint8_t *data, size_t size,
                                             int targetWidth, int targetHeight,
                                             std::wstring *pLoaderName,
                                             ImageMetadata *pMetadata,
-                                            float targetHdrHeadroomStops) {
+                                            float targetHdrHeadroomStops,
+                                            CancelPredicate checkCancel,
+                                            bool isTitanMode) {
   if (!data || !size || !outFrame)
     return E_INVALIDARG;
   (void)targetHdrHeadroomStops;
@@ -1500,7 +1524,8 @@ HRESULT CImageLoader::LoadToFrameFromMemory(const uint8_t *data, size_t size,
     ctx.targetHeight = targetHeight;
     ctx.pLoaderName = pLoaderName;
     ctx.pMetadata = pMetadata;
-    ctx.isTitanMode = false; // Cannot assume MMF; often used for archive extraction where full decode is needed
+    ctx.checkCancel = checkCancel;
+    ctx.isTitanMode = isTitanMode;
     ctx.preserveFloat = (targetWidth == 0 || targetHeight == 0);
     ctx.forceRenderFull = (targetWidth == 0 && targetHeight == 0);
     ctx.targetHdrHeadroomStops = targetHdrHeadroomStops;
@@ -1518,6 +1543,32 @@ HRESULT CImageLoader::LoadToFrameFromMemory(const uint8_t *data, size_t size,
     }
 
     if (SUCCEEDED(hrUnified) && result.pixels) {
+      // Software downscale safeguard if a unified codec ignored target dimensions
+      // (keeps Titan base layer bounded so massive canvases never blow up D2D surfaces).
+      if (targetWidth > 0 && targetHeight > 0 &&
+          result.format == PixelFormat::BGRA8888 &&
+          (result.width > targetWidth || result.height > targetHeight)) {
+        float scaleW = static_cast<float>(targetWidth) / static_cast<float>(result.width);
+        float scaleH = static_cast<float>(targetHeight) / static_cast<float>(result.height);
+        float s = (std::min)(scaleW, scaleH);
+        int finalW = (std::max)(1, static_cast<int>(result.width * s + 0.5f));
+        int finalH = (std::max)(1, static_cast<int>(result.height * s + 0.5f));
+        int finalStride = CalculateAlignedStride(finalW, 4);
+        size_t finalSize = static_cast<size_t>(finalStride) * static_cast<size_t>(finalH);
+        uint8_t *resized = ctx.allocator(finalSize);
+        if (resized) {
+          ImageLoaderSimd::ResizeAreaAverageStreaming(
+              result.pixels, result.width, result.height, result.stride,
+              resized, finalW, finalH, finalStride);
+          if (!(arena && arena->Owns(result.pixels))) {
+            _aligned_free(result.pixels);
+          }
+          result.pixels = resized;
+          result.width = finalW;
+          result.height = finalH;
+          result.stride = finalStride;
+        }
+      }
       MoveDecodeResultToFrame(result, outFrame, arena);
       QV_LOG("LoadToFrame_Memory",
              TraceLoggingString("Unified_Success", "Action"),
@@ -3090,6 +3141,91 @@ HRESULT CImageLoader::LoadRegionToFrame(
                                                tileManager, arena, checkCancel,
                                                targetWidth, targetHeight);
           }
+          return hrRegion;
+        }
+      }
+    }
+  }
+
+  // --- Strategy 1d: PSD/PSB Native Region Decoding (Raw / RLE) ---
+  if (format == L"PSD" || format == L"PSB") {
+    std::unique_ptr<QuickView::MappedFile> localMapping;
+    const uint8_t *psdData = mappedData;
+    size_t psdSize = mappedSize;
+    if (!hasPreMapped) {
+      localMapping = std::make_unique<QuickView::MappedFile>(filePath, /*forceMapOnly=*/true);
+      if (localMapping->IsValid()) {
+        psdData = localMapping->data();
+        psdSize = localMapping->size();
+      }
+    }
+
+    uint32_t origWidth = 0, origHeight = 0;
+    if (psdData && psdSize > 0 &&
+        QuickView::Codec::PsdComposite::GetDimensions(psdData, psdSize, &origWidth, &origHeight)) {
+      RegionScalePlan plan{};
+      if (BuildRegionScalePlan(srcRect, static_cast<int>(origWidth),
+                               static_cast<int>(origHeight), scale, targetWidth,
+                               targetHeight, &plan)) {
+        outFrame->width = plan.frameW;
+        outFrame->height = plan.frameH;
+        outFrame->stride = CalculateAlignedStride(plan.frameW, 4);
+        outFrame->format = PixelFormat::BGRA8888;
+        size_t totalSize = outFrame->GetBufferSize();
+        if (tileManager && totalSize <= TILE_SLAB_SIZE) {
+          outFrame->pixels = (uint8_t *)tileManager->Allocate();
+          if (outFrame->pixels) {
+            outFrame->memoryDeleter.ctx = tileManager;
+            outFrame->memoryDeleter.pfn = [](uint8_t *p, void *ctx) {
+              static_cast<QuickView::TileMemoryManager *>(ctx)->Free(p);
+            };
+          }
+        }
+        if (!outFrame->pixels) {
+          outFrame->pixels = (uint8_t *)_aligned_malloc(totalSize, 64);
+          outFrame->memoryDeleter = QuickView::MemoryDeleter::FromAlignedFree();
+        }
+        if (!outFrame->pixels) {
+          return E_OUTOFMEMORY;
+        }
+        if (plan.contentH < plan.frameH || plan.contentW < plan.frameW) {
+          memset(outFrame->pixels, 0, totalSize);
+        }
+
+        QuickView::Codec::DecodeContext psdCtx;
+        psdCtx.allocator.ctx = nullptr;
+        psdCtx.allocator.pfn = [](void *, size_t s) -> uint8_t * {
+          return static_cast<uint8_t *>(_aligned_malloc(s, 64));
+        };
+        psdCtx.targetWidth = plan.contentW;
+        psdCtx.targetHeight = plan.contentH;
+        psdCtx.checkCancel = checkCancel;
+
+        QuickView::Codec::DecodeResult roiResult;
+        HRESULT hrRegion = QuickView::Codec::PsdComposite::LoadRegion(
+            psdData, psdSize, psdCtx, roiResult,
+            plan.cropX, plan.cropY, plan.cropW, plan.cropH);
+        if (SUCCEEDED(hrRegion) && roiResult.pixels) {
+          if (roiResult.width == plan.contentW && roiResult.height == plan.contentH) {
+            const size_t rowCopyBytes = static_cast<size_t>(plan.contentW) * 4;
+            for (int y = 0; y < plan.contentH; ++y) {
+              std::memcpy(outFrame->pixels + static_cast<size_t>(y) * outFrame->stride,
+                          roiResult.pixels + static_cast<size_t>(y) * roiResult.stride,
+                          rowCopyBytes);
+            }
+          } else {
+            ImageLoaderSimd::ResizeAreaAverageStreaming(
+                roiResult.pixels, roiResult.width, roiResult.height, roiResult.stride,
+                outFrame->pixels, plan.contentW, plan.contentH, outFrame->stride);
+          }
+          _aligned_free(roiResult.pixels);
+          if (pLoaderName) {
+            *pLoaderName = hasPreMapped ? L"PSD ROI (MMF)" : L"PSD Region";
+          }
+          return S_OK;
+        } else {
+          if (roiResult.pixels) _aligned_free(roiResult.pixels);
+          outFrame->Release();
           return hrRegion;
         }
       }
@@ -7015,9 +7151,13 @@ HRESULT CImageLoader::LoadToMemory(LPCWSTR filePath, IWICBitmap **ppBitmap,
       return S_OK;
     }
 
-    // PSB path: try native composite decoder (Raw/RLE/ZIP).
+    // PSB path: only read into heap vector if reasonably sized (<= 256MB) to avoid OOM
+    // on multi-GB PSB files when MappedFile already handled the zero-copy path above.
+    std::error_code psbSizeEc;
+    const uintmax_t psbDiskSize = std::filesystem::file_size(filePath, psbSizeEc);
     std::vector<uint8_t> psdBuf;
-    if (ReadFileToVector(filePath, psdBuf)) {
+    if (!psbSizeEc && psbDiskSize > 0 && psbDiskSize <= (256ULL * 1024ULL * 1024ULL) &&
+        ReadFileToVector(filePath, psdBuf)) {
       DecodeContext decodeCtx;
       decodeCtx.allocator.pfn = [](void *, size_t s) -> uint8_t * {
         return new (std::nothrow) uint8_t[s];
@@ -9494,9 +9634,23 @@ struct HeaderInfo {
   uint32_t width = 0;
   uint32_t height = 0;
   uint16_t depth = 0;       // 8/16 supported
-  uint16_t colorMode = 0;   // 1=Gray, 3=RGB supported
+  uint16_t colorMode = 0;   // 1=Gray, 3=RGB, 4=CMYK supported
   uint16_t compression = 0; // 0=Raw, 1=RLE, 2=ZIP, 3=ZIP+prediction
   size_t imageDataOffset = 0;
+  const uint8_t *iccData = nullptr;
+  size_t iccLen = 0;
+};
+
+struct CachedPsdLayout {
+  HeaderInfo header;
+  uint16_t relevantChannels = 0;
+  // For compression == 1 (RLE): byte offset (from data) and packed length of
+  // each scanline [c * height + y] for c in [0, relevantChannels).
+  std::vector<size_t> rleRowOffsets;
+  std::vector<uint32_t> rleRowLengths;
+  // Tri-state transparency verdict shared between base decode and Titan tiles:
+  // -1 = unknown, 0 = opaque (extra channel is spot/selection), 1 = true alpha
+  std::atomic<int> trueAlphaState{-1};
 };
 
 static inline uint16_t ReadBE16(const uint8_t *p) {
@@ -9524,10 +9678,55 @@ static inline bool FitsRange(size_t offset, size_t need, size_t size) {
 }
 
 // PSD/PSB signature: "8BPS" (v1) or "8BPB" (v2, the >30000px / >2GB format).
-// Both are followed by a 2-byte version field, which the callers check too.
 static inline bool IsPsdSignature(const uint8_t *data) {
   return data[0] == '8' && data[1] == 'B' && data[2] == 'P' &&
          (data[3] == 'S' || data[3] == 'B');
+}
+
+static inline uint16_t ColorChannelsForMode(uint16_t colorMode) {
+  if (colorMode == 4) return 4; // CMYK
+  if (colorMode == 3) return 3; // RGB
+  if (colorMode == 1) return 1; // Gray
+  return 0;
+}
+
+static inline uint16_t RelevantChannelsForHeader(const HeaderInfo &h) {
+  const uint16_t base = ColorChannelsForMode(h.colorMode);
+  if (base == 0) return 0;
+  return (h.channels > base) ? static_cast<uint16_t>(base + 1) : h.channels;
+}
+
+// Extract embedded ICC profile (8BIM resource ID 1039) from Image Resources section.
+static void FindIccProfileInResources(const uint8_t *res, size_t resLen,
+                                      const uint8_t *&outData, size_t &outLen) {
+  outData = nullptr;
+  outLen = 0;
+  size_t off = 0;
+  while (off + 12 <= resLen) {
+    if (std::memcmp(res + off, "8BIM", 4) != 0)
+      break;
+    off += 4;
+    const uint16_t id = ReadBE16(res + off);
+    off += 2;
+    const uint8_t nameLen = res[off];
+    off += 1 + nameLen;
+    if (off & 1u)
+      ++off;
+    if (off + 4 > resLen)
+      break;
+    const uint32_t dataSz = ReadBE32(res + off);
+    off += 4;
+    if (dataSz > resLen - off)
+      break;
+    if (id == 1039 && dataSz >= 128) {
+      outData = res + off;
+      outLen = dataSz;
+      return;
+    }
+    off += dataSz;
+    if (off & 1u)
+      ++off;
+  }
 }
 
 static bool ParseHeader(const uint8_t *data, size_t size, HeaderInfo &out) {
@@ -9565,6 +9764,9 @@ static bool ParseHeader(const uint8_t *data, size_t size, HeaderInfo &out) {
   off += 4;
   if (!FitsRange(off, imageResLen, size))
     return false;
+  if (imageResLen >= 12) {
+    FindIccProfileInResources(data + off, imageResLen, out.iccData, out.iccLen);
+  }
   off += static_cast<size_t>(imageResLen);
 
   uint64_t layerMaskLen = 0;
@@ -9591,7 +9793,132 @@ static bool ParseHeader(const uint8_t *data, size_t size, HeaderInfo &out) {
   return true;
 }
 
+static bool IsSupportedHeader(const HeaderInfo &header) {
+  const bool supportedColorMode =
+      (header.colorMode == 3 || header.colorMode == 1 || header.colorMode == 4);
+  const bool supportedDepth = (header.depth == 8 || header.depth == 16);
+  const bool supportedCompression =
+      (header.compression == 0 || header.compression == 1 ||
+       header.compression == 2 ||
+       (header.compression == 3 && header.depth == 8));
+  if (!supportedColorMode || !supportedDepth || !supportedCompression)
+    return false;
+  if (header.channels < ColorChannelsForMode(header.colorMode))
+    return false;
+  return true;
+}
 
+// Thread-safe 4-slot LRU cache for parsed PSD header + RLE scanline offset table.
+// Eliminates re-scanning the RLE byte-count table on every Titan 512x512 tile.
+static bool GetCachedPsdLayout(const uint8_t *data, size_t size,
+                               std::shared_ptr<CachedPsdLayout> &outLayout) {
+  if (!data || size < 26)
+    return false;
+  uint64_t sig = 14695981039346656037ULL;
+  const size_t headN = (std::min<size_t>)(size, 64);
+  for (size_t i = 0; i < headN; ++i) {
+    sig ^= data[i];
+    sig *= 1099511628211ULL;
+  }
+
+  struct Slot {
+    const uint8_t *ptr = nullptr;
+    size_t size = 0;
+    uint64_t sig = 0;
+    std::shared_ptr<CachedPsdLayout> layout;
+  };
+  static std::mutex s_cacheMutex;
+  static std::vector<Slot> s_cache;
+
+  {
+    std::lock_guard<std::mutex> lock(s_cacheMutex);
+    for (const auto &slot : s_cache) {
+      if (slot.ptr == data && slot.size == size && slot.sig == sig &&
+          slot.layout) {
+        outLayout = slot.layout;
+        return true;
+      }
+    }
+  }
+
+  auto built = std::make_shared<CachedPsdLayout>();
+  if (!ParseHeader(data, size, built->header))
+    return false;
+  built->relevantChannels = RelevantChannelsForHeader(built->header);
+
+  // Precompute RLE scanline byte offsets only for the relevant channels.
+  if (built->header.compression == 1 && built->relevantChannels > 0) {
+    const uint64_t totalRows = static_cast<uint64_t>(built->header.channels) *
+                               static_cast<uint64_t>(built->header.height);
+    const size_t rleLenField = (built->header.version == 2) ? 4u : 2u;
+    const size_t compOff = built->header.imageDataOffset + 2;
+    if (totalRows > (std::numeric_limits<size_t>::max() / rleLenField))
+      return false;
+    const size_t tableBytes = static_cast<size_t>(totalRows) * rleLenField;
+    if (!FitsRange(compOff, tableBytes, size))
+      return false;
+
+    const uint64_t relRows = static_cast<uint64_t>(built->relevantChannels) *
+                             static_cast<uint64_t>(built->header.height);
+    if (relRows > 64ULL * 1024ULL * 1024ULL)
+      return false;
+    built->rleRowOffsets.resize(static_cast<size_t>(relRows));
+    built->rleRowLengths.resize(static_cast<size_t>(relRows));
+
+    const uint8_t *lenTable = data + compOff;
+    size_t curOff = compOff + tableBytes;
+    for (uint64_t idx = 0; idx < relRows; ++idx) {
+      const uint8_t *lp = lenTable + static_cast<size_t>(idx) * rleLenField;
+      const uint32_t packedLen =
+          (rleLenField == 2u) ? ReadBE16(lp) : ReadBE32(lp);
+      if (curOff > size || packedLen > size - curOff)
+        return false;
+      built->rleRowOffsets[static_cast<size_t>(idx)] = curOff;
+      built->rleRowLengths[static_cast<size_t>(idx)] = packedLen;
+      curOff += packedLen;
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(s_cacheMutex);
+    for (auto &slot : s_cache) {
+      if (slot.ptr == data && slot.size == size && slot.sig == sig) {
+        slot.layout = built;
+        outLayout = built;
+        return true;
+      }
+    }
+    if (s_cache.size() >= 4)
+      s_cache.erase(s_cache.begin());
+    s_cache.push_back({data, size, sig, built});
+  }
+  outLayout = std::move(built);
+  return true;
+}
+
+static bool GetDimensions(const uint8_t *data, size_t size,
+                          uint32_t *outWidth, uint32_t *outHeight) {
+  if (!data || size < 26 || !IsPsdSignature(data))
+    return false;
+  const uint16_t version = ReadBE16(data + 4);
+  if (version != 1 && version != 2)
+    return false;
+  const uint32_t h = ReadBE32(data + 14);
+  const uint32_t w = ReadBE32(data + 18);
+  if (w == 0 || h == 0)
+    return false;
+  if (outWidth) *outWidth = w;
+  if (outHeight) *outHeight = h;
+  return true;
+}
+
+static bool CanNativeRegion(const uint8_t *data, size_t size) {
+  std::shared_ptr<CachedPsdLayout> layout;
+  if (!GetCachedPsdLayout(data, size, layout) || !layout)
+    return false;
+  const auto &h = layout->header;
+  return IsSupportedHeader(h) && (h.compression == 0 || h.compression == 1);
+}
 
 static bool DecodePackBitsRow(const uint8_t *src, size_t srcSize, uint8_t *dst,
                               size_t dstSize) {
@@ -9630,6 +9957,112 @@ static inline uint8_t Sample16To8Bit(const uint8_t *row, uint32_t srcX) {
   if (val > 32768) val = 32768;
   // Map [0, 32768] -> [0, 255] with rounding
   return static_cast<uint8_t>((val * 255 + 16384) / 32768);
+}
+
+static inline uint8_t SampleCmyk16ToInk8(const uint8_t *row, uint32_t srcX) {
+  // Photoshop 16-bit CMYK stores 0xFFFF = 0% ink (white), 0x0000 = 100% ink.
+  const size_t offset = static_cast<size_t>(srcX) * 2;
+  return static_cast<uint8_t>(255u - row[offset]);
+}
+
+static inline uint8_t SampleAlpha16To8(const uint8_t *row, uint32_t srcX) {
+  const size_t offset = static_cast<size_t>(srcX) * 2;
+  return row[offset];
+}
+
+// Assemble one complete BGRA output row from already-decoded planar channel rows.
+// Single linear write pass over dstRow eliminates 4x full-frame cache misses.
+static void PackPlanarChannelsToBgraRow(
+    uint8_t *dstRow, const std::vector<uint32_t> &srcXForOut,
+    const uint8_t *const *chRows, uint16_t numCh, uint16_t depth,
+    uint16_t colorMode, const QuickView::MiniTiff::CmykIccXform *cmykXform,
+    std::vector<uint8_t> &cmykScratch) {
+  const size_t outW = srcXForOut.size();
+  if (colorMode == 3) {
+    const uint8_t *rRow = chRows[0];
+    const uint8_t *gRow = chRows[1];
+    const uint8_t *bRow = chRows[2];
+    const uint8_t *aRow = (numCh >= 4) ? chRows[3] : nullptr;
+    if (depth == 16) {
+      for (size_t ox = 0; ox < outW; ++ox) {
+        const uint32_t sx = srcXForOut[ox];
+        dstRow[ox * 4 + 0] = Sample16To8Bit(bRow, sx);
+        dstRow[ox * 4 + 1] = Sample16To8Bit(gRow, sx);
+        dstRow[ox * 4 + 2] = Sample16To8Bit(rRow, sx);
+        dstRow[ox * 4 + 3] = aRow ? Sample16To8Bit(aRow, sx) : 255u;
+      }
+    } else {
+      for (size_t ox = 0; ox < outW; ++ox) {
+        const uint32_t sx = srcXForOut[ox];
+        dstRow[ox * 4 + 0] = bRow[sx];
+        dstRow[ox * 4 + 1] = gRow[sx];
+        dstRow[ox * 4 + 2] = rRow[sx];
+        dstRow[ox * 4 + 3] = aRow ? aRow[sx] : 255u;
+      }
+    }
+  } else if (colorMode == 1) {
+    const uint8_t *gRow = chRows[0];
+    const uint8_t *aRow = (numCh >= 2) ? chRows[1] : nullptr;
+    if (depth == 16) {
+      for (size_t ox = 0; ox < outW; ++ox) {
+        const uint32_t sx = srcXForOut[ox];
+        const uint8_t v = Sample16To8Bit(gRow, sx);
+        dstRow[ox * 4 + 0] = v;
+        dstRow[ox * 4 + 1] = v;
+        dstRow[ox * 4 + 2] = v;
+        dstRow[ox * 4 + 3] = aRow ? Sample16To8Bit(aRow, sx) : 255u;
+      }
+    } else {
+      for (size_t ox = 0; ox < outW; ++ox) {
+        const uint32_t sx = srcXForOut[ox];
+        const uint8_t v = gRow[sx];
+        dstRow[ox * 4 + 0] = v;
+        dstRow[ox * 4 + 1] = v;
+        dstRow[ox * 4 + 2] = v;
+        dstRow[ox * 4 + 3] = aRow ? aRow[sx] : 255u;
+      }
+    }
+  } else if (colorMode == 4) {
+    // CMYK: Photoshop stores inverted ink values (255 = 0% ink / white, 0 = 100% ink).
+    const uint8_t *cRow = chRows[0];
+    const uint8_t *mRow = chRows[1];
+    const uint8_t *yRow = chRows[2];
+    const uint8_t *kRow = chRows[3];
+    const uint8_t *aRow = (numCh >= 5) ? chRows[4] : nullptr;
+    const size_t need = outW * 4u;
+    if (cmykScratch.size() < need)
+      cmykScratch.resize(need);
+    if (depth == 16) {
+      for (size_t ox = 0; ox < outW; ++ox) {
+        const uint32_t sx = srcXForOut[ox];
+        cmykScratch[ox * 4 + 0] = SampleCmyk16ToInk8(cRow, sx);
+        cmykScratch[ox * 4 + 1] = SampleCmyk16ToInk8(mRow, sx);
+        cmykScratch[ox * 4 + 2] = SampleCmyk16ToInk8(yRow, sx);
+        cmykScratch[ox * 4 + 3] = SampleCmyk16ToInk8(kRow, sx);
+      }
+    } else {
+      for (size_t ox = 0; ox < outW; ++ox) {
+        const uint32_t sx = srcXForOut[ox];
+        cmykScratch[ox * 4 + 0] = static_cast<uint8_t>(255u - cRow[sx]);
+        cmykScratch[ox * 4 + 1] = static_cast<uint8_t>(255u - mRow[sx]);
+        cmykScratch[ox * 4 + 2] = static_cast<uint8_t>(255u - yRow[sx]);
+        cmykScratch[ox * 4 + 3] = static_cast<uint8_t>(255u - kRow[sx]);
+      }
+    }
+    QuickView::MiniTiff::ConvertCmykToBgra(
+        cmykScratch.data(), dstRow, static_cast<int>(outW), 4, false, false,
+        cmykXform ? cmykXform->xform : nullptr,
+        cmykXform ? cmykXform->lut.get() : nullptr);
+    if (aRow) {
+      if (depth == 16) {
+        for (size_t ox = 0; ox < outW; ++ox)
+          dstRow[ox * 4 + 3] = SampleAlpha16To8(aRow, srcXForOut[ox]);
+      } else {
+        for (size_t ox = 0; ox < outW; ++ox)
+          dstRow[ox * 4 + 3] = aRow[srcXForOut[ox]];
+      }
+    }
+  }
 }
 
 static void WriteChannelToBgraRow(uint8_t *dstRow,
@@ -9686,34 +10119,95 @@ static void WriteChannelToBgraRow(uint8_t *dstRow,
   }
 }
 
+static void FinalizePsdAlpha(uint8_t *pixels, uint32_t outW, uint32_t outH,
+                             int stride, uint16_t colorMode, uint16_t channels,
+                             CachedPsdLayout *layout, bool forceFromCache) {
+  const uint16_t baseCh = ColorChannelsForMode(colorMode);
+  if (channels <= baseCh)
+    return;
+
+  bool hasTransparency = false;
+  const int cachedState = layout ? layout->trueAlphaState.load(std::memory_order_acquire) : -1;
+  if (forceFromCache && cachedState >= 0) {
+    hasTransparency = (cachedState == 1);
+  } else {
+    size_t zeroAlphaCount = 0;
+    size_t zeroAlphaButNotEmptyCount = 0;
+    const bool isColor = (colorMode == 3 || colorMode == 4);
+
+    for (uint32_t y = 0; y < outH; ++y) {
+      const uint8_t *row = pixels + static_cast<size_t>(y) * stride;
+      for (uint32_t x = 0; x < outW; ++x) {
+        const uint8_t a = row[x * 4 + 3];
+        if (a == 0) {
+          ++zeroAlphaCount;
+          if (isColor) {
+            if (row[x * 4 + 2] != 255 || row[x * 4 + 1] != 255 ||
+                row[x * 4 + 0] != 255) {
+              ++zeroAlphaButNotEmptyCount;
+            }
+          } else {
+            if (row[x * 4 + 0] != 255) {
+              ++zeroAlphaButNotEmptyCount;
+            }
+          }
+        }
+      }
+    }
+
+    if (zeroAlphaCount > 0) {
+      const size_t maxLeak =
+          (std::max)(static_cast<size_t>(50), zeroAlphaCount / 50);
+      if (zeroAlphaButNotEmptyCount <= maxLeak) {
+        hasTransparency = true;
+      }
+    }
+    if (layout && !forceFromCache) {
+      layout->trueAlphaState.store(hasTransparency ? 1 : 0, std::memory_order_release);
+    }
+  }
+
+  if (!hasTransparency) {
+    unsigned hw = std::thread::hardware_concurrency();
+    unsigned nThreads = (outH > 640) ? (std::min<unsigned>)(hw ? hw : 4u, 8u) : 1u;
+    if (nThreads <= 1) {
+      for (uint32_t y = 0; y < outH; ++y) {
+        uint8_t *row = pixels + static_cast<size_t>(y) * stride;
+        for (uint32_t x = 0; x < outW; ++x)
+          row[x * 4 + 3] = 255;
+      }
+    } else {
+      std::vector<std::thread> pool;
+      pool.reserve(nThreads);
+      for (unsigned t = 0; t < nThreads; ++t) {
+        pool.emplace_back([&, t]() {
+          const uint32_t y0 = (outH * t) / nThreads;
+          const uint32_t y1 = (outH * (t + 1)) / nThreads;
+          for (uint32_t y = y0; y < y1; ++y) {
+            uint8_t *row = pixels + static_cast<size_t>(y) * stride;
+            for (uint32_t x = 0; x < outW; ++x)
+              row[x * 4 + 3] = 255;
+          }
+        });
+      }
+      for (auto &th : pool)
+        th.join();
+    }
+  } else {
+    ImageLoaderSimd::PremultiplyAlpha(pixels, outW, outH, stride);
+  }
+}
+
 // Canvas limit (in pixels) above which a scaled request on a ZIP-compressed PSD
 // falls back to the embedded preview instead of inflating every scanline.
-//
-// Measured on synthetic ZIP PSDs (tools/psd_thumb_time.py): the inflate costs
-// ~4ms per megapixel of canvas, on top of a ~28ms process/loader baseline --
-// 17MP = 99ms, 36MP = 181ms. 60MP therefore keeps a worst-case thumbnail near
-// 0.25s while covering real 300dpi artwork (an A3 sheet is ~17MP).
 static const uint64_t kZipScaledPixelBudget = 60000000ull;
 
 // [PSD-ZIP] Row-at-a-time inflate for the image-data section.
-//
-// Photoshop writes compression 2 (ZIP) and 3 (ZIP+prediction) in either of two
-// framings, and both are legal in the wild:
-//   a) one independent deflate stream per scanline (the row-length table is
-//      then the only way to walk it), or
-//   b) a single continuous stream covering every scanline.
-// This reader is deliberately "greedy": it inflates straight from the mapped
-// view without trusting the row-length table, and whenever a stream reports
-// Z_STREAM_END while bytes remain it calls inflateReset() and keeps going from
-// exactly where the previous stream stopped. Framing (b) simply never hits
-// Z_STREAM_END before the last row, so one code path covers both.
 class ZipRowReader {
 public:
   ZipRowReader(const uint8_t *src, size_t avail)
       : begin_(src), cursor_(src), end_(src + avail) {
     std::memset(&zs_, 0, sizeof(zs_));
-    // 15 = zlib-wrapped deflate, the framing Photoshop writes. Some third-party
-    // writers emit raw deflate; ReadRow() retries once with -15 in that case.
     inited_ = (inflateInit2(&zs_, 15) == Z_OK);
   }
 
@@ -9734,7 +10228,7 @@ public:
     while (zs_.avail_out > 0) {
       if (zs_.avail_in == 0) {
         if (cursor_ >= end_)
-          return false; // truncated payload
+          return false;
         size_t chunk = static_cast<size_t>(end_ - cursor_);
         if (chunk > kChunkBytes)
           chunk = kChunkBytes;
@@ -9750,9 +10244,7 @@ public:
       if (ret == Z_STREAM_END) {
         producedAny_ = true;
         if (zs_.avail_out == 0)
-          break; // row complete; the next call resumes from the leftover bytes
-        // A stream ended mid-row -> per-row framing. Re-arm and keep feeding
-        // from whatever the previous stream left unconsumed.
+          break;
         if (zs_.avail_in == 0 && cursor_ >= end_)
           return false;
         if (inflateReset(&zs_) != Z_OK)
@@ -9760,9 +10252,6 @@ public:
         continue;
       }
 
-      // Z_DATA_ERROR on the very first row with an all-new stream is the
-      // signature of raw-deflate data: rewind and retry without the zlib
-      // header wrapper.
       if (!producedAny_ && !rawRetried_ && (ret == Z_DATA_ERROR ||
                                             ret == Z_NEED_DICT)) {
         rawRetried_ = true;
@@ -9784,7 +10273,7 @@ public:
   }
 
 private:
-  static const size_t kChunkBytes = 1u << 20; // keep avail_in inside uInt range
+  static const size_t kChunkBytes = 1u << 20;
 
   z_stream zs_;
   const uint8_t *begin_;
@@ -9795,30 +10284,27 @@ private:
   bool rawRetried_ = false;
 };
 
-// Undo the PNG-style row filters PSD uses with compression == 3. Each scanline
-// of each channel is filtered on its own, so `prevRow` is the previous
-// reconstructed row of the same channel and bpp == 1 (8-bit planes only).
 static bool UnfilterPredictionRow(uint8_t *row, const uint8_t *prevRow,
                                   size_t rowBytes, uint8_t filterType) {
   switch (filterType) {
-  case 0: // None
+  case 0:
     return true;
-  case 1: // Horizontal differencing
+  case 1:
     for (size_t i = 1; i < rowBytes; ++i)
       row[i] = static_cast<uint8_t>(row[i] + row[i - 1]);
     return true;
-  case 2: // Up
+  case 2:
     for (size_t i = 0; i < rowBytes; ++i)
       row[i] = static_cast<uint8_t>(row[i] + prevRow[i]);
     return true;
-  case 3: { // Average of the reconstructed left neighbour and the row above
+  case 3: {
     for (size_t i = 0; i < rowBytes; ++i) {
       const uint32_t left = (i > 0) ? row[i - 1] : 0u;
       row[i] = static_cast<uint8_t>(row[i] + ((left + prevRow[i]) >> 1));
     }
     return true;
   }
-  case 4: { // Paeth predictor
+  case 4: {
     for (size_t i = 0; i < rowBytes; ++i) {
       const int a = (i > 0) ? static_cast<int>(row[i - 1]) : 0;
       const int b = static_cast<int>(prevRow[i]);
@@ -9841,41 +10327,220 @@ static bool UnfilterPredictionRow(uint8_t *row, const uint8_t *prevRow,
   }
 }
 
-static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
-                    DecodeResult &result) {
-  HeaderInfo header;
-  if (!ParseHeader(data, size, header))
+// Shared multi-threaded Raw / RLE row decoder for both full/scaled Load() and
+// Titan LoadRegion(). Only touches scanlines in srcYForOut and channels < relCh.
+static HRESULT DecodeRawOrRleRows(
+    const uint8_t *data, size_t size, const CachedPsdLayout &layout,
+    const std::vector<uint32_t> &srcXForOut,
+    const std::vector<uint32_t> &srcYForOut, uint8_t *pixels, int stride,
+    const DecodeContext &ctx,
+    const QuickView::MiniTiff::CmykIccXform *cmykXform, bool allowParallel) {
+  const HeaderInfo &header = layout.header;
+  const uint16_t relCh = layout.relevantChannels;
+  if (relCh == 0 || relCh > 5)
     return E_FAIL;
 
-  // [Diag] QV_PSD_DEBUG=1 -> stderr, same env-gated style as QV_TIME_CDR.
-  // One line per attempt: what the composite looks like, what size was asked
-  // for, and (for ZIP) whether the canvas blew the scaled-request budget.
+  const uint32_t outH = static_cast<uint32_t>(srcYForOut.size());
+  const size_t rowBytes =
+      static_cast<size_t>(header.width) * ((header.depth == 16) ? 2u : 1u);
+  const size_t planeBytes = rowBytes * static_cast<size_t>(header.height);
+  const size_t compOff = header.imageDataOffset + 2;
+
+  if (header.compression == 0) {
+    const uint64_t needBytes = static_cast<uint64_t>(relCh) * planeBytes;
+    if (needBytes > static_cast<uint64_t>(size - compOff))
+      return E_FAIL;
+  } else if (header.compression == 1) {
+    if (layout.rleRowOffsets.size() < static_cast<size_t>(relCh) * header.height)
+      return E_FAIL;
+  } else {
+    return E_NOTIMPL;
+  }
+
+  std::atomic<bool> failed{false};
+  std::atomic<bool> cancelled{false};
+
+  auto decodeRange = [&](uint32_t oyBegin, uint32_t oyEnd) {
+    std::vector<uint8_t> rleDecoded;
+    if (header.compression == 1)
+      rleDecoded.resize(rowBytes * relCh);
+    std::vector<uint8_t> cmykScratch;
+    const uint8_t *chPtrs[5] = {};
+
+    for (uint32_t oy = oyBegin; oy < oyEnd; ++oy) {
+      if (failed.load(std::memory_order_relaxed) ||
+          cancelled.load(std::memory_order_relaxed))
+        return;
+      if (ctx.checkCancel && ((oy - oyBegin) & 63u) == 0 && ctx.checkCancel()) {
+        cancelled.store(true, std::memory_order_relaxed);
+        return;
+      }
+
+      const uint32_t sy = srcYForOut[oy];
+      if (header.compression == 0) {
+        for (uint16_t c = 0; c < relCh; ++c) {
+          chPtrs[c] = data + compOff + static_cast<size_t>(c) * planeBytes +
+                      static_cast<size_t>(sy) * rowBytes;
+        }
+      } else {
+        for (uint16_t c = 0; c < relCh; ++c) {
+          const size_t idx =
+              static_cast<size_t>(c) * static_cast<size_t>(header.height) + sy;
+          const size_t off = layout.rleRowOffsets[idx];
+          const uint32_t len = layout.rleRowLengths[idx];
+          uint8_t *dstCh = rleDecoded.data() + static_cast<size_t>(c) * rowBytes;
+          if (!DecodePackBitsRow(data + off, len, dstCh, rowBytes)) {
+            failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+          chPtrs[c] = dstCh;
+        }
+      }
+
+      uint8_t *dstRow = pixels + static_cast<size_t>(oy) * stride;
+      PackPlanarChannelsToBgraRow(dstRow, srcXForOut, chPtrs, relCh,
+                                  header.depth, header.colorMode, cmykXform,
+                                  cmykScratch);
+    }
+  };
+
+  unsigned hw = std::thread::hardware_concurrency();
+  unsigned nThreads = (allowParallel && outH >= 128)
+                          ? (std::min<unsigned>)(hw ? hw : 4u, 8u)
+                          : 1u;
+  if (nThreads > outH / 32u)
+    nThreads = (std::max)(1u, outH / 32u);
+
+  if (nThreads <= 1) {
+    decodeRange(0, outH);
+  } else {
+    std::vector<std::thread> pool;
+    pool.reserve(nThreads);
+    for (unsigned t = 0; t < nThreads; ++t) {
+      const uint32_t y0 = (outH * t) / nThreads;
+      const uint32_t y1 = (outH * (t + 1)) / nThreads;
+      pool.emplace_back([&, y0, y1]() { decodeRange(y0, y1); });
+    }
+    for (auto &th : pool)
+      th.join();
+  }
+
+  if (cancelled.load(std::memory_order_relaxed))
+    return E_ABORT;
+  if (failed.load(std::memory_order_relaxed))
+    return E_FAIL;
+  return S_OK;
+}
+
+static HRESULT LoadRegion(const uint8_t *data, size_t size,
+                          const DecodeContext &ctx, DecodeResult &result,
+                          int cropX, int cropY, int cropW, int cropH) {
+  std::shared_ptr<CachedPsdLayout> layout;
+  if (!GetCachedPsdLayout(data, size, layout) || !layout)
+    return E_FAIL;
+  const HeaderInfo &header = layout->header;
+  if (!IsSupportedHeader(header))
+    return E_NOTIMPL;
+  if (header.compression != 0 && header.compression != 1)
+    return E_NOTIMPL;
+
+  cropX = (std::max)(0, cropX);
+  cropY = (std::max)(0, cropY);
+  cropW = (std::min)(cropW, static_cast<int>(header.width) - cropX);
+  cropH = (std::min)(cropH, static_cast<int>(header.height) - cropY);
+  if (cropW <= 0 || cropH <= 0)
+    return E_INVALIDARG;
+
+  uint32_t outW = static_cast<uint32_t>(cropW);
+  uint32_t outH = static_cast<uint32_t>(cropH);
+  if (ctx.targetWidth > 0 && ctx.targetHeight > 0 &&
+      (cropW > ctx.targetWidth || cropH > ctx.targetHeight)) {
+    const double scale =
+        (std::min)(static_cast<double>(ctx.targetWidth) / cropW,
+                   static_cast<double>(ctx.targetHeight) / cropH);
+    if (scale > 0.0 && scale < 1.0) {
+      outW = (std::max)(1u, static_cast<uint32_t>(cropW * scale + 0.5));
+      outH = (std::max)(1u, static_cast<uint32_t>(cropH * scale + 0.5));
+    }
+  }
+
+  const int stride = CalculateSIMDAlignedStride(static_cast<int>(outW), 4);
+  if (stride <= 0)
+    return E_FAIL;
+  const size_t totalSize =
+      static_cast<size_t>(stride) * static_cast<size_t>(outH);
+  uint8_t *pixels = ctx.allocator(totalSize);
+  if (!pixels)
+    return E_OUTOFMEMORY;
+
+  std::vector<uint32_t> srcXForOut(outW);
+  for (uint32_t ox = 0; ox < outW; ++ox) {
+    uint32_t sx = static_cast<uint32_t>(cropX) +
+                  static_cast<uint32_t>((static_cast<uint64_t>(ox) * cropW) / outW);
+    if (sx >= header.width)
+      sx = header.width - 1;
+    srcXForOut[ox] = sx;
+  }
+
+  std::vector<uint32_t> srcYForOut(outH);
+  for (uint32_t oy = 0; oy < outH; ++oy) {
+    uint32_t sy = static_cast<uint32_t>(cropY) +
+                  static_cast<uint32_t>((static_cast<uint64_t>(oy) * cropH) / outH);
+    if (sy >= header.height)
+      sy = header.height - 1;
+    srcYForOut[oy] = sy;
+  }
+
+  QuickView::MiniTiff::CmykIccXform cmykXform;
+  if (header.colorMode == 4) {
+    cmykXform.Build(header.iccData, header.iccLen);
+  }
+
+  // Small tiles (<= 640px) are already parallelized across HeavyLanePool workers.
+  HRESULT hr = DecodeRawOrRleRows(
+      data, size, *layout, srcXForOut, srcYForOut, pixels, stride, ctx,
+      (header.colorMode == 4) ? &cmykXform : nullptr, /*allowParallel=*/(outH > 640));
+  if (FAILED(hr))
+    return hr;
+
+  FinalizePsdAlpha(pixels, outW, outH, stride, header.colorMode,
+                   header.channels, layout.get(), /*forceFromCache=*/true);
+
+  result.pixels = pixels;
+  result.width = static_cast<int>(outW);
+  result.height = static_cast<int>(outH);
+  result.stride = stride;
+  result.format = PixelFormat::BGRA8888;
+  result.success = true;
+  result.metadata.Format = (header.version == 2) ? L"PSB" : L"PSD";
+  result.metadata.LoaderName =
+      (header.version == 2) ? L"PSB ROI" : L"PSD ROI";
+  result.metadata.Width = header.width;
+  result.metadata.Height = header.height;
+  return S_OK;
+}
+
+static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
+                    DecodeResult &result) {
+  std::shared_ptr<CachedPsdLayout> layout;
+  if (!GetCachedPsdLayout(data, size, layout) || !layout)
+    return E_FAIL;
+  const HeaderInfo &header = layout->header;
+
   static const bool qvPsdDebug =
       GetEnvironmentVariableW(L"QV_PSD_DEBUG", nullptr, 0) > 0;
   if (qvPsdDebug)
     fwprintf(stderr,
-             L"[psd] comp=%u canvas=%ux%u depth=%u mode=%u target=%dx%d\n",
+             L"[psd] comp=%u canvas=%ux%u depth=%u mode=%u ch=%u target=%dx%d\n",
              header.compression, header.width, header.height, header.depth,
-             header.colorMode, ctx.targetWidth, ctx.targetHeight);
+             header.colorMode, header.channels, ctx.targetWidth, ctx.targetHeight);
 
-  const bool supportedColorMode =
-      (header.colorMode == 3 || header.colorMode == 1);
-  const bool supportedDepth = (header.depth == 8 || header.depth == 16);
-  const bool supportedCompression =
-      (header.compression == 0 || header.compression == 1 ||
-       header.compression == 2 ||
-       (header.compression == 3 && header.depth == 8));
-  if (!supportedColorMode || !supportedDepth || !supportedCompression)
+  if (!IsSupportedHeader(header))
     return E_NOTIMPL;
 
-  // ZIP has no random access: unlike Raw/RLE we cannot skip the rows that fall
-  // outside the requested thumbnail, so every scanline of every channel gets
-  // inflated. Cap the canvas for scaled requests so a huge ZIP PSD keeps using
-  // the old embedded-preview path instead of spending seconds on a 300px tile;
-  // the full-resolution path (main view) is deliberately uncapped, because
-  // there the alternative is showing a 256px preview blown up to the screen.
   const bool scaledRequest = (ctx.targetWidth > 0 || ctx.targetHeight > 0);
-  if ((header.compression == 2 || header.compression == 3) && scaledRequest) {
+  if ((header.compression == 2 || header.compression == 3) && scaledRequest &&
+      !ctx.isTitanMode) {
     const uint64_t canvasPixels =
         static_cast<uint64_t>(header.width) * static_cast<uint64_t>(header.height);
     if (canvasPixels > kZipScaledPixelBudget) {
@@ -9886,11 +10551,6 @@ static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
       return kPsdScaledOverBudget;
     }
   }
-
-  if (header.colorMode == 3 && header.channels < 3)
-    return E_FAIL;
-  if (header.colorMode == 1 && header.channels < 1)
-    return E_FAIL;
 
   uint32_t outW = header.width;
   uint32_t outH = header.height;
@@ -9921,14 +10581,6 @@ static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
   if (!pixels)
     return E_OUTOFMEMORY;
 
-  std::memset(pixels, 0, totalSize);
-  for (uint32_t y = 0; y < outH; ++y) {
-    uint8_t *row = pixels + static_cast<size_t>(y) * stride;
-    for (uint32_t x = 0; x < outW; ++x) {
-      row[static_cast<size_t>(x) * 4 + 3] = 255;
-    }
-  }
-
   std::vector<uint32_t> srcXForOut(outW);
   for (uint32_t ox = 0; ox < outW; ++ox) {
     uint32_t sx = static_cast<uint32_t>(
@@ -9938,96 +10590,31 @@ static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
     srcXForOut[ox] = sx;
   }
 
-  std::vector<int32_t> srcYToOut(header.height, -1);
-  for (uint32_t oy = 0; oy < outH; ++oy) {
-    uint32_t sy = static_cast<uint32_t>(
-        (static_cast<uint64_t>(oy) * header.height) / outH);
-    if (sy >= header.height)
-      sy = header.height - 1;
-    srcYToOut[sy] = static_cast<int32_t>(oy);
+  QuickView::MiniTiff::CmykIccXform cmykXform;
+  if (header.colorMode == 4) {
+    cmykXform.Build(header.iccData, header.iccLen);
   }
 
-  const size_t rowBytes =
-      static_cast<size_t>(header.width) * ((header.depth == 16) ? 2u : 1u);
-  const size_t compressionOffset = header.imageDataOffset + 2;
-
-  const auto isRelevantChannel = [&](uint16_t c) -> bool {
-    if (header.colorMode == 3)
-      return c < 4; // Always decode alpha to inspect its transparency details at runtime
-    if (header.colorMode == 1)
-      return c < 2;
-    return false;
-  };
-
-  if (header.compression == 0) {
-    if (!FitsRange(compressionOffset, 0, size))
-      return E_FAIL;
-    const uint8_t *ptr = data + compressionOffset;
-    const uint8_t *end = data + size;
-
-    for (uint16_t c = 0; c < header.channels; ++c) {
-      for (uint32_t sy = 0; sy < header.height; ++sy) {
-        if (ctx.checkCancel && (sy % 128 == 0) && ctx.checkCancel())
-          return E_ABORT;
-        if (ptr > end || rowBytes > static_cast<size_t>(end - ptr))
-          return E_FAIL;
-
-        const int32_t oy = srcYToOut[sy];
-        if (oy >= 0 && isRelevantChannel(c)) {
-          uint8_t *dstRow = pixels + static_cast<size_t>(oy) * stride;
-          WriteChannelToBgraRow(dstRow, srcXForOut, ptr, header.depth,
-                                header.colorMode, c);
-        }
-        ptr += rowBytes;
-      }
+  if (header.compression == 0 || header.compression == 1) {
+    std::vector<uint32_t> srcYForOut(outH);
+    for (uint32_t oy = 0; oy < outH; ++oy) {
+      uint32_t sy = static_cast<uint32_t>(
+          (static_cast<uint64_t>(oy) * header.height) / outH);
+      if (sy >= header.height)
+        sy = header.height - 1;
+      srcYForOut[oy] = sy;
     }
-  } else if (header.compression == 1) {
-    const uint64_t numRows = static_cast<uint64_t>(header.channels) *
-                             static_cast<uint64_t>(header.height);
-    const size_t rleLenField = (header.version == 2) ? 4u : 2u;
-    if (numRows > (std::numeric_limits<size_t>::max() / rleLenField))
-      return E_FAIL;
-    const size_t rleTableBytes = static_cast<size_t>(numRows) * rleLenField;
-    if (!FitsRange(compressionOffset, rleTableBytes, size))
-      return E_FAIL;
 
-    const uint8_t *rleLenTable = data + compressionOffset;
-    const uint8_t *compPtr = rleLenTable + rleTableBytes;
-    const uint8_t *end = data + size;
-    std::vector<uint8_t> decodedRow(rowBytes);
-
-    for (uint16_t c = 0; c < header.channels; ++c) {
-      for (uint32_t sy = 0; sy < header.height; ++sy) {
-        if (ctx.checkCancel && (sy % 128 == 0) && ctx.checkCancel())
-          return E_ABORT;
-
-        const uint64_t idx = static_cast<uint64_t>(c) * header.height + sy;
-        const uint8_t *lenPtr =
-            rleLenTable + static_cast<size_t>(idx) * rleLenField;
-        const uint32_t packedLen =
-            (rleLenField == 2) ? ReadBE16(lenPtr) : ReadBE32(lenPtr);
-
-        if (compPtr > end || packedLen > static_cast<uint32_t>(end - compPtr))
-          return E_FAIL;
-
-        const int32_t oy = srcYToOut[sy];
-        if (oy >= 0 && isRelevantChannel(c)) {
-          if (!DecodePackBitsRow(compPtr, packedLen, decodedRow.data(),
-                                 rowBytes))
-            return E_FAIL;
-          uint8_t *dstRow = pixels + static_cast<size_t>(oy) * stride;
-          WriteChannelToBgraRow(dstRow, srcXForOut, decodedRow.data(),
-                                header.depth, header.colorMode, c);
-        }
-
-        compPtr += packedLen;
-      }
-    }
+    HRESULT hr = DecodeRawOrRleRows(
+        data, size, *layout, srcXForOut, srcYForOut, pixels, stride, ctx,
+        (header.colorMode == 4) ? &cmykXform : nullptr, /*allowParallel=*/true);
+    if (FAILED(hr))
+      return hr;
   } else {
-    // compression == 2 (ZIP) / 3 (ZIP with prediction). The row-length table
-    // only locates where the deflate payload starts; the scanlines themselves
-    // are recovered by the greedy reader, which copes with per-row and
-    // continuous stream framing alike.
+    // compression == 2 (ZIP) / 3 (ZIP with prediction).
+    const size_t rowBytes =
+        static_cast<size_t>(header.width) * ((header.depth == 16) ? 2u : 1u);
+    const size_t compressionOffset = header.imageDataOffset + 2;
     const uint64_t numRows = static_cast<uint64_t>(header.channels) *
                              static_cast<uint64_t>(header.height);
     const size_t lenField = (header.version == 2) ? 4u : 2u;
@@ -10043,12 +10630,43 @@ static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
     if (!reader.IsValid())
       return E_FAIL;
 
+    std::vector<int32_t> srcYToOut(header.height, -1);
+    for (uint32_t oy = 0; oy < outH; ++oy) {
+      uint32_t sy = static_cast<uint32_t>(
+          (static_cast<uint64_t>(oy) * header.height) / outH);
+      if (sy >= header.height)
+        sy = header.height - 1;
+      srcYToOut[sy] = static_cast<int32_t>(oy);
+    }
+
+    const uint16_t relCh = layout->relevantChannels;
     const bool predicted = (header.compression == 3);
     const size_t rowPayloadBytes = rowBytes + (predicted ? 1u : 0u);
     std::vector<uint8_t> row(rowPayloadBytes);
     std::vector<uint8_t> prevRow(rowBytes, 0);
 
-    for (uint16_t c = 0; c < header.channels; ++c) {
+    // For CMYK ZIP, collect sampled 8-bit inverted CMYK planes into a compact
+    // outW*outH*4 buffer, then convert in parallel via 4D LUT after inflating
+    // the 4(or 5) relevant channels; skip all trailing spot/alpha channels!
+    std::vector<uint8_t> cmykPacked;
+    if (header.colorMode == 4) {
+      cmykPacked.resize(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u);
+    } else if (relCh < 4 && header.colorMode == 3) {
+      // Fill alpha=255 for 3-channel RGB ZIP
+      for (uint32_t y = 0; y < outH; ++y) {
+        uint8_t *dstRow = pixels + static_cast<size_t>(y) * stride;
+        for (uint32_t x = 0; x < outW; ++x)
+          dstRow[x * 4 + 3] = 255;
+      }
+    } else if (relCh < 2 && header.colorMode == 1) {
+      for (uint32_t y = 0; y < outH; ++y) {
+        uint8_t *dstRow = pixels + static_cast<size_t>(y) * stride;
+        for (uint32_t x = 0; x < outW; ++x)
+          dstRow[x * 4 + 3] = 255;
+      }
+    }
+
+    for (uint16_t c = 0; c < relCh; ++c) {
       if (predicted)
         std::memset(prevRow.data(), 0, rowBytes);
 
@@ -10061,73 +10679,83 @@ static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
 
         uint8_t *srcRow = predicted ? row.data() + 1 : row.data();
         if (predicted) {
-          // Every row must be reconstructed even when the scaled target skips
-          // it: filters 1..4 reference the left/above reconstructed samples.
           if (!UnfilterPredictionRow(srcRow, prevRow.data(), rowBytes, row[0]))
             return E_FAIL;
           std::memcpy(prevRow.data(), srcRow, rowBytes);
         }
 
         const int32_t oy = srcYToOut[sy];
-        if (oy >= 0 && isRelevantChannel(c)) {
-          uint8_t *dstRow = pixels + static_cast<size_t>(oy) * stride;
-          WriteChannelToBgraRow(dstRow, srcXForOut, srcRow, header.depth,
-                                header.colorMode, c);
-        }
-      }
-    }
-  }
-
-  // Evaluate true transparency using zero-alpha RGB check heuristic to avoid showing
-  // checkerboard grids in dark shadow regions where a custom alpha channel name is saved.
-  if (header.channels >= (header.colorMode == 3 ? 4u : 2u)) {
-    size_t zeroAlphaCount = 0;
-    size_t zeroAlphaButNotEmptyCount = 0;
-    const bool isRgb = (header.colorMode == 3);
-
-    for (uint32_t y = 0; y < outH; ++y) {
-      uint8_t *row = pixels + static_cast<size_t>(y) * stride;
-      for (uint32_t x = 0; x < outW; ++x) {
-        uint8_t a = row[x * 4 + 3];
-        if (a == 0) {
-          zeroAlphaCount++;
-          if (isRgb) {
-            if (row[x * 4 + 2] != 255 || row[x * 4 + 1] != 255 ||
-                row[x * 4 + 0] != 255) {
-              zeroAlphaButNotEmptyCount++;
+        if (oy >= 0) {
+          if (header.colorMode == 4) {
+            if (c < 4) {
+              uint8_t *cmykDst = cmykPacked.data() +
+                                 static_cast<size_t>(oy) * static_cast<size_t>(outW) * 4u;
+              if (header.depth == 16) {
+                for (uint32_t ox = 0; ox < outW; ++ox)
+                  cmykDst[ox * 4 + c] = SampleCmyk16ToInk8(srcRow, srcXForOut[ox]);
+              } else {
+                for (uint32_t ox = 0; ox < outW; ++ox)
+                  cmykDst[ox * 4 + c] = static_cast<uint8_t>(255u - srcRow[srcXForOut[ox]]);
+              }
+            } else if (c == 4) {
+              uint8_t *dstRow = pixels + static_cast<size_t>(oy) * stride;
+              if (header.depth == 16) {
+                for (uint32_t ox = 0; ox < outW; ++ox)
+                  dstRow[ox * 4 + 3] = SampleAlpha16To8(srcRow, srcXForOut[ox]);
+              } else {
+                for (uint32_t ox = 0; ox < outW; ++ox)
+                  dstRow[ox * 4 + 3] = srcRow[srcXForOut[ox]];
+              }
             }
           } else {
-            if (row[x * 4 + 0] != 255) {
-              zeroAlphaButNotEmptyCount++;
-            }
+            uint8_t *dstRow = pixels + static_cast<size_t>(oy) * stride;
+            WriteChannelToBgraRow(dstRow, srcXForOut, srcRow, header.depth,
+                                  header.colorMode, c);
           }
         }
       }
     }
 
-    bool hasTransparency = false;
-    if (zeroAlphaCount > 0) {
-      const size_t maxLeak =
-          (std::max)(static_cast<size_t>(50), zeroAlphaCount / 50);
-      if (zeroAlphaButNotEmptyCount <= maxLeak) {
-        hasTransparency = true;
-      }
-    }
-
-    if (!hasTransparency) {
-#pragma omp parallel for schedule(dynamic, 64)
-      for (int y = 0; y < static_cast<int>(outH); ++y) {
-        uint8_t *row = pixels + static_cast<size_t>(y) * stride;
-        for (uint32_t x = 0; x < outW; ++x) {
-          row[x * 4 + 3] = 255;
+    if (header.colorMode == 4) {
+      const bool keepAlpha = (relCh >= 5);
+      auto convertRange = [&](uint32_t y0, uint32_t y1) {
+        std::vector<uint8_t> savedAlpha;
+        if (keepAlpha) savedAlpha.resize(outW);
+        for (uint32_t y = y0; y < y1; ++y) {
+          uint8_t *dstRow = pixels + static_cast<size_t>(y) * stride;
+          if (keepAlpha) {
+            for (uint32_t x = 0; x < outW; ++x) savedAlpha[x] = dstRow[x * 4 + 3];
+          }
+          const uint8_t *srcCmyk =
+              cmykPacked.data() + static_cast<size_t>(y) * static_cast<size_t>(outW) * 4u;
+          QuickView::MiniTiff::ConvertCmykToBgra(
+              srcCmyk, dstRow, static_cast<int>(outW), 4, false, false,
+              cmykXform.xform, cmykXform.lut.get());
+          if (keepAlpha) {
+            for (uint32_t x = 0; x < outW; ++x) dstRow[x * 4 + 3] = savedAlpha[x];
+          }
         }
+      };
+      unsigned hw = std::thread::hardware_concurrency();
+      unsigned nThreads = (outH >= 256) ? (std::min<unsigned>)(hw ? hw : 4u, 8u) : 1u;
+      if (nThreads <= 1) {
+        convertRange(0, outH);
+      } else {
+        std::vector<std::thread> pool;
+        pool.reserve(nThreads);
+        for (unsigned t = 0; t < nThreads; ++t) {
+          const uint32_t y0 = (outH * t) / nThreads;
+          const uint32_t y1 = (outH * (t + 1)) / nThreads;
+          pool.emplace_back([&, y0, y1]() { convertRange(y0, y1); });
+        }
+        for (auto &th : pool)
+          th.join();
       }
-    } else {
-      // In-place premultiply straight RGB by Alpha because Direct2D renders
-      // BGRA8888 in D2D1_ALPHA_MODE_PREMULTIPLIED mode.
-      ImageLoaderSimd::PremultiplyAlpha(pixels, outW, outH, stride);
     }
   }
+
+  FinalizePsdAlpha(pixels, outW, outH, stride, header.colorMode,
+                   header.channels, layout.get(), /*forceFromCache=*/false);
 
   result.pixels = pixels;
   result.width = static_cast<int>(outW);
@@ -10143,6 +10771,8 @@ static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
 
   std::wstring details =
       (header.version == 2) ? L"PSB v2 Composite" : L"PSD Composite";
+  if (header.colorMode == 4)
+    details += L" CMYK";
   switch (header.compression) {
   case 0:
     details += L" Raw";
@@ -10175,6 +10805,12 @@ static HRESULT Load(const uint8_t *data, size_t size, const DecodeContext &ctx,
   result.metadata.colorInfo.dataSpace =
       (header.depth >= 32) ? QuickView::PixelDataSpace::SceneLinear
                            : QuickView::PixelDataSpace::EncodedSdr;
+  if (header.iccData && header.iccLen >= 128 && header.colorMode != 4) {
+    result.metadata.iccProfileData.assign(header.iccData, header.iccData + header.iccLen);
+    result.metadata.HasEmbeddedColorProfile = true;
+  } else {
+    result.metadata.HasEmbeddedColorProfile = false;
+  }
   // Populate HDR metadata for high bit-depth PSD/PSB
   result.metadata.hdrMetadata.isValid = true;
   result.metadata.hdrMetadata.transfer =
@@ -11442,125 +12078,118 @@ HRESULT CImageLoader::GetImageInfoFast(LPCWSTR filePath, ImageInfo *pInfo) {
   // Fast Pass skips LibRaw (too slow ~10ms).
   // Let WIC or Full Loader handle it.
 
-  // --- [v9.9] TIFF Dimension Extraction (Fast IFD Parse) ---
-  // TIFF magic: II (49 49 2A 00) or MM (4D 4D 00 2A)
+  // --- [v9.9] TIFF / BigTIFF Dimension Extraction (Fast IFD Parse) ---
+  // Classic TIFF: II 2A 00 / MM 00 2A; BigTIFF: II 2B 00 08 00 / MM 00 2B 00 08
   bool isTiffLE = (size >= 8 && data[0] == 0x49 && data[1] == 0x49 &&
                    data[2] == 0x2A && data[3] == 0x00);
   bool isTiffBE = (size >= 8 && data[0] == 0x4D && data[1] == 0x4D &&
                    data[2] == 0x00 && data[3] == 0x2A);
+  bool isBigTiffLE = (size >= 16 && data[0] == 0x49 && data[1] == 0x49 &&
+                      data[2] == 0x2B && data[3] == 0x00 &&
+                      data[4] == 0x08 && data[5] == 0x00 && data[6] == 0x00 && data[7] == 0x00);
+  bool isBigTiffBE = (size >= 16 && data[0] == 0x4D && data[1] == 0x4D &&
+                      data[2] == 0x00 && data[3] == 0x2B &&
+                      data[4] == 0x00 && data[5] == 0x08 && data[6] == 0x00 && data[7] == 0x00);
 
-  if (isTiffLE || isTiffBE) {
+  if (isTiffLE || isTiffBE || isBigTiffLE || isBigTiffBE) {
     pInfo->format = L"TIFF";
+    const bool le = isTiffLE || isBigTiffLE;
+    const bool bigTiff = isBigTiffLE || isBigTiffBE;
 
-    auto read16 = [&](size_t off) -> uint16_t {
-      if (off + 2 > size)
-        return 0;
-      if (isTiffLE)
-        return data[off] | ((uint16_t)data[off + 1] << 8);
-      else
-        return ((uint16_t)data[off] << 8) | data[off + 1];
+    auto read16 = [&](const uint8_t *buf, size_t bufSz, size_t off) -> uint16_t {
+      if (off + 2 > bufSz) return 0;
+      return le ? static_cast<uint16_t>(buf[off] | (static_cast<uint16_t>(buf[off + 1]) << 8))
+                : static_cast<uint16_t>((static_cast<uint16_t>(buf[off]) << 8) | buf[off + 1]);
+    };
+    auto read32 = [&](const uint8_t *buf, size_t bufSz, size_t off) -> uint32_t {
+      if (off + 4 > bufSz) return 0;
+      if (le)
+        return buf[off] | (static_cast<uint32_t>(buf[off + 1]) << 8) |
+               (static_cast<uint32_t>(buf[off + 2]) << 16) |
+               (static_cast<uint32_t>(buf[off + 3]) << 24);
+      return (static_cast<uint32_t>(buf[off]) << 24) |
+             (static_cast<uint32_t>(buf[off + 1]) << 16) |
+             (static_cast<uint32_t>(buf[off + 2]) << 8) | buf[off + 3];
+    };
+    auto read64 = [&](const uint8_t *buf, size_t bufSz, size_t off) -> uint64_t {
+      if (off + 8 > bufSz) return 0;
+      if (le)
+        return static_cast<uint64_t>(read32(buf, bufSz, off)) |
+               (static_cast<uint64_t>(read32(buf, bufSz, off + 4)) << 32);
+      return (static_cast<uint64_t>(read32(buf, bufSz, off)) << 32) |
+             static_cast<uint64_t>(read32(buf, bufSz, off + 4));
     };
 
-    auto read32 = [&](size_t off) -> uint32_t {
-      if (off + 4 > size)
-        return 0;
-      if (isTiffLE)
-        return data[off] | ((uint32_t)data[off + 1] << 8) |
-               ((uint32_t)data[off + 2] << 16) |
-               ((uint32_t)data[off + 3] << 24);
-      else
-        return ((uint32_t)data[off] << 24) | ((uint32_t)data[off + 1] << 16) |
-               ((uint32_t)data[off + 2] << 8) | data[off + 3];
-    };
+    const uint64_t ifdOffset = bigTiff ? read64(data, size, 8)
+                                       : static_cast<uint64_t>(read32(data, size, 4));
+    const size_t countBytes = bigTiff ? 8u : 2u;
+    const size_t entrySize = bigTiff ? 20u : 12u;
+    const size_t valRel = bigTiff ? 12u : 8u;
 
-    // Read IFD0 offset (at byte 4-7)
-    uint32_t ifdOffset = read32(4);
-    if (ifdOffset > 0) {
-      int w = 0, h = 0;
+    auto parseEntries = [&](const uint8_t *entriesBuf, size_t bufSz, uint64_t numEntries,
+                            int &outW, int &outH) {
       uint16_t tiffPhotometric = 0;
       uint16_t tiffSamples = 1;
       bool hasExtraSamples = false;
+      for (uint64_t i = 0; i < numEntries && (i * entrySize + entrySize) <= bufSz; ++i) {
+        size_t entryOff = static_cast<size_t>(i * entrySize);
+        uint16_t tag = read16(entriesBuf, bufSz, entryOff);
+        uint16_t type = read16(entriesBuf, bufSz, entryOff + 2);
+        uint64_t count = bigTiff ? read64(entriesBuf, bufSz, entryOff + 4)
+                                 : static_cast<uint64_t>(read32(entriesBuf, bufSz, entryOff + 4));
+
+        uint64_t val = 0;
+        if (count == 1) {
+          if (type == 3) val = read16(entriesBuf, bufSz, entryOff + valRel);
+          else if (type == 4) val = read32(entriesBuf, bufSz, entryOff + valRel);
+          else if (type == 16 || type == 18) val = read64(entriesBuf, bufSz, entryOff + valRel);
+        }
+
+        if (tag == 256) outW = static_cast<int>(val);
+        else if (tag == 257) outH = static_cast<int>(val);
+        else if (tag == 262) tiffPhotometric = static_cast<uint16_t>(val);
+        else if (tag == 277) tiffSamples = static_cast<uint16_t>(val);
+        else if (tag == 338) hasExtraSamples = (count >= 1);
+      }
+
+      if (tiffPhotometric == 2)
+        pInfo->hasAlpha = (tiffSamples >= 4) || hasExtraSamples;
+      else if (tiffPhotometric == 0 || tiffPhotometric == 1)
+        pInfo->hasAlpha = (tiffSamples >= 2) || hasExtraSamples;
+      else if (tiffPhotometric == 5)
+        pInfo->hasAlpha = (tiffSamples >= 5) || hasExtraSamples;
+    };
+
+    if (ifdOffset > 0) {
+      int w = 0, h = 0;
       bool readSuccess = false;
 
-      if (ifdOffset + 2 < size) {
-        uint16_t numEntries = read16(ifdOffset);
-        for (uint16_t i = 0; i < numEntries && (ifdOffset + 2 + i * 12 + 12) <= size; ++i) {
-          size_t entryOff = ifdOffset + 2 + i * 12;
-          uint16_t tag = read16(entryOff);
-          uint16_t type = read16(entryOff + 2);
-          uint32_t count = read32(entryOff + 4);
-
-          uint32_t val = 0;
-          if (type == 3 && count == 1) val = read16(entryOff + 8);
-          else if (type == 4 && count == 1) val = read32(entryOff + 8);
-
-          if (tag == 256) w = (int)val;
-          else if (tag == 257) h = (int)val;
-          else if (tag == 262) tiffPhotometric = (uint16_t)val;
-          else if (tag == 277) tiffSamples = (uint16_t)val;
-          else if (tag == 338) hasExtraSamples = (count >= 1);
+      if (ifdOffset + countBytes <= size) {
+        uint64_t numEntries = bigTiff ? read64(data, size, static_cast<size_t>(ifdOffset))
+                                      : static_cast<uint64_t>(read16(data, size, static_cast<size_t>(ifdOffset)));
+        if (numEntries <= 65535ULL) {
+          size_t entriesStart = static_cast<size_t>(ifdOffset) + countBytes;
+          parseEntries(data + entriesStart, size - entriesStart, numEntries, w, h);
+          readSuccess = (w > 0 && h > 0);
         }
-        readSuccess = true;
-
-        // Alpha detection: extra samples beyond what photometric requires
-        if (tiffPhotometric == 2) // RGB needs 3 samples; 4+ means alpha
-          pInfo->hasAlpha = (tiffSamples >= 4) || hasExtraSamples;
-        else if (tiffPhotometric == 0 || tiffPhotometric == 1) // Grayscale needs 1; 2+ means alpha
-          pInfo->hasAlpha = (tiffSamples >= 2) || hasExtraSamples;
-        else if (tiffPhotometric == 5) // CMYK needs 4; 5+ means alpha
-          pInfo->hasAlpha = (tiffSamples >= 5) || hasExtraSamples;
-      } else {
-        // IFD is outside the 64KB chunk. We must open the file and read it.
-        FILE* f = nullptr;
+      }
+      if (!readSuccess) {
+        FILE *f = nullptr;
         if (_wfopen_s(&f, filePath, L"rb") == 0 && f != nullptr) {
-          _fseeki64(f, ifdOffset, SEEK_SET);
-          uint8_t countBuf[2];
-          if (fread(countBuf, 1, 2, f) == 2) {
-            uint16_t numEntries = isTiffLE ? (countBuf[0] | ((uint16_t)countBuf[1] << 8)) : (((uint16_t)countBuf[0] << 8) | countBuf[1]);
-            size_t toRead = static_cast<size_t>(numEntries) * 12;
-            // Guard against insane numEntries to prevent OOM
-            if (toRead > 0 && toRead < 1024 * 1024) {
-              std::vector<uint8_t> ifdBuf(toRead);
-              if (fread(ifdBuf.data(), 1, toRead, f) == toRead) {
-                readSuccess = true;
-                auto read16_ifd = [&](size_t off) -> uint16_t {
-                  if (off + 2 > ifdBuf.size()) return 0;
-                  return isTiffLE ? (ifdBuf[off] | ((uint16_t)ifdBuf[off + 1] << 8)) : (((uint16_t)ifdBuf[off] << 8) | ifdBuf[off + 1]);
-                };
-                auto read32_ifd = [&](size_t off) -> uint32_t {
-                  if (off + 4 > ifdBuf.size()) return 0;
-                  return isTiffLE ? (ifdBuf[off] | ((uint32_t)ifdBuf[off + 1] << 8) | ((uint32_t)ifdBuf[off + 2] << 16) | ((uint32_t)ifdBuf[off + 3] << 24)) :
-                                    (((uint32_t)ifdBuf[off] << 24) | ((uint32_t)ifdBuf[off + 1] << 16) | ((uint32_t)ifdBuf[off + 2] << 8) | ifdBuf[off + 3]);
-                };
-
-                uint16_t tiffPhotometric = 0;
-                uint16_t tiffSamples = 1;
-                bool hasExtraSamples = false;
-                for (uint16_t i = 0; i < numEntries; ++i) {
-                  size_t entryOff = i * 12;
-                  if (entryOff + 12 > ifdBuf.size()) break;
-                  uint16_t tag = read16_ifd(entryOff);
-                  uint16_t type = read16_ifd(entryOff + 2);
-                  uint32_t count = read32_ifd(entryOff + 4);
-
-                  uint32_t val = 0;
-                  if (type == 3 && count == 1) val = read16_ifd(entryOff + 8);
-                  else if (type == 4 && count == 1) val = read32_ifd(entryOff + 8);
-
-                  if (tag == 256) w = (int)val;
-                  else if (tag == 257) h = (int)val;
-                  else if (tag == 262) tiffPhotometric = (uint16_t)val;
-                  else if (tag == 277) tiffSamples = (uint16_t)val;
-                  else if (tag == 338) hasExtraSamples = (count >= 1);
+          if (_fseeki64(f, static_cast<long long>(ifdOffset), SEEK_SET) == 0) {
+            uint8_t countBuf[8] = {};
+            if (fread(countBuf, 1, countBytes, f) == countBytes) {
+              uint64_t numEntries = bigTiff ? read64(countBuf, 8, 0)
+                                            : static_cast<uint64_t>(read16(countBuf, 2, 0));
+              if (numEntries > 0 && numEntries <= 65535ULL) {
+                size_t toRead = static_cast<size_t>(numEntries) * entrySize;
+                if (toRead > 0 && toRead < 2 * 1024 * 1024) {
+                  std::vector<uint8_t> ifdBuf(toRead);
+                  if (fread(ifdBuf.data(), 1, toRead, f) == toRead) {
+                    parseEntries(ifdBuf.data(), ifdBuf.size(), numEntries, w, h);
+                    readSuccess = (w > 0 && h > 0);
+                  }
                 }
-
-                // Alpha detection
-                if (tiffPhotometric == 2)
-                  pInfo->hasAlpha = (tiffSamples >= 4) || hasExtraSamples;
-                else if (tiffPhotometric == 0 || tiffPhotometric == 1)
-                  pInfo->hasAlpha = (tiffSamples >= 2) || hasExtraSamples;
-                else if (tiffPhotometric == 5)
-                  pInfo->hasAlpha = (tiffSamples >= 5) || hasExtraSamples;
               }
             }
           }
@@ -11574,9 +12203,6 @@ HRESULT CImageLoader::GetImageInfoFast(LPCWSTR filePath, ImageInfo *pInfo) {
         return S_OK;
       }
     }
-    // [Fix] If parsing fails (e.g. IFD is past 64KB), return S_OK with format
-    // set to prevent caller from rejecting the entire file. WIC/HeavyLane will
-    // figure out dimensions later.
     return S_OK;
   }
 
@@ -13636,12 +14262,12 @@ static bool SynthCdrBitmapsOnlyPage(CdrPageData &page) {
 // libcdr 无法给出矢量数据时(解析失败/版本未支持/样式表截断),这是唯一能让
 // 加载态收场的出路：返回 true 表示 outFrame 已填好,调用方直接 S_OK。
 bool CImageLoader::EmitCdrEmbeddedPreviewFrame(
-    const std::vector<uint8_t> &fileData, bool isCdr,
+    const uint8_t *fileData, size_t fileSize, bool isCdr,
     QuickView::RawImageFrame *outFrame, std::wstring *pLoaderName,
     CImageLoader::ImageMetadata *pMetadata, uint32_t pageCount) {
   PreviewExtractor::ExtractedData exData;
-  if (!PreviewExtractor::ExtractFromCDR(fileData.data(), fileData.size(),
-                                        exData) ||
+  if (!fileData || fileSize == 0 ||
+      !PreviewExtractor::ExtractFromCDR(fileData, fileSize, exData) ||
       !exData.IsValid())
     return false;
   ThumbData td;
@@ -13794,15 +14420,17 @@ static bool TryLoadCdrCraftDoc(
 // [CDRcraft] Native direct BGRA8888 rasterization (v1-v27), bypassing SVG/tiling.
 // Returns true if handled (either S_OK or E_ABORT); false to fall back to libcdr.
 static bool TryLoadCdrWithCdrCraft(
-    const std::vector<uint8_t> &fileData, bool populateCache,
+    const uint8_t *fileData, size_t fileSize, bool populateCache,
     QuickView::RawImageFrame *outFrame, std::wstring *pLoaderName,
     CImageLoader::ImageMetadata *pMetadata,
     CImageLoader::CancelPredicate checkCancel, HRESULT *outHr,
     uint32_t maxLongPx = 2048, bool keepNativeDoc = true) {
   *outHr = E_FAIL;
+  if (!fileData || fileSize == 0)
+    return false;
   CdrCraftDoc *doc = nullptr;
   QvCdrTimer tOpen;
-  if (cdrcraft_open_cdr(fileData.data(), fileData.size(), &doc) != 0 || !doc)
+  if (cdrcraft_open_cdr(fileData, fileSize, &doc) != 0 || !doc)
     return false;
   const double openMs = tOpen.ms();
   const int cdrVer = cdrcraft_get_cdr_version(doc);
@@ -13829,11 +14457,13 @@ static bool TryLoadEpsWithCdrCraft(
     CImageLoader::CancelPredicate checkCancel, HRESULT *outHr,
     bool isAiExt) {
   *outHr = E_FAIL;
-  std::vector<uint8_t> fileData;
-  if (!ReadFileToVector(filePath, fileData) || fileData.empty())
+  if (!filePath)
+    return false;
+  QuickView::MappedFile fileMap(filePath, /*forceMapOnly=*/true);
+  if (!fileMap.IsValid() || fileMap.size() == 0)
     return false;
   CdrCraftDoc *doc = nullptr;
-  if (cdrcraft_open_eps(fileData.data(), fileData.size(), &doc) != 0 || !doc)
+  if (cdrcraft_open_eps(fileMap.data(), fileMap.size(), &doc) != 0 || !doc)
     return false;
   const wchar_t *fmt = isAiExt ? L"AI" : L"EPS";
   const wchar_t *details = isAiExt ? L"AI PostScript (CDRcraft)" : L"EPS (CDRcraft)";
@@ -13852,16 +14482,17 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
   if (checkCancel && checkCancel())
     return E_ABORT;
 
-  // [Fix] RVNGFileStream uses fopen() which does NOT support UTF-8 paths on
-  // Windows (fopen uses ANSI/GBK). When the CDR file path contains Chinese
-  // characters, fopen fails silently → isSupported/parse all return false.
-  // Solution: read file via CreateFileW (wide-char native) into memory.
-  std::vector<uint8_t> fileData;
-  if (!ReadFileToVector(filePath, fileData) || fileData.empty()) {
+  // [Perf] Zero-copy memory mapping via CreateFileW + MapViewOfFile.
+  // Eliminates hundreds of MB of heap allocation & synchronous ReadFile copies
+  // for huge CDR files while preserving full Unicode path support.
+  QuickView::MappedFile fileMap(filePath, /*forceMapOnly=*/true);
+  if (!fileMap.IsValid() || fileMap.size() == 0) {
     if (pMetadata)
       pMetadata->Format = L"CDR (File Read Error)";
     return E_FAIL;
   }
+  const uint8_t *filePtr = fileMap.data();
+  const size_t fileSize = fileMap.size();
 
   // Check cancel before heavy parsing
   if (checkCancel && checkCancel())
@@ -13873,9 +14504,9 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
       filePath &&
       (_wcsicmp(PathFindExtensionW(filePath), L".cmx") == 0);
   const bool isCmxMagic =
-      fileData.size() >= 12 &&
-      memcmp(fileData.data(), "RIFF", 4) == 0 &&
-      memcmp(fileData.data() + 8, "CMX1", 4) == 0;
+      fileSize >= 12 &&
+      memcmp(filePtr, "RIFF", 4) == 0 &&
+      memcmp(filePtr + 8, "CMX1", 4) == 0;
   const bool isThumbnailTarget = (targetWidth > 0 || targetHeight > 0);
   const uint32_t craftLongPx =
       isThumbnailTarget
@@ -13883,15 +14514,15 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
           : 2048u;
   if (!isCmxExt && !isCmxMagic) {
     HRESULT craftHr = E_FAIL;
-    if (TryLoadCdrWithCdrCraft(fileData, m_bPopulateCdrCache, outFrame,
+    if (TryLoadCdrWithCdrCraft(filePtr, fileSize, m_bPopulateCdrCache, outFrame,
                                pLoaderName, pMetadata, checkCancel, &craftHr,
                                craftLongPx, !isThumbnailTarget)) {
       return craftHr;
     }
   }
 
-  librevenge::RVNGStringStream input(fileData.data(),
-                                     (unsigned)fileData.size());
+  librevenge::RVNGStringStream input(filePtr,
+                                     (unsigned)fileSize);
 
   // Check format support (fallback to libcdr)
   bool isCdr = libcdr::CDRDocument::isSupported(&input);
@@ -13903,8 +14534,8 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
       // 成帧返回，让加载态总能收场（损坏 root.dat/未支持版本都走这里）。
       if (m_bPopulateCdrCache)
         g_cdrPageCache.clear();
-      if (EmitCdrEmbeddedPreviewFrame(fileData, isCdr, outFrame, pLoaderName,
-                                      pMetadata, 1))
+      if (EmitCdrEmbeddedPreviewFrame(filePtr, fileSize, isCdr, outFrame,
+                                      pLoaderName, pMetadata, 1))
         return S_OK;
       if (pMetadata)
         pMetadata->Format = L"CDR (Unsupported/Encrypted)";
@@ -13945,8 +14576,8 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
     // 同时清掉可能残留的上一文件页缓存，防止翻页串页。
     if (m_bPopulateCdrCache)
       g_cdrPageCache.clear();
-    if (EmitCdrEmbeddedPreviewFrame(fileData, isCdr, outFrame, pLoaderName,
-                                    pMetadata, 1))
+    if (EmitCdrEmbeddedPreviewFrame(filePtr, fileSize, isCdr, outFrame,
+                                    pLoaderName, pMetadata, 1))
       return S_OK;
     if (pMetadata)
       pMetadata->Format = L"CDR (Parse Failed)";
@@ -14053,8 +14684,8 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
       const uint32_t collapsedPageCount = static_cast<uint32_t>(
           m_bPopulateCdrCache ? g_cdrPageCache.size() : svgPages.size());
       if (m_bPopulateCdrCache && collapsedPageCount == 1 &&
-          EmitCdrEmbeddedPreviewFrame(fileData, isCdr, outFrame, pLoaderName,
-                                      pMetadata, collapsedPageCount)) {
+          EmitCdrEmbeddedPreviewFrame(filePtr, fileSize, isCdr, outFrame,
+                                      pLoaderName, pMetadata, collapsedPageCount)) {
         if (m_bPopulateCdrCache) g_cdrPageCache.clear();
         QV_CDR_TIME("X7 collapsed: embedded preview pages=%u\n",
                     collapsedPageCount);
@@ -14080,8 +14711,8 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
     }
     if (collapsed && !bitmapsOnly) {
         PreviewExtractor::ExtractedData exData;
-        bool exOk = PreviewExtractor::ExtractFromCDR(fileData.data(),
-                                                     fileData.size(), exData) &&
+        bool exOk = PreviewExtractor::ExtractFromCDR(filePtr,
+                                                     fileSize, exData) &&
                     exData.IsValid();
         fprintf(stderr, "[X7-GUARD] extract=%d\n", exOk ? 1 : 0);
         if (exOk) {
@@ -14232,6 +14863,54 @@ HRESULT CImageLoader::LoadCdrEmbeddedPreviewFrame(LPCWSTR filePath,
   outFrame->quality = QuickView::DecodeQuality::Preview;
   outFrame->memoryDeleter = QuickView::MemoryDeleter::FromDeleteArray();
   return S_OK;
+}
+
+HRESULT CImageLoader::LoadPsdEmbeddedPreviewFrame(
+    const uint8_t *mappedData, size_t mappedSize, LPCWSTR filePath,
+    QuickView::RawImageFrame *outFrame) {
+  if (!outFrame) return E_INVALIDARG;
+
+  PreviewExtractor::ExtractedData exData;
+  std::vector<uint8_t> prefixBuf;
+  bool extracted = false;
+  if (mappedData && mappedSize >= 26) {
+    extracted = PreviewExtractor::ExtractFromPSD(mappedData, mappedSize, exData) &&
+                exData.pData && exData.size > 0;
+  } else if (filePath) {
+    prefixBuf.resize(4 * 1024 * 1024);
+    size_t got = QuickView::Codec::PeekHeader(filePath, prefixBuf.data(), prefixBuf.size());
+    if (got >= 26) {
+      prefixBuf.resize(got);
+      extracted = PreviewExtractor::ExtractFromPSD(prefixBuf.data(), prefixBuf.size(), exData) &&
+                  exData.pData && exData.size > 0;
+    }
+  }
+  if (!extracted) return E_FAIL;
+
+  QuickView::Codec::DecodeContext ctx;
+  ctx.allocator.pfn = [](void *, size_t s) -> uint8_t * {
+    return static_cast<uint8_t *>(_aligned_malloc(s, 64));
+  };
+  QuickView::Codec::DecodeResult res;
+  HRESULT hr = QuickView::Codec::JPEG::Load(exData.pData, exData.size, ctx, res);
+  if (FAILED(hr) || !res.pixels || res.width <= 0 || res.height <= 0) {
+    if (res.pixels) _aligned_free(res.pixels);
+    return E_FAIL;
+  }
+
+  outFrame->pixels = res.pixels;
+  outFrame->width = res.width;
+  outFrame->height = res.height;
+  outFrame->stride = res.stride;
+  outFrame->format = QuickView::PixelFormat::BGRA8888;
+  outFrame->formatDetails = L"PSD Embed";
+  outFrame->quality = QuickView::DecodeQuality::Preview;
+  outFrame->memoryDeleter = QuickView::MemoryDeleter::FromAlignedFree();
+  return S_OK;
+}
+
+bool CImageLoader::CanDecodePsdRegionNatively(const uint8_t *data, size_t size) {
+  return QuickView::Codec::PsdComposite::CanNativeRegion(data, size);
 }
 
 // [CDR/CMX Page Switch] Output a cached SVG page as SVG_XML frame.
@@ -15557,10 +16236,9 @@ HRESULT CImageLoader::ReadMetadata(LPCWSTR filePath, ImageMetadata *pMetadata,
 
   if ((pMetadata->Format == L"PSD" || pMetadata->Format == L"PSB") &&
       pMetadata->colorInfo.dataSpace == QuickView::PixelDataSpace::Unknown) {
-    std::vector<uint8_t> header;
-    header.resize(26);
-    if (ReadFileToVector(filePath, header) && header.size() >= 26) {
-      PopulateHdrInfoFromPsdHeader(header.data(), header.size(), pMetadata);
+    uint8_t header[26] = {};
+    if (QuickView::Codec::PeekHeader(filePath, header, sizeof(header)) >= 26) {
+      PopulateHdrInfoFromPsdHeader(header, sizeof(header), pMetadata);
     }
   }
 
