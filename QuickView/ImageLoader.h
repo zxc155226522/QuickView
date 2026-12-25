@@ -111,6 +111,7 @@ struct AsyncRasterizeRequest {
     int targetW = 0;
     int targetH = 0;
     bool whiteBg = true;           // Composite over white background
+    bool isPrefetch = false;       // Low-priority surrounding area prefetch (preempted by urgent viewport requests)
     uint64_t requestId = 0;        // Unique ID for deduplication
     HWND notifyWindow = nullptr;   // Window to PostMessage results to
 };
@@ -130,6 +131,7 @@ struct AsyncRasterizeResult {
     // [Stale Guard] 产生本结果的数据源。落地时与当前资源比对，防止换图/换页后
     // 旧源的裁剪位图污染新资源（跨源结果一律丢弃）。
     std::shared_ptr<const RawImageFrame::SvgData> svgSrc;
+    bool isPrefetch = false;
 };
 
 class AsyncRasterizer {

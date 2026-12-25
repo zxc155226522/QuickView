@@ -18930,9 +18930,11 @@ AsyncRasterizer::~AsyncRasterizer() {
 
 uint64_t AsyncRasterizer::Submit(AsyncRasterizeRequest&& req) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    // If the worker is currently busy, the pending request will replace
-    // whatever is waiting. If the worker already picked up a request, the
-    // new one will be processed next.
+    // Priority guard: a low-priority prefetch never overwrites a pending urgent
+    // viewport request. Urgent requests always preempt pending prefetches.
+    if (req.isPrefetch && m_pendingRequest.has_value() && !m_pendingRequest->isPrefetch) {
+        return 0;
+    }
     m_pendingRequest = std::move(req);
     if (m_pendingRequest->requestId == 0) {
         m_pendingRequest->requestId = ++m_nextRequestId;
@@ -18979,6 +18981,7 @@ void AsyncRasterizer::WorkerMain() noexcept {
         result.requestId = req.requestId;
         // [Stale Guard] 结果携带数据源，UI 落地时与当前资源比对。
         result.svgSrc = req.svgSrc;
+        result.isPrefetch = req.isPrefetch;
 
         const bool viewportMode = req.viewW > 0.0 && req.viewH > 0.0 &&
                                   req.targetW > 0 && req.targetH > 0;

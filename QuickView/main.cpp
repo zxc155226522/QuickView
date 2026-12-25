@@ -5927,8 +5927,16 @@ static D2D1_COLOR_F ResolveCanvasColor() {
 // 裁剪中心，数学上与整幅表面等价（见 SyncDCompState isMupdf 分支）。
 // ============================================================================
 
-// 可见区域两侧各扩 60%（裁剪面积 ≈ 2.56x 可视面积），小幅平移/缩放不需重渲。
-static constexpr double kMupdfViewMargin = 0.6;
+// 两阶段视口预加载参数：
+// 阶段 1（急需首清）：四周各扩 25%（约 1.56x 屏），松手瞬间极速变清；
+// 阶段 2（后台扩圈预加载附近）：空闲时自动把四周扩到 1.2 屏（约 3.4x3.4 屏，
+// 受单边 6144px / 24MP 安全预算约束），拖动一整屏以上零等待、不露白边；
+// 边缘安全区：拖动靠近任意未到画布尽头的边缘 < 0.35 屏时提前续接下一片。
+static constexpr double kMupdfViewMargin = 0.25;
+static constexpr double kMupdfPrefetchMargin = 1.2;
+static constexpr double kMupdfEdgePrefetchTrigger = 0.35;
+static constexpr double kMupdfPrefetchMaxEdgePx = 6144.0;
+static constexpr double kMupdfPrefetchMaxPixels = 24'000'000.0;
 // 触发重渲的迟滞：分辨率变化 >25%。
 static constexpr double kMupdfRescaleHysteresis = 1.25;
 // [Content Extent] 可绘制范围 R 的边界参数：内容包围盒相对画布每侧最多向外
@@ -5983,7 +5991,8 @@ static MupdfExtentRect ComputeMupdfDrawableExtent(const ImageResource& res) {
 
 static bool ComputeMupdfViewport(const ImageResource& res, float winW,
                                  float winH, float baseFit,
-                                 MupdfViewRects& out) {
+                                 MupdfViewRects& out,
+                                 double margin = kMupdfViewMargin) {
     if (!res.isMupdf || !res.mupdfSrc || res.svgW <= 0.0f || res.svgH <= 0.0f)
         return false;
     const ImageViewportLayout viewport = ComputeImageViewportLayout(winW, winH);
@@ -6006,7 +6015,7 @@ static bool ComputeMupdfViewport(const ImageResource& res, float winW,
     request.panX = (double)pane.view.PanX + viewport.CenterOffsetX;
     request.panY = (double)pane.view.PanY + viewport.CenterOffsetY;
     request.scale = scale;
-    request.margin = kMupdfViewMargin;
+    request.margin = margin;
 
     QuickView::CdrViewportGeometry::Result geometry;
     if (!QuickView::CdrViewportGeometry::Compute(request, geometry)) return false;
@@ -6030,13 +6039,175 @@ struct MupdfInFlight {
     double cropX = 0, cropY = 0, cropW = 0, cropH = 0;
     double pxPerUnit = 0;      // 请求的采样密度（目标 crop 像素 / SVG 单位）
     const void* src = nullptr; // 数据源令牌（SvgData 指针）
+    bool isPrefetch = false;
 };
 MupdfInFlight g_mupdfInFlight;
 
-static void ResetMupdfInFlight() { g_mupdfInFlight = MupdfInFlight{}; }
+// [Nearby Region Cache] 同文档最近 4 块高清 GPU 区域缓存：来回拖动 0ms 瞬切复用。
+struct MupdfRegionCacheEntry {
+    const void* src = nullptr;
+    ComPtr<ID2D1Bitmap> bitmap;
+    uint32_t rasterW = 0;
+    uint32_t rasterH = 0;
+    double viewX = 0.0, viewY = 0.0, viewW = 0.0, viewH = 0.0;
+};
+static constexpr size_t kMupdfRegionCacheCap = 4;
+std::vector<MupdfRegionCacheEntry> g_mupdfRegionCache;
+double g_mupdfLastVisCx = 0.0;
+double g_mupdfLastVisCy = 0.0;
+const void* g_mupdfLastVisSrc = nullptr;
+
+static void ResetMupdfInFlight() {
+    g_mupdfInFlight = MupdfInFlight{};
+    g_mupdfRegionCache.clear();
+    g_mupdfLastVisSrc = nullptr;
+}
+
+static void StoreMupdfRegionCache(const void* src, const ComPtr<ID2D1Bitmap>& bmp,
+                                  uint32_t rasterW, uint32_t rasterH,
+                                  double viewX, double viewY, double viewW, double viewH) {
+    if (!src || !bmp || rasterW == 0 || rasterH == 0 || viewW <= 0.0 || viewH <= 0.0) return;
+    // Purge stale source entries
+    g_mupdfRegionCache.erase(
+        std::remove_if(g_mupdfRegionCache.begin(), g_mupdfRegionCache.end(),
+                       [src](const MupdfRegionCacheEntry& e) { return e.src != src; }),
+        g_mupdfRegionCache.end());
+    // Replace near-identical entry if already cached
+    for (auto it = g_mupdfRegionCache.begin(); it != g_mupdfRegionCache.end(); ++it) {
+        if (std::abs(it->viewX - viewX) < viewW * 0.05 &&
+            std::abs(it->viewY - viewY) < viewH * 0.05 &&
+            std::abs(it->viewW - viewW) < viewW * 0.08 &&
+            std::abs(it->viewH - viewH) < viewH * 0.08 &&
+            it->rasterW == rasterW && it->rasterH == rasterH) {
+            g_mupdfRegionCache.erase(it);
+            break;
+        }
+    }
+    g_mupdfRegionCache.push_back({src, bmp, rasterW, rasterH, viewX, viewY, viewW, viewH});
+    if (g_mupdfRegionCache.size() > kMupdfRegionCacheCap) {
+        g_mupdfRegionCache.erase(g_mupdfRegionCache.begin());
+    }
+}
+
+static bool TryApplyCachedMupdfRegion(HWND hwnd, ImageResource& res,
+                                      const MupdfViewRects& vr) {
+    if (!res.mupdfSrc || g_mupdfRegionCache.empty()) return false;
+    const void* src = res.mupdfSrc.get();
+    const MupdfRegionCacheEntry* best = nullptr;
+    double bestMinPad = -1.0;
+    for (const auto& e : g_mupdfRegionCache) {
+        if (e.src != src || !e.bitmap || e.rasterW == 0 || e.viewW <= 0.0) continue;
+        if (e.bitmap.Get() == res.bitmap.Get()) continue;
+        const bool covers =
+            vr.visX >= e.viewX &&
+            vr.visY >= e.viewY &&
+            vr.visX + vr.visW <= e.viewX + e.viewW &&
+            vr.visY + vr.visH <= e.viewY + e.viewH;
+        if (!covers) continue;
+        const double dens = (double)e.rasterW / e.viewW;
+        const double ratio = vr.pxPerUnit / dens;
+        if (ratio > kMupdfRescaleHysteresis || ratio < 1.0 / kMupdfRescaleHysteresis) continue;
+        const double padL = (vr.visX - e.viewX) / vr.visW;
+        const double padR = ((e.viewX + e.viewW) - (vr.visX + vr.visW)) / vr.visW;
+        const double padT = (vr.visY - e.viewY) / vr.visH;
+        const double padB = ((e.viewY + e.viewH) - (vr.visY + vr.visH)) / vr.visH;
+        const double minPad = (std::min)({padL, padR, padT, padB});
+        if (!best || minPad > bestMinPad) {
+            best = &e;
+            bestMinPad = minPad;
+        }
+    }
+    if (!best) return false;
+
+    res.bitmap = best->bitmap;
+    res.mupdfRasterW = best->rasterW;
+    res.mupdfRasterH = best->rasterH;
+    res.mupdfViewX = best->viewX;
+    res.mupdfViewY = best->viewY;
+    res.mupdfViewW = best->viewW;
+    res.mupdfViewH = best->viewH;
+    res.svgViewBoxX = res.mupdfSrc->viewBoxX;
+    res.svgViewBoxY = res.mupdfSrc->viewBoxY;
+    RenderImageToDComp(hwnd, res, true);
+    return true;
+}
+
+// Compute an expanded surrounding prefetch rect around `vr.vis`, optionally biased
+// along the recent pan direction, and shrink outer margins (without reducing
+// pixel density!) to stay strictly within GPU VRAM budget (<=6144px, <=24MP).
+static bool ComputeMupdfPrefetchCrop(const ImageResource& res,
+                                     const MupdfViewRects& vr,
+                                     double dirX, double dirY,
+                                     double& outX, double& outY,
+                                     double& outW, double& outH,
+                                     int& outTargetW, int& outTargetH) {
+    if (vr.visW <= 0.0 || vr.visH <= 0.0 || vr.pxPerUnit <= 0.0) return false;
+    const MupdfExtentRect ext = ComputeMupdfDrawableExtent(res);
+    if (ext.w <= 0.0 || ext.h <= 0.0) return false;
+
+    // Slight directional bias (+0.25 screen in travel direction, -0.15 opposite)
+    const double biasX = std::clamp(dirX, -1.0, 1.0) * 0.25;
+    const double biasY = std::clamp(dirY, -1.0, 1.0) * 0.25;
+    const double mL = (std::max)(0.4, kMupdfPrefetchMargin - biasX);
+    const double mR = (std::max)(0.4, kMupdfPrefetchMargin + biasX);
+    const double mT = (std::max)(0.4, kMupdfPrefetchMargin - biasY);
+    const double mB = (std::max)(0.4, kMupdfPrefetchMargin + biasY);
+
+    double x0 = (std::max)(ext.x, vr.visX - vr.visW * mL);
+    double y0 = (std::max)(ext.y, vr.visY - vr.visH * mT);
+    double x1 = (std::min)(ext.x + ext.w, vr.visX + vr.visW * (1.0 + mR));
+    double y1 = (std::min)(ext.y + ext.h, vr.visY + vr.visH * (1.0 + mB));
+    if (x1 <= x0 || y1 <= y0) return false;
+
+    // Preserve full pixel density: if crop exceeds VRAM pixel/edge budget,
+    // trim outer margins around the visible center instead of downscaling.
+    const double maxUnitsW = kMupdfPrefetchMaxEdgePx / vr.pxPerUnit;
+    const double maxUnitsH = kMupdfPrefetchMaxEdgePx / vr.pxPerUnit;
+    const double visCx = vr.visX + vr.visW * 0.5;
+    const double visCy = vr.visY + vr.visH * 0.5;
+
+    auto clampAxis = [](double& a0, double& a1, double vis0, double vis1,
+                        double center, double limit, double ext0, double ext1) {
+        if (a1 - a0 <= limit) return;
+        const double targetSpan = (std::max)(limit, vis1 - vis0);
+        double na0 = center - targetSpan * 0.5;
+        double na1 = center + targetSpan * 0.5;
+        if (na0 > vis0) { na1 -= (na0 - vis0); na0 = vis0; }
+        if (na1 < vis1) { na0 += (vis1 - na1); na1 = vis1; }
+        a0 = (std::max)(ext0, na0);
+        a1 = (std::min)(ext1, na1);
+    };
+
+    clampAxis(x0, x1, vr.visX, vr.visX + vr.visW, visCx, maxUnitsW, ext.x, ext.x + ext.w);
+    clampAxis(y0, y1, vr.visY, vr.visY + vr.visH, visCy, maxUnitsH, ext.y, ext.y + ext.h);
+
+    double pxW = (x1 - x0) * vr.pxPerUnit;
+    double pxH = (y1 - y0) * vr.pxPerUnit;
+    if (pxW * pxH > kMupdfPrefetchMaxPixels) {
+        const double shrink = std::sqrt(kMupdfPrefetchMaxPixels / (pxW * pxH));
+        clampAxis(x0, x1, vr.visX, vr.visX + vr.visW, visCx, (x1 - x0) * shrink, ext.x, ext.x + ext.w);
+        clampAxis(y0, y1, vr.visY, vr.visY + vr.visH, visCy, (y1 - y0) * shrink, ext.y, ext.y + ext.h);
+    }
+
+    outX = x0;
+    outY = y0;
+    outW = x1 - x0;
+    outH = y1 - y0;
+    outTargetW = (std::max)(1, (int)std::lround(outW * vr.pxPerUnit));
+    outTargetH = (std::max)(1, (int)std::lround(outH * vr.pxPerUnit));
+    return outW > 0.0 && outH > 0.0;
+}
 
 static void TrySubmitMupdfViewport(HWND hwnd, float winW, float winH,
                                    float baseFit, bool forceInitial = false) {
+    static bool s_inMupdfSubmit = false;
+    if (s_inMupdfSubmit) return;
+    struct ReentryGuard {
+        bool& flag;
+        ~ReentryGuard() { flag = false; }
+    } reentryGuard{s_inMupdfSubmit};
+    s_inMupdfSubmit = true;
+
     auto& pane = GetPaneContext(PaneSlot::Primary);
     auto& res = pane.resource;
     if (!res.isMupdf || !res.mupdfSrc || (!res.bitmap && !forceInitial)) return;
@@ -6051,73 +6222,145 @@ static void TrySubmitMupdfViewport(HWND hwnd, float winW, float winH,
     }
 
     MupdfViewRects vr;
-    if (!ComputeMupdfViewport(res, winW, winH, baseFit, vr)) return;
+    if (!ComputeMupdfViewport(res, winW, winH, baseFit, vr, kMupdfViewMargin)) return;
 
-    bool need = forceInitial;
+    // Track pan direction for directional surrounding prefetch bias
+    const double curVisCx = vr.visX + vr.visW * 0.5;
+    const double curVisCy = vr.visY + vr.visH * 0.5;
+    double panDirX = 0.0, panDirY = 0.0;
+    if (g_mupdfLastVisSrc == res.mupdfSrc.get()) {
+        const double dx = curVisCx - g_mupdfLastVisCx;
+        const double dy = curVisCy - g_mupdfLastVisCy;
+        if (std::abs(dx) > vr.visW * 0.05) panDirX = (dx > 0.0) ? 1.0 : -1.0;
+        if (std::abs(dy) > vr.visH * 0.05) panDirY = (dy > 0.0) ? 1.0 : -1.0;
+    }
+    g_mupdfLastVisCx = curVisCx;
+    g_mupdfLastVisCy = curVisCy;
+    g_mupdfLastVisSrc = res.mupdfSrc.get();
+
+    bool urgentNeed = forceInitial;
+    bool covered = false;
+    double ratio = 1.0;
     if (!forceInitial) {
         if (res.mupdfViewW <= 0.0 || res.mupdfViewH <= 0.0 ||
             res.mupdfRasterW == 0 || res.mupdfRasterH == 0) {
-            need = true;
+            urgentNeed = true;
         } else {
-            // The visible rect must be covered by the current crop; both are
-            // clipped to the drawable extent to avoid edge-triggered resubmits.
-            const bool covered =
+            covered =
                 vr.visX >= res.mupdfViewX &&
                 vr.visY >= res.mupdfViewY &&
                 vr.visX + vr.visW <= res.mupdfViewX + res.mupdfViewW &&
                 vr.visY + vr.visH <= res.mupdfViewY + res.mupdfViewH;
             const double rasterScale =
                 (double)res.mupdfRasterW / res.mupdfViewW;
-            const double ratio = vr.pxPerUnit / rasterScale;
-            need = !covered || ratio > kMupdfRescaleHysteresis ||
-                   ratio < 1.0 / kMupdfRescaleHysteresis;
+            ratio = vr.pxPerUnit / rasterScale;
+            urgentNeed = !covered || ratio > kMupdfRescaleHysteresis ||
+                         ratio < 1.0 / kMupdfRescaleHysteresis;
         }
     }
-    if (!need) return;
 
-    // Reuse a pending request when it already covers the current visible rect.
-    if (g_mupdfInFlight.requestId != g_mupdfInFlight.appliedId &&
-        g_mupdfInFlight.src == res.mupdfSrc.get() &&
-        g_mupdfInFlight.pxPerUnit >= vr.pxPerUnit) {
-        const bool coversNeed =
-            vr.cropX >= g_mupdfInFlight.cropX &&
-            vr.cropY >= g_mupdfInFlight.cropY &&
-            vr.cropX + vr.cropW <=
-                g_mupdfInFlight.cropX + g_mupdfInFlight.cropW &&
-            vr.cropY + vr.cropH <=
-                g_mupdfInFlight.cropY + g_mupdfInFlight.cropH;
-        if (coversNeed) return;
+    // 0. Instant GPU cache hit on back-and-forth pan / revisit
+    if (urgentNeed && !forceInitial) {
+        if (TryApplyCachedMupdfRegion(hwnd, res, vr)) {
+            covered = true;
+            const double rasterScale = (double)res.mupdfRasterW / res.mupdfViewW;
+            ratio = vr.pxPerUnit / rasterScale;
+            urgentNeed = (ratio > kMupdfRescaleHysteresis ||
+                          ratio < 1.0 / kMupdfRescaleHysteresis);
+        }
     }
 
-    int targetW = (int)std::lround(vr.cropW * vr.pxPerUnit);
-    int targetH = (int)std::lround(vr.cropH * vr.pxPerUnit);
-    if (targetW < 1) targetW = 1;
-    if (targetH < 1) targetH = 1;
-    QV_JXG_LOG("[JXG-DBG] submit crop=(%.0f,%.0f %.0fx%.0f) vis=(%.0f,%.0f %.0fx%.0f) k=%.5f rasterScale=%.5f target=%dx%d\n",
-            vr.cropX, vr.cropY, vr.cropW, vr.cropH, vr.visX, vr.visY,
+    // Determine whether to run Stage 1 (urgent fast clear) or Stage 2 (nearby prefetch)
+    bool isPrefetch = false;
+    double subX = vr.cropX, subY = vr.cropY, subW = vr.cropW, subH = vr.cropH;
+    int targetW = (std::max)(1, (int)std::lround(vr.cropW * vr.pxPerUnit));
+    int targetH = (std::max)(1, (int)std::lround(vr.cropH * vr.pxPerUnit));
+
+    if (!urgentNeed) {
+        // Already sharp and covered: check if any non-canvas-edge side has less
+        // than kMupdfEdgePrefetchTrigger (0.35 screens) of surrounding buffer.
+        const MupdfExtentRect ext = ComputeMupdfDrawableExtent(res);
+        const double epsX = ext.w * 0.005 + 1.0;
+        const double epsY = ext.h * 0.005 + 1.0;
+        const bool canExpandL = (res.mupdfViewX > ext.x + epsX);
+        const bool canExpandR = (res.mupdfViewX + res.mupdfViewW < ext.x + ext.w - epsX);
+        const bool canExpandT = (res.mupdfViewY > ext.y + epsY);
+        const bool canExpandB = (res.mupdfViewY + res.mupdfViewH < ext.y + ext.h - epsY);
+
+        const double padL = (vr.visX - res.mupdfViewX) / vr.visW;
+        const double padR = ((res.mupdfViewX + res.mupdfViewW) - (vr.visX + vr.visW)) / vr.visW;
+        const double padT = (vr.visY - res.mupdfViewY) / vr.visH;
+        const double padB = ((res.mupdfViewY + res.mupdfViewH) - (vr.visY + vr.visH)) / vr.visH;
+
+        const bool thinEdge =
+            (canExpandL && padL < kMupdfEdgePrefetchTrigger) ||
+            (canExpandR && padR < kMupdfEdgePrefetchTrigger) ||
+            (canExpandT && padT < kMupdfEdgePrefetchTrigger) ||
+            (canExpandB && padB < kMupdfEdgePrefetchTrigger);
+        if (!thinEdge) return;
+
+        // Compute VRAM-bounded surrounding prefetch rect
+        if (!ComputeMupdfPrefetchCrop(res, vr, panDirX, panDirY,
+                                      subX, subY, subW, subH, targetW, targetH)) {
+            return;
+        }
+        // Guard against futile resubmits when VRAM budget prevents meaningful expansion
+        const double newPadL = (vr.visX - subX) / vr.visW;
+        const double newPadR = ((subX + subW) - (vr.visX + vr.visW)) / vr.visW;
+        const double newPadT = (vr.visY - subY) / vr.visH;
+        const double newPadB = ((subY + subH) - (vr.visY + vr.visH)) / vr.visH;
+        const bool meaningfulGain =
+            (canExpandL && padL < kMupdfEdgePrefetchTrigger && newPadL > padL + 0.15) ||
+            (canExpandR && padR < kMupdfEdgePrefetchTrigger && newPadR > padR + 0.15) ||
+            (canExpandT && padT < kMupdfEdgePrefetchTrigger && newPadT > padT + 0.15) ||
+            (canExpandB && padB < kMupdfEdgePrefetchTrigger && newPadB > padB + 0.15);
+        if (!meaningfulGain) return;
+        isPrefetch = true;
+    }
+
+    // Reuse an in-flight request when it already satisfies this need.
+    if (g_mupdfInFlight.requestId != g_mupdfInFlight.appliedId &&
+        g_mupdfInFlight.src == res.mupdfSrc.get() &&
+        g_mupdfInFlight.pxPerUnit >= vr.pxPerUnit * 0.95) {
+        const bool coversNeed =
+            subX >= g_mupdfInFlight.cropX - 1.0 &&
+            subY >= g_mupdfInFlight.cropY - 1.0 &&
+            subX + subW <= g_mupdfInFlight.cropX + g_mupdfInFlight.cropW + 1.0 &&
+            subY + subH <= g_mupdfInFlight.cropY + g_mupdfInFlight.cropH + 1.0;
+        if (coversNeed) return;
+        // Don't let a low-priority prefetch replace an active urgent request
+        if (isPrefetch && !g_mupdfInFlight.isPrefetch) return;
+    }
+
+    QV_JXG_LOG("[JXG-DBG] submit(%s) crop=(%.0f,%.0f %.0fx%.0f) vis=(%.0f,%.0f %.0fx%.0f) k=%.5f rasterScale=%.5f target=%dx%d\n",
+            isPrefetch ? "prefetch" : "urgent",
+            subX, subY, subW, subH, vr.visX, vr.visY,
             vr.visW, vr.visH, vr.pxPerUnit,
             (double)res.mupdfRasterW / (res.mupdfViewW > 0 ? res.mupdfViewW : 1),
             targetW, targetH);
 
     QuickView::AsyncRasterizeRequest req;
     req.svgSrc = res.mupdfSrc;
-    req.viewX = vr.cropX;
-    req.viewY = vr.cropY;
-    req.viewW = vr.cropW;
-    req.viewH = vr.cropH;
+    req.viewX = subX;
+    req.viewY = subY;
+    req.viewW = subW;
+    req.viewH = subH;
     req.targetW = targetW;
     req.targetH = targetH;
     req.whiteBg = true;
+    req.isPrefetch = isPrefetch;
     req.notifyWindow = hwnd;
-    g_mupdfInFlight.requestId =
-        QuickView::AsyncRasterizer::Instance().Submit(std::move(req));
+    uint64_t submittedId = QuickView::AsyncRasterizer::Instance().Submit(std::move(req));
+    if (submittedId == 0) return; // Urgent request took precedence
+    g_mupdfInFlight.requestId = submittedId;
     g_mupdfInFlight.appliedId = 0;
-    g_mupdfInFlight.cropX = vr.cropX;
-    g_mupdfInFlight.cropY = vr.cropY;
-    g_mupdfInFlight.cropW = vr.cropW;
-    g_mupdfInFlight.cropH = vr.cropH;
+    g_mupdfInFlight.cropX = subX;
+    g_mupdfInFlight.cropY = subY;
+    g_mupdfInFlight.cropW = subW;
+    g_mupdfInFlight.cropH = subH;
     g_mupdfInFlight.pxPerUnit = vr.pxPerUnit;
     g_mupdfInFlight.src = res.mupdfSrc.get();
+    g_mupdfInFlight.isPrefetch = isPrefetch;
 }
 
 
@@ -7880,6 +8123,8 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd, UINT message, WPARAM wParam, LPA
             frame.format = QuickView::PixelFormat::BGRA8888;
             ComPtr<ID2D1Bitmap> bmp;
             if (SUCCEEDED(g_renderEngine->UploadRawFrameToGPU(frame, &bmp)) && bmp) {
+                StoreMupdfRegionCache(res.mupdfSrc.get(), bmp, result.width, result.height,
+                                      result.viewX, result.viewY, result.viewW, result.viewH);
                 res.bitmap = bmp;
                 res.mupdfRasterW = result.width;
                 res.mupdfRasterH = result.height;
