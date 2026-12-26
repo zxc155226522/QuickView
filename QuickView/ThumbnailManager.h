@@ -75,6 +75,7 @@ private:
     HWND m_hwnd = nullptr;
     CImageLoader* m_pLoader = nullptr;
     ID2D1RenderTarget* m_lastRT = nullptr;
+    const void* m_lastDevice = nullptr;
 
     std::mutex m_cacheMutex;
     std::unordered_map<size_t, CImageLoader::ThumbData> m_l1Cache; // Worker writes, UI consumes & frees pixels

@@ -59,6 +59,7 @@ void ThumbnailManager::ClearCache() {
         m_lruMap.clear();
         m_currentCacheSize = 0;
         m_lastRT = nullptr;
+        m_lastDevice = nullptr;
     }
 
     std::lock_guard<std::mutex> queueLock(m_queueMutex);
@@ -92,33 +93,47 @@ void ThumbnailManager::DiscardDeviceResources() {
     }
     m_l2Cache.clear();
     m_lastRT = nullptr;
+    m_lastDevice = nullptr;
 }
 
 ComPtr<ID2D1Bitmap> ThumbnailManager::GetThumbnail(size_t imageId, LPCWSTR /*filePath*/, ID2D1RenderTarget* pRT) {
     // [v6.0.8] Single-lock guards LRU eviction against L2 promotion.
     std::lock_guard<std::mutex> lock(m_cacheMutex);
 
-    // If the D2D render target was recreated, drop stale GPU bitmaps bound to the old device.
-    if (pRT && m_lastRT && pRT != m_lastRT) {
-        for (auto it = m_l2Cache.begin(); it != m_l2Cache.end(); ++it) {
-            const size_t id = it->first;
-            if (m_l1Cache.find(id) == m_l1Cache.end()) {
-                auto mit = m_metaCache.find(id);
-                if (mit != m_metaCache.end()) {
-                    if (m_currentCacheSize >= mit->second.cacheBytes) m_currentCacheSize -= mit->second.cacheBytes;
-                    else m_currentCacheSize = 0;
-                    m_metaCache.erase(mit);
-                }
-                auto lit = m_lruMap.find(id);
-                if (lit != m_lruMap.end()) {
-                    m_lruList.erase(lit->second);
-                    m_lruMap.erase(lit);
+    // If the underlying D2D device was recreated, drop stale GPU bitmaps bound to the old device.
+    // Note: UI layers (e.g. Static layer for ImageListThumbnailPanel and Gallery layer for
+    // GalleryOverlay) use distinct ID2D1DeviceContext instances backed by the same ID2D1Device,
+    // and D2D1 bitmaps are shared across contexts on the same device.
+    if (pRT && pRT != m_lastRT) {
+        const void* resourceDomain = pRT;
+        ComPtr<ID2D1DeviceContext> dc;
+        if (SUCCEEDED(pRT->QueryInterface(IID_PPV_ARGS(&dc)))) {
+            ComPtr<ID2D1Device> dev;
+            dc->GetDevice(&dev);
+            if (dev) resourceDomain = dev.Get();
+        }
+        if (m_lastDevice && resourceDomain != m_lastDevice) {
+            for (auto it = m_l2Cache.begin(); it != m_l2Cache.end(); ++it) {
+                const size_t id = it->first;
+                if (m_l1Cache.find(id) == m_l1Cache.end()) {
+                    auto mit = m_metaCache.find(id);
+                    if (mit != m_metaCache.end()) {
+                        if (m_currentCacheSize >= mit->second.cacheBytes) m_currentCacheSize -= mit->second.cacheBytes;
+                        else m_currentCacheSize = 0;
+                        m_metaCache.erase(mit);
+                    }
+                    auto lit = m_lruMap.find(id);
+                    if (lit != m_lruMap.end()) {
+                        m_lruList.erase(lit->second);
+                        m_lruMap.erase(lit);
+                    }
                 }
             }
+            m_l2Cache.clear();
         }
-        m_l2Cache.clear();
+        m_lastDevice = resourceDomain;
+        m_lastRT = pRT;
     }
-    if (pRT) m_lastRT = pRT;
 
     // 1. Check L2 Cache (GPU Bitmap)
     auto itL2 = m_l2Cache.find(imageId);
