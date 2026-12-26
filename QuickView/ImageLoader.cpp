@@ -14459,7 +14459,7 @@ static bool TryLoadEpsWithCdrCraft(
   *outHr = E_FAIL;
   if (!filePath)
     return false;
-  QuickView::MappedFile fileMap(filePath, /*forceMapOnly=*/true);
+  QuickView::MappedFile fileMap(filePath);
   if (!fileMap.IsValid() || fileMap.size() == 0)
     return false;
   CdrCraftDoc *doc = nullptr;
@@ -14482,10 +14482,10 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
   if (checkCancel && checkCancel())
     return E_ABORT;
 
-  // [Perf] Zero-copy memory mapping via CreateFileW + MapViewOfFile.
-  // Eliminates hundreds of MB of heap allocation & synchronous ReadFile copies
-  // for huge CDR files while preserving full Unicode path support.
-  QuickView::MappedFile fileMap(filePath, /*forceMapOnly=*/true);
+  // [Perf] Use default MappedFile policy: local files < 128MB use fast sequential
+  // ReadFile (avoiding thousands of 4KB page faults during ZIP/RIFF inflate), while
+  // files >= 128MB or remote SMB paths automatically fall back to zero-copy MapViewOfFile.
+  QuickView::MappedFile fileMap(filePath);
   if (!fileMap.IsValid() || fileMap.size() == 0) {
     if (pMetadata)
       pMetadata->Format = L"CDR (File Read Error)";

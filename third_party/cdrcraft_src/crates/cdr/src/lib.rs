@@ -182,16 +182,42 @@ pub fn open_bytes_fast(bytes: &[u8], title: &str) -> Result<(tracedraw_core::Doc
             }
         }
     }
-    let (fonts, notes) = archive
-        .as_mut()
-        .map(container::embedded_fonts_in_zip)
-        .unwrap_or_default();
-    doc_report.0.fonts = fonts;
-    doc_report.0.cmyk_profile = cmyk_profile;
-    for n in notes {
-        doc_report.1.warn(n);
+    if doc_has_text(&doc_report.0) {
+        let (fonts, notes) = archive
+            .as_mut()
+            .map(container::embedded_fonts_in_zip)
+            .unwrap_or_default();
+        doc_report.0.fonts = fonts;
+        for n in notes {
+            doc_report.1.warn(n);
+        }
     }
+    doc_report.0.cmyk_profile = cmyk_profile;
     Ok(doc_report)
+}
+
+fn shape_has_text(shape: &tracedraw_core::Shape) -> bool {
+    if shape.page_number.is_some() {
+        return true;
+    }
+    match &shape.kind {
+        tracedraw_core::ShapeKind::Text { .. } | tracedraw_core::ShapeKind::Table(_) => true,
+        tracedraw_core::ShapeKind::Group { children } => children.iter().any(shape_has_text),
+        tracedraw_core::ShapeKind::ClipFrame { frame, contents } => {
+            shape_has_text(frame) || contents.iter().any(shape_has_text)
+        }
+        _ => false,
+    }
+}
+
+fn doc_has_text(doc: &tracedraw_core::Document) -> bool {
+    doc.pages
+        .iter()
+        .flat_map(|p| p.layers.iter())
+        .chain(doc.master.iter())
+        .flat_map(|l| l.shapes.iter())
+        .any(shape_has_text)
+        || doc.symbols.iter().any(|s| shape_has_text(&s.shape))
 }
 
 /// [`open_bytes`] that also hands back the records the reader left

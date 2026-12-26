@@ -166,12 +166,154 @@ pub(crate) fn decode_level(png: &[u8], level: u32) -> Option<Arc<Pixmap>> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (fingerprint(png), level).hash(&mut h);
     made_once(h.finish(), BUDGET, || {
+        // Fast zero-copy path for TDRW raw premultiplied RGBA buffers:
+        // directly downsample from the source slice in a single multi-threaded
+        // pass without cloning the full-resolution bitmap or intermediate levels.
+        if let Some((sw, sh, _, pixels)) = tracedraw_core::bitmap_warp::parse_tdrw(png) {
+            return downsample_tdrw_direct(sw, sh, pixels, level).map(Arc::new);
+        }
         let above = decode_level(png, level - 1)?;
         if above.width() <= 1 && above.height() <= 1 {
             return Some(above);
         }
         halve(&above).map(Arc::new)
     })
+}
+
+/// Directly box-downsample a `TDRW` premultiplied RGBA slice by `2^level`
+/// in one sequential-read, optionally multi-threaded pass.
+/// Output dimensions match `level` consecutive `halve()` calls (`div_ceil(2^level)`).
+fn downsample_tdrw_direct(sw: u32, sh: u32, pixels: &[u8], level: u32) -> Option<Pixmap> {
+    let sw = sw as usize;
+    let sh = sh as usize;
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let step = 1usize << level;
+    let out_w = sw.div_ceil(step).max(1);
+    let out_h = sh.div_ceil(step).max(1);
+    let mut out = Pixmap::new(out_w as u32, out_h as u32)?;
+    let src_stride = sw * 4;
+    let dst_stride = out_w * 4;
+    let full_w = sw / step;
+    let rem_w = sw - full_w * step;
+    let shift_full = 2 * level;
+    let half_full = 1u32 << (shift_full - 1);
+
+    let process_rows = |y_start: usize, y_end: usize, dst_band: &mut [u8]| {
+        let mut acc = vec![[0u32; 4]; out_w];
+        for (local_y, y) in (y_start..y_end).enumerate() {
+            acc.fill([0u32; 4]);
+            let sy0 = y * step;
+            let sy1 = (sy0 + step).min(sh);
+            let bh = sy1 - sy0;
+            for sy in sy0..sy1 {
+                let row = &pixels[sy * src_stride..(sy + 1) * src_stride];
+                for x in 0..full_w {
+                    let base = x * step * 4;
+                    let block = &row[base..base + step * 4];
+                    let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+                    for px in block.chunks_exact(4) {
+                        r += px[0] as u32;
+                        g += px[1] as u32;
+                        b += px[2] as u32;
+                        a += px[3] as u32;
+                    }
+                    let slot = &mut acc[x];
+                    slot[0] += r;
+                    slot[1] += g;
+                    slot[2] += b;
+                    slot[3] += a;
+                }
+                if rem_w > 0 {
+                    let base = full_w * step * 4;
+                    let block = &row[base..base + rem_w * 4];
+                    let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+                    for px in block.chunks_exact(4) {
+                        r += px[0] as u32;
+                        g += px[1] as u32;
+                        b += px[2] as u32;
+                        a += px[3] as u32;
+                    }
+                    let slot = &mut acc[full_w];
+                    slot[0] += r;
+                    slot[1] += g;
+                    slot[2] += b;
+                    slot[3] += a;
+                }
+            }
+            let dst = &mut dst_band[local_y * dst_stride..(local_y + 1) * dst_stride];
+            if bh == step {
+                for x in 0..full_w {
+                    let o = x * 4;
+                    let s = acc[x];
+                    dst[o] = ((s[0] + half_full) >> shift_full) as u8;
+                    dst[o + 1] = ((s[1] + half_full) >> shift_full) as u8;
+                    dst[o + 2] = ((s[2] + half_full) >> shift_full) as u8;
+                    dst[o + 3] = ((s[3] + half_full) >> shift_full) as u8;
+                }
+            } else {
+                let cnt = (step * bh) as u32;
+                let half = cnt / 2;
+                for x in 0..full_w {
+                    let o = x * 4;
+                    let s = acc[x];
+                    dst[o] = ((s[0] + half) / cnt) as u8;
+                    dst[o + 1] = ((s[1] + half) / cnt) as u8;
+                    dst[o + 2] = ((s[2] + half) / cnt) as u8;
+                    dst[o + 3] = ((s[3] + half) / cnt) as u8;
+                }
+            }
+            if rem_w > 0 {
+                let cnt = (rem_w * bh) as u32;
+                let half = cnt / 2;
+                let o = full_w * 4;
+                let s = acc[full_w];
+                dst[o] = ((s[0] + half) / cnt) as u8;
+                dst[o + 1] = ((s[1] + half) / cnt) as u8;
+                dst[o + 2] = ((s[2] + half) / cnt) as u8;
+                dst[o + 3] = ((s[3] + half) / cnt) as u8;
+            }
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let used_parallel = if sw.saturating_mul(sh) >= 1_000_000 && out_h >= 16 {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(12)
+            .min(out_h / 4);
+        if threads > 1 {
+            let rows_per = out_h.div_ceil(threads);
+            let mut rest = out.data_mut();
+            std::thread::scope(|sc| {
+                let mut y0 = 0usize;
+                while y0 < out_h {
+                    let y1 = (y0 + rows_per).min(out_h);
+                    let take = (y1 - y0) * dst_stride;
+                    let (band, tail) = rest.split_at_mut(take);
+                    rest = tail;
+                    let sy0 = y0;
+                    let sy1 = y1;
+                    sc.spawn(move || process_rows(sy0, sy1, band));
+                    y0 = y1;
+                }
+            });
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    #[cfg(target_arch = "wasm32")]
+    let used_parallel = false;
+
+    if !used_parallel {
+        process_rows(0, out_h, out.data_mut());
+    }
+    Some(out)
 }
 
 /// `src` at half its width and height (rounded up), each pixel the

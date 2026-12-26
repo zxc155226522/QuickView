@@ -320,11 +320,33 @@ pub fn external_streams_in_zip(
     if let Some(ar) = archive.as_mut() {
         #[cfg(not(target_arch = "wasm32"))]
         if data_files.len() >= 2 {
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(8)
-                .min(data_files.len());
+            // Only spawn worker threads when at least two streams are large enough
+            // (>= 512KB uncompressed) to amortize thread startup overhead.
+            const PARALLEL_MIN_STREAM_BYTES: u64 = 512 * 1024;
+            let mut big_count = 0usize;
+            for name in data_files {
+                for candidate in [
+                    format!("content/data/{name}"),
+                    format!("content/{name}"),
+                    name.to_string(),
+                ] {
+                    if let Ok(f) = ar.by_name(&candidate) {
+                        if f.size() >= PARALLEL_MIN_STREAM_BYTES {
+                            big_count += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            let threads = if big_count >= 2 {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(8)
+                    .min(big_count)
+            } else {
+                1
+            };
             if threads > 1 {
                 let next = std::sync::atomic::AtomicUsize::new(0);
                 let mut results: Vec<Vec<u8>> = (0..data_files.len()).map(|_| Vec::new()).collect();

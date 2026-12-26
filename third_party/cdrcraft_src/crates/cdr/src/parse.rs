@@ -5876,8 +5876,17 @@ impl<'a> Ctx<'a> {
             }
         }
         let lut = self.cmyk_lut.as_deref();
-        let single_big_parallel = datas.len() <= 4;
-        for decoded in parallel_map(&datas, |d| decode_bitmap(d, v, lut, fast_view, single_big_parallel)) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let row_threads = {
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(12);
+            (cores / datas.len().max(1)).max(1)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let row_threads = 1usize;
+        for decoded in parallel_map(&datas, |d| decode_bitmap(d, v, lut, fast_view, row_threads)) {
             match decoded {
                 Some(Ok((id, def))) => {
                     self.bitmaps.insert(id, def);
@@ -5948,7 +5957,7 @@ fn decode_bitmap(
     v: u16,
     lut: Option<&tracedraw_core::icc::CmykLut>,
     fast_view: bool,
-    allow_row_parallel: bool,
+    row_threads: usize,
 ) -> Option<Result<(u32, BitmapDef), String>> {
     let h = bitmap_header(d, v)?;
     let (image_id, width, height, bpp) = (h.id, h.width, h.height, h.bpp);
@@ -6068,12 +6077,8 @@ fn decode_bitmap(
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let used_parallel = if allow_row_parallel && total_px >= 1_500_000 && ht >= 64 {
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(12)
-                .min(ht / 16);
+        let used_parallel = if row_threads > 1 && total_px >= 1_500_000 && ht >= 64 {
+            let threads = row_threads.min(ht / 16);
             if threads > 1 {
                 let rows_per = ht.div_ceil(threads);
                 let row_bytes = w * 4;

@@ -122,12 +122,18 @@ pub fn embedded_fonts_in_zip(
         .map(String::from)
         .collect();
     names.sort();
+    let mut seen_crc_size = std::collections::HashSet::new();
     for name in names {
         let Ok(f) = archive.by_name(&name) else {
             continue;
         };
         if f.size() > MAX_EMBEDDED {
             notes.push(format!("embedded member {name} is too large, skipped"));
+            continue;
+        }
+        // Skip duplicate embedded font streams before inflating (many CDRs pack
+        // identical multi-MB font blobs under embedding0, embedding1, ...).
+        if !seen_crc_size.insert((f.crc32(), f.size())) {
             continue;
         }
         let mut member = Vec::with_capacity(f.size() as usize);

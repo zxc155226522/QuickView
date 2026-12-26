@@ -608,7 +608,7 @@ void HeavyLanePool::SubmitFullDecode(const std::wstring& path, ImageID imageId, 
     job.mmf = mmf; 
     job.targetHdrHeadroomStops = m_targetHdrHeadroomStops.load(std::memory_order_relaxed);
     job.isFullDecode = true; 
-    job.priority = 150; 
+    job.priority = 220; 
     job.genID = m_generationID.load();
     
     m_pendingJobs.push_back(job);

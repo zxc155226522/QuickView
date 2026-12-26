@@ -665,11 +665,12 @@ void ImageEngine::DispatchImageLoad(const std::wstring& path, ImageID imageId, u
         return;
     }
 
-    // [Vector/SVG Fix] Large CDR/CMX (>= 8MB) route to HeavyLanePool so they never
+    // [Vector/SVG Fix] Very large CDR/CMX (>= 32MB) route to HeavyLanePool so they never
     // stall FastLane navigation, while keeping instant embedded-preview first paint.
-    // Small CDR/CMX and PLT/SVG stay on FastLane; DXF/DWG stay on HeavyLane.
+    // Small/medium CDR/CMX (< 32MB) stay on the resident FastLane thread for lowest latency;
+    // PLT/SVG stay on FastLane; DXF/DWG stay on HeavyLane.
     if (fmtUpper == L"CDR" || fmtUpper == L"CMX") {
-        if (observedFileSize >= (8ull * 1024ull * 1024ull)) {
+        if (observedFileSize >= (32ull * 1024ull * 1024ull)) {
             useFastLane = false;
             useHeavy = true;
             QV_LOG("Dispatch_Route", TraceLoggingString("LargeCdrHeavyLane", "Action"),
