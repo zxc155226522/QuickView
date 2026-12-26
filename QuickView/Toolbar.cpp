@@ -374,7 +374,7 @@ void Toolbar::UpdateLayout(float winW, float winH) {
     const float pdfPadX = 7.0f * s;
     const float pdfLabelW = 16.0f * s;
     const float pdfLabelGap = 2.0f * s;
-    const float pdfIndW = 64.0f * s;
+    const float pdfIndW = 74.0f * s;
     const float pdfGroupW = hasPdfGroup
         ? (pdfPadX * 2.0f + pdfLabelW + pdfLabelGap + pdfBtnSize * 4.0f + gap * 2.0f + indicatorGap * 2.0f + pdfIndW)
         : 0.0f;
@@ -1058,7 +1058,7 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       if (curW < minCurW) curW = minCurW;
       float totalTextW = curW + sepW + totalW;
       // Add small gaps between parts
-      const float partGap = 6.0f * m_uiScale;
+      const float partGap = 4.0f * m_uiScale;
       totalTextW += partGap * 2.0f;
 
       // Center the text block within indicator rect
@@ -1066,7 +1066,7 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       float textY = m_pageIndicatorRect.top;
 
       // Draw input box background for current page number
-      const float inputBoxPad = 6.0f * m_uiScale;
+      const float inputBoxPad = 4.0f * m_uiScale;
       D2D1_RECT_F inputBoxRect = D2D1::RectF(
           textStartX - inputBoxPad,
           textY + 1.0f * m_uiScale,
@@ -1075,43 +1075,71 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       D2D1_ROUNDED_RECT inputBoxRounded = D2D1::RoundedRect(inputBoxRect, 5.0f * m_uiScale, 5.0f * m_uiScale);
       ComPtr<ID2D1SolidColorBrush> inputBg;
       D2D1_COLOR_F inputBgColor = isLight
-          ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.10f)
-          : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f);
-      if (m_pageIndicatorHover || m_pageInputActive) {
+          ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.08f)
+          : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f);
+      if (m_pageInputActive) {
         inputBgColor = isLight
-            ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.18f)
-            : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f);
+            ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f)
+            : D2D1::ColorF(0.06f, 0.07f, 0.09f, 0.95f);
+      } else if (m_pageIndicatorHover) {
+        inputBgColor = isLight
+            ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.14f)
+            : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f);
       }
       pRT->CreateSolidColorBrush(inputBgColor, &inputBg);
       if (inputBg) {
         pRT->FillRoundedRectangle(inputBoxRounded, inputBg.Get());
       }
-
-      // Draw current page text (or input text with cursor)
-      // Use fixed width (curW) so the text area doesn't shrink/grow
       if (m_pageInputActive) {
-        // Show input text, right-aligned within the fixed-width box
-        std::wstring display = m_pageInputText;
-        float inputW = measureText(display);
-        // If input text wider than box, it will be clipped on the left (natural scroll)
-        float offsetX = 0.0f;
-        if (inputW < curW) offsetX = (curW - inputW) * 0.5f; // center if small
-        D2D1_RECT_F inputTextRect = D2D1::RectF(
-            textStartX + offsetX, textY, textStartX + curW, textY + indicatorH);
-        // Draw text (same color as normal mode)
+        pRT->DrawRoundedRectangle(inputBoxRounded, m_brushIconActive.Get(), 1.0f * m_uiScale);
+      }
+
+      // Draw current page text (centered inside [textStartX, textStartX + curW])
+      D2D1_RECT_F boxTextRect = D2D1::RectF(textStartX, textY, textStartX + curW, textY + indicatorH);
+      if (m_pageInputActive) {
+        const std::wstring &display = m_pageInputText;
+        float inputW = display.empty() ? 0.0f : measureText(display);
+        float textLeft = textStartX + (curW - inputW) * 0.5f;
+        float textRight = textLeft + inputW;
+
+        // Clamp highlight/caret coordinates inside input box
+        const float innerLeft = inputBoxRect.left + 2.0f * m_uiScale;
+        const float innerRight = inputBoxRect.right - 2.0f * m_uiScale;
+
+        // Select-all highlight when box was just clicked
+        if (m_pageInputSelectAll && !display.empty()) {
+          ComPtr<ID2D1SolidColorBrush> selBrush;
+          pRT->CreateSolidColorBrush(D2D1::ColorF(0.24f, 0.52f, 0.96f, isLight ? 0.28f : 0.42f), &selBrush);
+          if (selBrush) {
+            D2D1_RECT_F selRect = D2D1::RectF(
+                (std::max)(innerLeft, textLeft - 1.5f * m_uiScale),
+                inputBoxRect.top + 2.5f * m_uiScale,
+                (std::min)(innerRight, textRight + 1.5f * m_uiScale),
+                inputBoxRect.bottom - 2.5f * m_uiScale);
+            pRT->FillRoundedRectangle(D2D1::RoundedRect(selRect, 2.0f * m_uiScale, 2.0f * m_uiScale), selBrush.Get());
+          }
+        }
+
         if (!display.empty()) {
           pRT->DrawText(display.c_str(), (UINT32)display.size(), m_textFormatUI.Get(),
-                        inputTextRect, m_brushIcon.Get(),
+                        boxTextRect, m_brushIcon.Get(),
                         D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
+
+        // Blinking caret at the end of input text (hidden while select-all highlight is shown)
+        if (!m_pageInputSelectAll && m_pageInputCursorVisible) {
+          float caretX = display.empty() ? (textStartX + curW * 0.5f) : (textRight + 1.0f * m_uiScale);
+          caretX = std::clamp(caretX, innerLeft, innerRight);
+          float caretHalfH = (std::min)(indicatorH * 0.34f, 7.0f * m_uiScale);
+          float midY = textY + indicatorH * 0.5f;
+          pRT->FillRectangle(
+              D2D1::RectF(caretX - 0.6f * m_uiScale, midY - caretHalfH,
+                          caretX + 0.6f * m_uiScale, midY + caretHalfH),
+              m_brushIcon.Get());
+        }
       } else {
-        // Right-align the page number within the fixed box
-        float numW = measureText(curStr);
-        float offsetX = (curW - numW) * 0.5f;
-        D2D1_RECT_F numTextRect = D2D1::RectF(
-            textStartX + offsetX, textY, textStartX + offsetX + numW, textY + indicatorH);
         pRT->DrawText(curStr.c_str(), (UINT32)curStr.size(), m_textFormatUI.Get(),
-                      numTextRect, m_brushIcon.Get(),
+                      boxTextRect, m_brushIcon.Get(),
                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
       }
 

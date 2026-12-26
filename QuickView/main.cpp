@@ -2246,8 +2246,10 @@ static D2D1_SIZE_U ComputeDesiredBitmapSurfaceSize(UINT winW, UINT winH, const I
     if (winW == 0 || winH == 0) return D2D1::SizeU(0, 0);
     if (IsPrimaryTitanBitmap(res)) return D2D1::SizeU(0, 0);
 
-    // [PDFium] PDF is vector — surface should follow zoom (like SVG/resvg/mupdf).
-    // Skip the Titan check and bitmap qualityCap; use page points * zoom * fitScale.
+    // [PDFium] PDF is vector — surface tracks zoom (like SVG/resvg/mupdf)
+    // strictly at page aspect ratio, clamped to max GPU surface size.
+    // Do NOT inflate small zoomed-out pages to cover the window; DComp maps
+    // the backing surface accurately onto the fixed logical page size.
     if (res.isPdfium && res.pdfiumPageWidthPts > 0 && res.pdfiumPageHeightPts > 0) {
         const ImageViewportLayout viewport = ComputeImageViewportLayout((float)winW, (float)winH);
         const float kPtsToPx = 96.0f / 72.0f;
@@ -2257,28 +2259,14 @@ static D2D1_SIZE_U ComputeDesiredBitmapSurfaceSize(UINT winW, UINT winH, const I
         if (fitScale < 0.01f) fitScale = 0.01f;
         float zoom = GetPaneContext(PaneSlot::Primary).view.Zoom;
         float desiredScale = fitScale * zoom;
-        // Allow upscaling beyond fitScale (vector source → no quality loss)
         if (!(desiredScale > 0.0f)) return D2D1::SizeU(0, 0);
         float desiredW = pageWpx * desiredScale;
         float desiredH = pageHpx * desiredScale;
-        // Clamp to max surface size
         if (desiredW > (float)g_maxBitmapSurfaceSize || desiredH > (float)g_maxBitmapSurfaceSize) {
             float ratio = std::min((float)g_maxBitmapSurfaceSize / desiredW,
                                    (float)g_maxBitmapSurfaceSize / desiredH);
             desiredW *= ratio;
             desiredH *= ratio;
-        }
-        // Ensure surface covers the window
-        if (desiredW < (float)winW || desiredH < (float)winH) {
-            float coverScale = std::max((float)winW / desiredW, (float)winH / desiredH);
-            desiredW *= coverScale;
-            desiredH *= coverScale;
-            if (desiredW > (float)g_maxBitmapSurfaceSize || desiredH > (float)g_maxBitmapSurfaceSize) {
-                float ratio = std::min((float)g_maxBitmapSurfaceSize / desiredW,
-                                       (float)g_maxBitmapSurfaceSize / desiredH);
-                desiredW *= ratio;
-                desiredH *= ratio;
-            }
         }
         UINT outW = (UINT)std::max(1.0f, std::round(desiredW));
         UINT outH = (UINT)std::max(1.0f, std::round(desiredH));
@@ -3467,8 +3455,8 @@ static bool g_showControls = true;
 static D2D1_SIZE_F GetLogicalImageSize() {
 // [resvg Fix] resvg-rasterized SVGs (CDR/CMX) store the SVG intrinsic
 // dimensions in svgW/svgH, same as the D2D SVG vector path.
-// [CDR Fix] Do NOT use operator bool() — it requires svgDoc (D2D SVG) or
-// bitmap, but resvg path has neither (isResvg=true, bitmap set later).
+// [PDFium Fix] Keep PDF logical size anchored to page points @ 96 DPI so
+// zoom-driven re-rasterization never shifts baseFit, zoom%, or pan clamps.
 auto& res = GetPaneContext(PaneSlot::Primary).resource;
 if (res.isSvg || res.isResvg || res.isMupdf) {
 if (res.svgW > 0.0f && res.svgH > 0.0f) {
@@ -3478,6 +3466,9 @@ if (GetPaneContext(PaneSlot::Primary).metadata.Width > 0 && GetPaneContext(PaneS
 return D2D1::SizeF((float)GetPaneContext(PaneSlot::Primary).metadata.Width, (float)GetPaneContext(PaneSlot::Primary).metadata.Height);
 }
 return D2D1::SizeF(512.0f, 512.0f);
+}
+if (res.isPdfium && res.pdfiumPageWidthPts > 0.0f && res.pdfiumPageHeightPts > 0.0f) {
+    return res.GetSize();
 }
 
     if (GetPaneContext(PaneSlot::Primary).metadata.Width > 8192 || GetPaneContext(PaneSlot::Primary).metadata.Height > 8192) {
@@ -5414,7 +5405,8 @@ int GetCurrentZoomPercent() {
     // Convert to "True Scale" relative to Original Resolution
     VisualState vs = GetVisualState();
     float originalDim = (float)(vs.IsRotated90 ? GetPaneContext(PaneSlot::Primary).metadata.Height : GetPaneContext(PaneSlot::Primary).metadata.Width);
-    if (!GetPaneContext(PaneSlot::Primary).resource.isSvg && originalDim > 0) {
+    const auto& curRes = GetPaneContext(PaneSlot::Primary).resource;
+    if (!curRes.isSvg && !curRes.isPdfium && originalDim > 0) {
         totalScale = totalScale * (effSize.width / originalDim);
     }
     
@@ -8456,8 +8448,12 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd, UINT message, WPARAM wParam, LPA
         }
 
         if (wParam == IDT_CURSOR_BLINK) {
-            // [PDF] Cursor blink for inline page input (no longer needed, but clean up if somehow active)
-            KillTimer(hwnd, IDT_CURSOR_BLINK);
+            if (g_toolbar.IsPageInputActive()) {
+                g_toolbar.TogglePageInputCursor();
+                RequestRepaint(PaintLayer::Static);
+            } else {
+                KillTimer(hwnd, IDT_CURSOR_BLINK);
+            }
             return 0;
         }
 
@@ -10077,6 +10073,7 @@ RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);  // OSD and Border ind
                     }
                 }
                 g_toolbar.SetPageInputActive(false);
+                KillTimer(hwnd, IDT_CURSOR_BLINK);
                 RequestRepaint(PaintLayer::Static);
             }
         }
@@ -10443,11 +10440,11 @@ RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);  // OSD and Border ind
                         PerformAnimSeek(hwnd, prog);
                     }
                 }
-                // [PDF/AI/CDR] Page indicator click - activate inline page input
+                // [PDF/AI/CDR] Page indicator click - activate inline page input (keep current number selected + blinking caret)
                 if (g_toolbar.IsPageIndicatorVisible() && g_toolbar.IsPageIndicatorHit((float)pt.x, (float)pt.y)) {
                     if (!g_toolbar.IsPageInputActive()) {
                         g_toolbar.SetPageInputActive(true);
-                        g_toolbar.ClearPageInput();
+                        SetTimer(hwnd, IDT_CURSOR_BLINK, 500, nullptr);
                         RequestRepaint(PaintLayer::Static);
                     }
                 }
@@ -11547,14 +11544,17 @@ RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);
                     }
                 }
                 g_toolbar.SetPageInputActive(false);
+                KillTimer(hwnd, IDT_CURSOR_BLINK);
                 RequestRepaint(PaintLayer::Static);
                 return 0;
             } else if (wParam == VK_ESCAPE) {
                 g_toolbar.SetPageInputActive(false);
+                KillTimer(hwnd, IDT_CURSOR_BLINK);
                 RequestRepaint(PaintLayer::Static);
                 return 0;
             } else if (wParam == VK_BACK) {
                 g_toolbar.BackspacePageInput();
+                SetTimer(hwnd, IDT_CURSOR_BLINK, 500, nullptr);
                 RequestRepaint(PaintLayer::Static);
                 return 0;
             }
@@ -11565,6 +11565,7 @@ RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);
                     ? static_cast<wchar_t>('0' + (wParam - VK_NUMPAD0))
                     : static_cast<wchar_t>(wParam);
                 g_toolbar.AppendPageInputChar(digit);
+                SetTimer(hwnd, IDT_CURSOR_BLINK, 500, nullptr);
                 RequestRepaint(PaintLayer::Static);
                 return 0;
             }
@@ -13621,6 +13622,10 @@ void ProcessEngineEvents(HWND hwnd) {
                                  res.pdfiumPageHeightPts = (float)evt.rawFrame->height * 72.0f / (float)evt.rawFrame->dpiY;
                                  res.pdfiumRasterW = evt.rawFrame->width;
                                  res.pdfiumRasterH = evt.rawFrame->height;
+                                 // Keep metadata anchored to logical 96dpi page dimensions
+                                 auto& meta = GetPaneContext(PaneSlot::Primary).metadata;
+                                 meta.Width = (UINT)std::max(1.0f, std::round(res.pdfiumPageWidthPts * (96.0f / 72.0f)));
+                                 meta.Height = (UINT)std::max(1.0f, std::round(res.pdfiumPageHeightPts * (96.0f / 72.0f)));
                              }
                          }
                          
@@ -16214,6 +16219,9 @@ void HandlePdfPageResult(HWND hwnd) {
         return;
     }
 
+    // Determine whether this is an actual page change BEFORE updating currentPage
+    const bool isPageChange = (result.pageIndex != g_pagedDoc.currentPage);
+
     // Update paged state
     g_pagedDoc.currentPage = result.pageIndex;
     if (result.pageCount > 0) g_pagedDoc.totalPages = result.pageCount;
@@ -16253,17 +16261,17 @@ void HandlePdfPageResult(HWND hwnd) {
     pane.resource.pdfiumRasterW = result.frame->width;
     pane.resource.pdfiumRasterH = result.frame->height;
 
-    // Update metadata for new page dimensions
-    pane.metadata.Width = (UINT)result.frame->width;
-    pane.metadata.Height = (UINT)result.frame->height;
-    pane.metadata.DpiX = result.frame->dpiX;
-    pane.metadata.DpiY = result.frame->dpiY;
+    // Keep metadata anchored to logical 96dpi page dimensions (not zoom-rasterized bitmap pixels)
+    const float kPtsToPx = 96.0f / 72.0f;
+    pane.metadata.Width = (UINT)std::max(1.0f, std::round(result.pageWidthPoints * kPtsToPx));
+    pane.metadata.Height = (UINT)std::max(1.0f, std::round(result.pageHeightPoints * kPtsToPx));
+    pane.metadata.DpiX = 96.0f;
+    pane.metadata.DpiY = 96.0f;
 
     // [PDFium] Only reset view for actual page changes (navigation).
     // Re-rasterization requests (same page, triggered by zoom) must preserve
     // the current pan/zoom position to avoid jarring jumps.
-    const bool isPageChange = (result.pageIndex != g_pagedDoc.currentPage);
-    if (isPageChange || !pane.resource.isPdfium) {
+    if (isPageChange) {
         pane.view.Reset();
         pane.view.ExifOrientation = 1;
     }

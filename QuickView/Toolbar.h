@@ -179,9 +179,19 @@ public:
         m_currentPage = current;
         m_totalPages = total;
         m_showPageIndicator = (total > 1);
-        if (!m_showPageIndicator) m_pageInputActive = false;
+        if (!m_showPageIndicator) {
+            m_pageInputActive = false;
+            m_pageInputSelectAll = false;
+            m_pageInputCursorVisible = false;
+        }
     }
-    void ClearPageIndicator() { m_showPageIndicator = false; m_pageInputActive = false; m_isImageMode = false; }
+    void ClearPageIndicator() {
+        m_showPageIndicator = false;
+        m_pageInputActive = false;
+        m_pageInputSelectAll = false;
+        m_pageInputCursorVisible = false;
+        m_isImageMode = false;
+    }
     void SetImageMode(bool mode) { m_isImageMode = mode; }
     bool IsImageMode() const { return m_isImageMode; }
     bool IsPageIndicatorVisible() const { return m_showPageIndicator; }
@@ -204,17 +214,47 @@ public:
     // [PDF] Inline page input
     bool IsPageInputActive() const { return m_pageInputActive; }
     void SetPageInputActive(bool active) {
-        if (!active) m_pageInputText.clear();
+        if (active) {
+            if (!m_pageInputActive) {
+                m_pageInputText = std::to_wstring(m_currentPage + 1);
+                m_pageInputSelectAll = true;
+            }
+            m_pageInputCursorVisible = true;
+        } else {
+            m_pageInputText.clear();
+            m_pageInputSelectAll = false;
+            m_pageInputCursorVisible = false;
+        }
         m_pageInputActive = active;
+    }
+    void TogglePageInputCursor() {
+        if (m_pageInputActive) m_pageInputCursorVisible = !m_pageInputCursorVisible;
+    }
+    void ResetPageInputCursorVisible() {
+        if (m_pageInputActive) m_pageInputCursorVisible = true;
     }
     const std::wstring& GetPageInputText() const { return m_pageInputText; }
     void AppendPageInputChar(wchar_t c) {
+        if (m_pageInputSelectAll) {
+            m_pageInputText.clear();
+            m_pageInputSelectAll = false;
+        }
         if (m_pageInputText.size() < 8) m_pageInputText += c;
+        m_pageInputCursorVisible = true;
     }
     void BackspacePageInput() {
-        if (!m_pageInputText.empty()) m_pageInputText.pop_back();
+        if (m_pageInputSelectAll) {
+            m_pageInputText.clear();
+            m_pageInputSelectAll = false;
+        } else if (!m_pageInputText.empty()) {
+            m_pageInputText.pop_back();
+        }
+        m_pageInputCursorVisible = true;
     }
-    void ClearPageInput() { m_pageInputText.clear(); }
+    void ClearPageInput() {
+        m_pageInputText.clear();
+        m_pageInputSelectAll = false;
+    }
     D2D1_RECT_F GetPageInputRect() const { return m_pageIndicatorRect; }
 
 private:
@@ -302,6 +342,8 @@ private:
 
     // [PDF] Inline page input state
     bool m_pageInputActive = false;
+    bool m_pageInputSelectAll = false;
+    bool m_pageInputCursorVisible = false;
     std::wstring m_pageInputText;
     int m_pageInputCursorBlink = 0;
     
