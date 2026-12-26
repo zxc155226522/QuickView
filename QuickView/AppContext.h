@@ -228,7 +228,7 @@ inline D2D1_RECT_F MinimapViewportRectFromLayout(const MinimapLayoutParams& p) {
     } else {
         minimapY = vpBottom - minimapH - p.navigatorOffsetY * s;
     }
-    float margin = 8.0f * s;
+    float margin = 0.0f;
     float minX = p.vpRect.left + margin;
     float maxX = p.vpRect.right - minimapW - margin;
     float minY = topOffset + margin;
@@ -271,8 +271,8 @@ inline MinimapLayoutResult CalculateMinimapLayout(const MinimapLayoutParams& p) 
         minimapY = vpBottom - minimapH - p.navigatorOffsetY * s;
     }
 
-    // Clamp to keep fully within viewport
-    float margin = 8.0f * s;
+    // Clamp to keep fully within viewport (0px margin allows placing flush in any corner)
+    float margin = 0.0f;
     float minX = p.vpRect.left + margin;
     float maxX = p.vpRect.right - minimapW - margin;
     float minY = topOffset + margin;

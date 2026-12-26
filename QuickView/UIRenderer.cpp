@@ -6357,17 +6357,15 @@ void UIRenderer::DrawNavigator(ID2D1DeviceContext* dc) {
         
         if (!shouldShow) continue;
         
-        // [Fix] 鸟瞰图布局计算统一到 CalculateMinimapLayout()，确保绘制 / 拖拽 / 缩放公式一致
-        float toolbarReserved = 0.0f;
-        if (g_toolbar.IsVisible() && !g_toolbar.IsWindowTooNarrow()) {
-            toolbarReserved = g_toolbar.GetReservedHeight();
-        }
+        // [Fix] 鸟瞰图布局统一使用 ComputeMinimapSafeRect() + CalculateMinimapLayout()，
+        // 避免重复扣除标题栏/工具栏/多页翻页栏高度，并确保与拖拽/缩放坐标系完全一致
+        D2D1_RECT_F safeRect = ComputeMinimapSafeRect((float)m_width, (float)m_height, numPanes, minimapIdx, m_showControls);
         MinimapLayoutParams layoutParams{};
-        layoutParams.vpRect = vpRect;
+        layoutParams.vpRect = safeRect;
         layoutParams.winW = (float)m_width;
         layoutParams.uiScale = s;
-        layoutParams.showControls = m_showControls;
-        layoutParams.toolbarReserved = toolbarReserved;
+        layoutParams.showControls = false;
+        layoutParams.toolbarReserved = 0.0f;
         layoutParams.navigatorW = g_config.NavigatorW;
         layoutParams.navigatorH = g_config.NavigatorH;
         layoutParams.navigatorAlignX = g_config.NavigatorAlignX;

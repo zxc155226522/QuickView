@@ -69,3 +69,49 @@ ImageViewportLayout ComputeImageViewportLayout(float windowWidth, float windowHe
     layout.CenterOffsetY = (layout.Top + layout.Bottom) * 0.5f - safeHeight * 0.5f;
     return layout;
 }
+
+D2D1_RECT_F ComputeMinimapSafeRect(float windowWidth, float windowHeight, int numPanes, int minimapIdx, bool showControls) {
+    const float safeW = (std::max)(1.0f, windowWidth);
+    const float safeH = (std::max)(1.0f, windowHeight);
+    const float s = g_uiScale > 0.0f ? g_uiScale : 1.0f;
+
+    D2D1_RECT_F r;
+    if (numPanes == 2) {
+        const float splitX = 0.5f * safeW;
+        r = (minimapIdx == 1)
+            ? D2D1::RectF(0.0f, 0.0f, splitX, safeH)
+            : D2D1::RectF(splitX, 0.0f, safeW, safeH);
+        if (!g_isFullScreen || showControls) {
+            r.top = (std::max)(r.top, 36.0f * s);
+        }
+        if (g_toolbar.IsVisible() && !g_toolbar.IsWindowTooNarrow()) {
+            r.bottom = (std::min)(r.bottom, safeH - g_toolbar.GetReservedHeight());
+        }
+    } else {
+        // Single-pane: start from image viewport (in windowed mode this already excludes
+        // title bar, pinned gallery, left/right multi-page PDF panel, toolbar + multi-page bar,
+        // and bottom thumbnail strip).
+        r = ComputeImageViewportLayout(safeW, safeH).Rect();
+        if (g_isFullScreen) {
+            if (showControls) {
+                r.top = (std::max)(r.top, 36.0f * s);
+            }
+            if (g_pdfThumbPanel.IsVisible() && g_pdfThumbPanel.GetPanelSide() == 3) {
+                r.bottom = (std::min)(r.bottom, g_pdfThumbPanel.GetPanelRect().top);
+            }
+            if (g_imageThumbPanel.IsVisible() && g_imageThumbPanel.GetPanelSide() == 3) {
+                r.bottom = (std::min)(r.bottom, g_imageThumbPanel.GetPanelRect().top);
+            }
+            if (g_toolbar.IsVisible() && !g_toolbar.IsWindowTooNarrow()) {
+                r.bottom = (std::min)(r.bottom, safeH - g_toolbar.GetReservedHeight());
+            }
+        } else if (g_toolbar.IsPdfPageBarVisible() && !g_toolbar.IsWindowTooNarrow()) {
+            // Guarantee clearance above multi-page PDF page-turn bar
+            r.bottom = (std::min)(r.bottom, safeH - g_toolbar.GetReservedHeight());
+        }
+    }
+
+    if (r.right < r.left + 1.0f) r.right = r.left + 1.0f;
+    if (r.bottom < r.top + 1.0f) r.bottom = r.top + 1.0f;
+    return r;
+}

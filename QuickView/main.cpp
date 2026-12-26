@@ -7730,6 +7730,10 @@ static void UpdatePanFromMinimapClick(int idx, POINT pt, HWND hwnd) {
     float vpH = winH;
     if (numPanes == 2) {
         vpW = winW * 0.5f;
+    } else {
+        const ImageViewportLayout viewport = ComputeImageViewportLayout(winW, winH);
+        vpW = viewport.Width;
+        vpH = viewport.Height;
     }
     
     int baseExif = (slot == PaneSlot::Primary) ? g_renderExifOrientation : pane.view.ExifOrientation;
@@ -7774,7 +7778,7 @@ static void UpdatePanFromMinimapClick(int idx, POINT pt, HWND hwnd) {
         MarkCompareDirty();
         RequestRepaint(PaintLayer::Image | PaintLayer::Static | PaintLayer::Dynamic);
     } else {
-        RequestRepaint(PaintLayer::Image | PaintLayer::Dynamic);
+        RequestRepaint(PaintLayer::Image | PaintLayer::Static | PaintLayer::Dynamic);
     }
 }
 
@@ -8962,19 +8966,8 @@ if (wParam == 996) {
                   if (isCompare && g_toolbar.IsComicMode()) numPanes = 2;
                   else if (isCompare && AppContext::GetInstance().Compare.mode == ViewMode::CompareSideBySide) numPanes = 2;
                   
-                  // [Fix] 与 DrawNavigator 完全一致的 vpRect 构造
-                  D2D1_RECT_F vpRect;
-                  if (numPanes == 2) {
-                      float splitX = 0.5f * winW;
-                      // main.cpp 的 idx 0 = Primary（右半），idx 1 = Left（左半）
-                      if (idx == 1) {
-                          vpRect = D2D1::RectF(0.0f, 0.0f, splitX, winH);
-                      } else {
-                          vpRect = D2D1::RectF(splitX, 0.0f, winW, winH);
-                      }
-                  } else {
-                      vpRect = D2D1::RectF(0.0f, 0.0f, winW, winH);
-                  }
+                  // [Fix] 与 DrawNavigator 完全同源的安全边界（已扣除标题栏、多页侧边栏/翻页栏、工具栏与底部缩略图栏）
+                  D2D1_RECT_F safeRect = ComputeMinimapSafeRect(winW, winH, numPanes, idx, g_showControls);
                   
                   float minimapW = minimap.layoutRect.right - minimap.layoutRect.left;
                   float minimapH = minimap.layoutRect.bottom - minimap.layoutRect.top;
@@ -8982,43 +8975,30 @@ if (wParam == 996) {
                   if (minimapW <= 0.0f) minimapW = g_config.NavigatorW * s;
                   if (minimapH <= 0.0f) minimapH = g_config.NavigatorH * s;
                   
-                  // [Fix] 与 DrawNavigator 一致的 topOffset / vpBottom
-                  float toolbarReserved = 0.0f;
-                  if (g_toolbar.IsVisible() && !g_toolbar.IsWindowTooNarrow()) {
-                      toolbarReserved = g_toolbar.GetReservedHeight();
-                  }
-                  float topOffset = vpRect.top;
-                  if (vpRect.right >= winW - 1.0f && g_showControls) {
-                      topOffset += 32.0f * s;
-                  }
-                  float vpBottom = winH - toolbarReserved;
-                  if (numPanes == 2) vpBottom = vpRect.bottom - toolbarReserved;
-                  
-                  // Clamp to keep it fully within the viewport
-                  float margin = 8.0f * s;
-                  float minX = vpRect.left + margin;
-                  float maxX = vpRect.right - minimapW - margin;
-                  float minY = topOffset + margin;
-                  float maxY = vpBottom - minimapH - margin;
+                  // Clamp to keep it fully within the safe viewport (0px margin allows dragging flush to any corner)
+                  float minX = safeRect.left;
+                  float maxX = safeRect.right - minimapW;
+                  float minY = safeRect.top;
+                  float maxY = safeRect.bottom - minimapH;
                   
                   float clampedX = std::clamp(currentMinimapX, minX, (std::max)(minX, maxX));
                   float clampedY = std::clamp(currentMinimapY, minY, (std::max)(minY, maxY));
                   
                   // Dynamically determine closest anchor and update config
-                  if (clampedX + minimapW * 0.5f < vpRect.left + (vpRect.right - vpRect.left) * 0.5f) {
+                  if (clampedX + minimapW * 0.5f < safeRect.left + (safeRect.right - safeRect.left) * 0.5f) {
                       g_config.NavigatorAlignX = 0; // Left
-                      g_config.NavigatorOffsetX = (clampedX - vpRect.left) / s;
+                      g_config.NavigatorOffsetX = (clampedX - safeRect.left) / s;
                   } else {
                       g_config.NavigatorAlignX = 1; // Right
-                      g_config.NavigatorOffsetX = (vpRect.right - (clampedX + minimapW)) / s;
+                      g_config.NavigatorOffsetX = (safeRect.right - (clampedX + minimapW)) / s;
                   }
                   
-                  if (clampedY + minimapH * 0.5f < topOffset + (vpBottom - topOffset) * 0.5f) {
+                  if (clampedY + minimapH * 0.5f < safeRect.top + (safeRect.bottom - safeRect.top) * 0.5f) {
                       g_config.NavigatorAlignY = 0; // Top
-                      g_config.NavigatorOffsetY = (clampedY - topOffset) / s;
+                      g_config.NavigatorOffsetY = (clampedY - safeRect.top) / s;
                   } else {
                       g_config.NavigatorAlignY = 1; // Bottom
-                      g_config.NavigatorOffsetY = (vpBottom - (clampedY + minimapH)) / s;
+                      g_config.NavigatorOffsetY = (safeRect.bottom - (clampedY + minimapH)) / s;
                   }
                   
                   RequestRepaint(PaintLayer::Static | PaintLayer::Dynamic);
@@ -9035,28 +9015,27 @@ if (wParam == 996) {
                   float winW = (float)(rcClient.right - rcClient.left);
                   float winH = (float)(rcClient.bottom - rcClient.top);
 
-                  // [Fix] 与 DrawNavigator 一致的 topOffset / vpBottom
-                  float toolbarReserved = 0.0f;
-                  if (g_toolbar.IsVisible() && !g_toolbar.IsWindowTooNarrow()) {
-                      toolbarReserved = g_toolbar.GetReservedHeight();
-                  }
-                  float topOffset = 0.0f;
-                  if (winW >= (float)rcClient.right - 1.0f && g_showControls) topOffset += 32.0f * s;
-                  float vpBottom = winH - toolbarReserved;
+                  bool isCompare = IsCompareModeActive();
+                  int numPanes = 1;
+                  if (isCompare && g_toolbar.IsComicMode()) numPanes = 2;
+                  else if (isCompare && AppContext::GetInstance().Compare.mode == ViewMode::CompareSideBySide) numPanes = 2;
+
+                  // [Fix] 与 DrawNavigator 完全同源的安全边界
+                  D2D1_RECT_F safeRect = ComputeMinimapSafeRect(winW, winH, numPanes, idx, g_showControls);
 
                   float fixedX = 0.0f, fixedY = 0.0f;
                   if (corner == 0) {
                       // 拖左上角 -> 以右下角为固定锚点 (对齐右下)，反算 offset 使右下角不跳变
                       g_config.NavigatorAlignX = 1; g_config.NavigatorAlignY = 1;
                       fixedX = minimap.layoutRect.right; fixedY = minimap.layoutRect.bottom;
-                      g_config.NavigatorOffsetX = (winW - fixedX) / s;
-                      g_config.NavigatorOffsetY = (vpBottom - fixedY) / s;
+                      g_config.NavigatorOffsetX = (std::max)(0.0f, (safeRect.right - fixedX) / s);
+                      g_config.NavigatorOffsetY = (std::max)(0.0f, (safeRect.bottom - fixedY) / s);
                   } else {
                       // 拖右下角 -> 以左上角为固定锚点 (对齐左上)，反算 offset 使左上角不跳变
                       g_config.NavigatorAlignX = 0; g_config.NavigatorAlignY = 0;
                       fixedX = minimap.layoutRect.left; fixedY = minimap.layoutRect.top;
-                      g_config.NavigatorOffsetX = (fixedX - 0.0f) / s;
-                      g_config.NavigatorOffsetY = (fixedY - topOffset) / s;
+                      g_config.NavigatorOffsetX = (std::max)(0.0f, (fixedX - safeRect.left) / s);
+                      g_config.NavigatorOffsetY = (std::max)(0.0f, (fixedY - safeRect.top) / s);
                   }
                   // 自由尺寸：W/H 各自跟随鼠标，不锁比例；固定对面角不动
                   const int NAV_MIN = 60, NAV_MAX = 600;
@@ -10047,7 +10026,8 @@ RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);  // OSD and Border ind
             auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
             int idx = nav.Index();
             if (!g_isLoading) {
-                if (nav.Count() > 1 && idx >= 0 && (size_t)idx < nav.Count()) {
+                if ((!g_pagedDoc.active || g_pagedDoc.totalPages <= 1) &&
+                    nav.Count() > 1 && idx >= 0 && (size_t)idx < nav.Count()) {
                     g_toolbar.SetImageMode(true);
                     g_toolbar.SetPageIndicator((uint32_t)idx, (uint32_t)nav.Count());
                 }
@@ -10066,14 +10046,14 @@ RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);  // OSD and Border ind
                 !g_imageThumbPanel.IsVisible() || !scanPartial ||
                 (!currentInTail &&
                  g_imageThumbPanel.GetCurrentImageIndex() != idx);
-            // [异步目录扫描] 全量列表到达后同步缩略图栏（不等待主图加载完成）：
-            if ((!g_pagedDoc.active || g_pagedDoc.totalPages <= 1) && !g_imagePath.empty() &&
+            // [异步目录扫描] 全量列表到达后同步缩略图栏（不等待主图加载完成，多页 PDF 同样保留）：
+            if (!g_imagePath.empty() &&
                 g_config.ImageThumbPanelSide != 2 && shouldRefreshPanel &&
                 nav.Count() >= 1 && idx >= 0 && (size_t)idx < nav.Count()) {
                 g_imageThumbPanel.SetPanelSide(g_config.ImageThumbPanelSide);
                 g_imageThumbPanel.ShowImageThumbnails(&nav, nav.Index(), (uint32_t)nav.Count());
                 RECT rcClient; GetClientRect(hwnd, &rcClient);
-                g_imageThumbPanel.UpdateLayout(D2D1::RectF(0.0f, 0.0f,
+                UpdateAllThumbPanelsLayout(D2D1::RectF(0.0f, 0.0f,
                     (float)(rcClient.right - rcClient.left),
                     (float)(rcClient.bottom - rcClient.top)));
                 RequestRepaint(PaintLayer::Static);
@@ -12984,7 +12964,7 @@ const std::wstring& contextPath = contextLeft ? GetPaneContext(PaneSlot::Left).p
             if (g_pagedDoc.active && g_pagedDoc.totalPages > 1) {
                 g_pdfThumbPanel.OnDocumentOpened(GetPaneContext(PaneSlot::Primary).path, g_pagedDoc.totalPages);
             }
-            g_pdfThumbPanel.UpdateLayout(fullRect);
+            UpdateAllThumbPanelsLayout(fullRect);
 
             g_toolbar.UpdateLayout((float)rcClient.right, (float)rcClient.bottom);
             // [Same container] Image/page re-fits into the viewport changed by the panel
@@ -14002,7 +13982,6 @@ void ProcessEngineEvents(HWND hwnd) {
                         }
                     }
                     if (pages > 1) {
-                        if (g_imageThumbPanel.IsVisible()) g_imageThumbPanel.OnDocumentClosed();
                         g_pagedDoc.active = true;
                         g_pagedDoc.currentPage = 0;
                         g_pagedDoc.totalPages = pages;
@@ -14049,7 +14028,7 @@ void ProcessEngineEvents(HWND hwnd) {
                                 D2D1_RECT_F fullRect = D2D1::RectF(0.0f, 0.0f,
                                                                      (float)(rcClient.right - rcClient.left),
                                                                      (float)(rcClient.bottom - rcClient.top));
-                                g_pdfThumbPanel.UpdateLayout(fullRect);
+                                UpdateAllThumbPanelsLayout(fullRect);
                                 RequestRepaint(PaintLayer::Static);
                             }
                         }
@@ -14065,35 +14044,34 @@ void ProcessEngineEvents(HWND hwnd) {
                         SyncThumbPanelsWithToolbar(hwnd);
                         RequestRepaint(PaintLayer::Static);
                     }
-                    if (pages <= 1) {
-                        // [Image Mode] Show folder image thumbnails whenever enabled, regardless of file count
-                        if (g_config.ImageThumbPanelSide != 2) {
-                            auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
-                            if (nav.Count() >= 1) {
-                                g_imageThumbPanel.SetPanelSide(g_config.ImageThumbPanelSide);
-                                g_imageThumbPanel.ShowImageThumbnails(&nav, nav.Index(), (uint32_t)nav.Count());
-                                RECT rcClient; GetClientRect(hwnd, &rcClient);
-                                D2D1_RECT_F fullRect = D2D1::RectF(0.0f, 0.0f,
-                                                                     (float)(rcClient.right - rcClient.left),
-                                                                     (float)(rcClient.bottom - rcClient.top));
-                                g_imageThumbPanel.UpdateLayout(fullRect);
-                                RequestRepaint(PaintLayer::Static);
-                            }
+                    // [Image Strip] Show folder image thumbnails whenever enabled (including multi-page PDF/CDR)
+                    if (g_config.ImageThumbPanelSide != 2) {
+                        auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
+                        if (nav.Count() >= 1) {
+                            g_imageThumbPanel.SetPanelSide(g_config.ImageThumbPanelSide);
+                            g_imageThumbPanel.ShowImageThumbnails(&nav, nav.Index(), (uint32_t)nav.Count());
+                            RECT rcClient; GetClientRect(hwnd, &rcClient);
+                            D2D1_RECT_F fullRect = D2D1::RectF(0.0f, 0.0f,
+                                                                 (float)(rcClient.right - rcClient.left),
+                                                                 (float)(rcClient.bottom - rcClient.top));
+                            UpdateAllThumbPanelsLayout(fullRect);
+                            RequestRepaint(PaintLayer::Static);
                         }
                     }
                 }
 
                 // [Image Mode] Update image position indicator after navigation
-                if (!isPreview && (!g_pagedDoc.active || g_pagedDoc.totalPages <= 1)) {
+                if (!isPreview) {
                     auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
                     int idx = nav.Index();
-                    if (g_toolbar.IsImageMode() && idx >= 0 && (size_t)idx < nav.Count()) {
+                    if ((!g_pagedDoc.active || g_pagedDoc.totalPages <= 1) &&
+                        g_toolbar.IsImageMode() && idx >= 0 && (size_t)idx < nav.Count()) {
                         g_toolbar.SetPageIndicator((uint32_t)idx, (uint32_t)nav.Count());
                         RECT rcUpd; GetClientRect(hwnd, &rcUpd);
                         g_toolbar.UpdateLayout((float)rcUpd.right, (float)rcUpd.bottom);
                         RequestRepaint(PaintLayer::Static);
                     }
-                    // [Thumbnail Panel] Update current image in panel
+                    // [Thumbnail Panel] Update current image in panel (even on multi-page docs)
                     if (g_imageThumbPanel.IsVisible() && idx >= 0) {
                         g_imageThumbPanel.SetCurrentImageIndex(idx);
                     }

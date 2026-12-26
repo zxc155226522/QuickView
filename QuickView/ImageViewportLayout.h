@@ -18,3 +18,4 @@ struct ImageViewportLayout {
 };
 
 ImageViewportLayout ComputeImageViewportLayout(float windowWidth, float windowHeight);
+D2D1_RECT_F ComputeMinimapSafeRect(float windowWidth, float windowHeight, int numPanes, int minimapIdx, bool showControls);
