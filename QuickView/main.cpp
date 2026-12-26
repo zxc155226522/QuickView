@@ -6431,11 +6431,12 @@ if (g_config.CanvasColor == 5 && g_config.SwatchColorIndex >= 0 && g_config.Swat
     showGrid = false;
     g_compEngine->SetCheckerboardMode(false);
 }
-    // Compute viewport layout
+    // Compute viewport layout — isolate canvas background and image strictly inside viewport
     const ImageViewportLayout viewport = ComputeImageViewportLayout(winW, winH);
-    g_compEngine->UpdateBackground(winW, winH, bgColor, showGrid);
+    const D2D1_RECT_F viewportRect = viewport.Rect();
+    g_compEngine->UpdateBackground(winW, winH, bgColor, showGrid, &viewportRect);
 
-    g_compEngine->SetImageViewport(viewport.Rect());
+    g_compEngine->SetImageViewport(viewportRect);
 
     if (IsCompareModeActive()) {
         AppContext::GetInstance().ZoomAnimCtrl->Reset();

@@ -56,14 +56,7 @@ Toolbar::Toolbar() {
 Toolbar::~Toolbar() {}
 
 float Toolbar::GetReservedHeight() const {
-  float reserved = 36.0f * m_uiScale; // Same as title bar height
-  // [PDF] Reserve the page-turn bar strip below the preview (4px gap + bar)
-  if (IsPdfPageBarVisible()) {
-    const float buttonSize = BUTTON_SIZE * m_uiScale;
-    const float padY = PADDING_Y * m_uiScale;
-    reserved += (4.0f * m_uiScale) + (buttonSize + padY * 2);
-  }
-  return reserved;
+  return 36.0f * m_uiScale; // Single-row docked bar matching title bar height
 }
 
 void Toolbar::SetUIScale(float scale) {
@@ -192,6 +185,7 @@ void Toolbar::UpdateLayout(float winW, float winH) {
       {ToolbarButtonID::Gallery},
       {ToolbarButtonID::CompareToggle},
       {ToolbarButtonID::RotateL, ToolbarButtonID::RotateR},
+      {ToolbarButtonID::PageFirst, ToolbarButtonID::PageLast},
       {ToolbarButtonID::Prev, ToolbarButtonID::Next},  // Core — hide => hide toolbar
   };
   static constexpr ResponsiveHideGroup kCompareHideOrder[] = {
@@ -317,10 +311,279 @@ void Toolbar::UpdateLayout(float winW, float winH) {
     return true;
   };
 
-  // Helper: calculate total toolbar width for the current visible button set
-  // [PDF] The page-turn group lives in its own bar below the preview, so it is
-  // excluded from the docked toolbar width entirely.
-  auto calcTotalWidth = [&]() -> float {
+  const bool isThreeSegmentNormal = !m_compareMode && !m_animMode && !m_slideshowMode;
+  const float barH = buttonSize + padY * 2;
+  const float startY = winH - bottomMargin - barH;
+
+  // Full-width docked bar (zero overlay gap, flush with window bottom)
+  m_bgRect = D2D1::RoundedRect(
+      D2D1::RectF(0.0f, startY, winW, startY + barH + bottomMargin),
+      0.0f, 0.0f);
+
+  m_pdfPageGroupRect = D2D1::RoundedRect(D2D1::RectF(0, 0, 0, 0), 0.0f, 0.0f);
+  m_pdfPageLabelRect = D2D1::RectF(0, 0, 0, 0);
+  m_dividerCount = 0;
+  m_compareStepRect = D2D1::RectF(0, 0, 0, 0);
+  m_compareStepUpRect = D2D1::RectF(0, 0, 0, 0);
+  m_compareStepDownRect = D2D1::RectF(0, 0, 0, 0);
+  m_animSpeedRect = D2D1::RectF(0, 0, 0, 0);
+  m_animSpeedUpRect = D2D1::RectF(0, 0, 0, 0);
+  m_animSpeedDownRect = D2D1::RectF(0, 0, 0, 0);
+  m_animProgressRect = D2D1::RectF(0, 0, 0, 0);
+  m_pageIndicatorRect = D2D1::RectF(0, 0, 0, 0);
+  for (int i = 0; i < 10; ++i) m_swatchRects[i] = D2D1::RectF(0, 0, 0, 0);
+
+  if (m_animMode) {
+      // Expand upwards to capture pointer tip and frame text, contract downwards to avoid buttons (+2.0f)
+      m_animProgressRect = D2D1::RectF(
+          m_bgRect.rect.left + 20.0f * m_uiScale,
+          m_bgRect.rect.top - 28.0f * m_uiScale,
+          m_bgRect.rect.right - 20.0f * m_uiScale,
+          m_bgRect.rect.top + 2.0f * m_uiScale);
+  }
+
+  // Sync dynamic button icons/toggles upfront
+  for (auto &btn : m_buttons) {
+    if (btn.id == ToolbarButtonID::Pin) {
+      btn.isToggled = m_isPinned;
+      btn.iconGlyph = m_isPinned ? Icons::Unpin : Icons::Pin;
+    } else if (btn.id == ToolbarButtonID::LockSize) {
+      btn.isToggled = g_runtime.LockWindowSize;
+      btn.iconGlyph = g_runtime.LockWindowSize ? Icons::Lock : Icons::Unlock;
+    } else if (btn.id == ToolbarButtonID::CompareToggle) {
+      btn.iconGlyph = Icons::CompareToggle;
+    }
+    btn.rect = D2D1::RectF(0, 0, 0, 0);
+  }
+
+  if (isThreeSegmentNormal) {
+    // =========================================================================
+    // [Plan A] Balanced 3-Segment Docked Toolbar:
+    //   Left   : Multi-page PDF/document page-turn capsule (only for paged docs)
+    //   Center : File navigation | Transform | View & Panel toggles (grouped with 1px dividers)
+    //   Right  : 10 background swatches (exact width calculation, zero right clipping)
+    // =========================================================================
+    const float s = m_uiScale;
+    const float sectionGap = 10.0f * s;
+    const float divSpace = 11.0f * s;
+    const float indicatorGap = 1.0f * s;
+
+    const bool hasPdfGroup = HasPdfPageControls();
+    const float pdfBtnSize = 22.0f * s;
+    const float pdfGroupH = 26.0f * s;
+    const float pdfPadX = 7.0f * s;
+    const float pdfLabelW = 16.0f * s;
+    const float pdfLabelGap = 2.0f * s;
+    const float pdfIndW = 64.0f * s;
+    const float pdfGroupW = hasPdfGroup
+        ? (pdfPadX * 2.0f + pdfLabelW + pdfLabelGap + pdfBtnSize * 4.0f + gap * 2.0f + indicatorGap * 2.0f + pdfIndW)
+        : 0.0f;
+
+    const float imgIndW = 74.0f * s;
+    const bool hasInlineImgIndicator = m_showPageIndicator && !hasPdfGroup;
+
+    const float swatchDiameter = 14.0f * s;
+    const float swatchGap = 3.0f * s;
+    const float swatchBlockW = 10.0f * swatchDiameter + 9.0f * swatchGap;
+
+    auto isFileNavBtn = [](ToolbarButtonID id) {
+      return id == ToolbarButtonID::PageFirst || id == ToolbarButtonID::Prev ||
+             id == ToolbarButtonID::Next || id == ToolbarButtonID::PageLast;
+    };
+    auto isTransformBtn = [](ToolbarButtonID id) {
+      return id == ToolbarButtonID::RotateL || id == ToolbarButtonID::RotateR ||
+             id == ToolbarButtonID::FlipH;
+    };
+
+    auto calcCenterWidth = [&]() -> float {
+      int nFile = 0, nTrans = 0, nView = 0;
+      bool hasPrev = false, hasNext = false;
+      for (const auto &btn : m_buttons) {
+        if (!isVisibleButton(btn) || isPdfPageNavButton(btn.id)) continue;
+        if (isFileNavBtn(btn.id)) {
+          nFile++;
+          if (btn.id == ToolbarButtonID::Prev) hasPrev = true;
+          if (btn.id == ToolbarButtonID::Next) hasNext = true;
+        } else if (isTransformBtn(btn.id)) {
+          nTrans++;
+        } else {
+          nView++;
+        }
+      }
+      auto groupW = [&](int n) -> float {
+        return (n > 0) ? (n * buttonSize + (n - 1) * gap) : 0.0f;
+      };
+      float wFile = groupW(nFile);
+      if (hasInlineImgIndicator && hasPrev && hasNext) {
+        wFile += imgIndW + indicatorGap * 2.0f - gap;
+      }
+      float wTrans = groupW(nTrans);
+      float wView = groupW(nView);
+      int activeGroups = (nFile > 0 ? 1 : 0) + (nTrans > 0 ? 1 : 0) + (nView > 0 ? 1 : 0);
+      float dividersW = (activeGroups > 1) ? ((activeGroups - 1) * divSpace) : 0.0f;
+      return wFile + wTrans + wView + dividersW;
+    };
+
+    auto calcNeededW = [&](bool incPdf, bool incSwatches) -> float {
+      float cw = calcCenterWidth();
+      float w = padX * 2.0f + cw;
+      if (incPdf && pdfGroupW > 0.0f) {
+        w += pdfGroupW + (cw > 0.0f ? sectionGap : 0.0f);
+      }
+      if (incSwatches) {
+        w += swatchBlockW + (cw > 0.0f || (incPdf && pdfGroupW > 0.0f) ? sectionGap : 0.0f);
+      }
+      return w;
+    };
+
+    // Responsive fit: hide swatches first, then lower-priority center groups
+    m_responsiveHiddenSet = 0;
+    m_windowTooNarrow = false;
+    bool showSwatches = !m_comicMode;
+    bool showPdfGroup = hasPdfGroup;
+
+    if (showSwatches && calcNeededW(showPdfGroup, true) > winW) {
+      showSwatches = false;
+    }
+
+    if (calcNeededW(showPdfGroup, showSwatches) > winW) {
+      for (int g = 0; g < hideOrderCount; ++g) {
+        for (int k = 0; k < 4 && hideOrder[g].ids[k] != ToolbarButtonID::None; ++k) {
+          auto idx = static_cast<unsigned>(hideOrder[g].ids[k]);
+          if (idx < 64) m_responsiveHiddenSet |= (1ULL << idx);
+        }
+        if (calcNeededW(showPdfGroup, showSwatches) <= winW) break;
+        if (g == hideOrderCount - 1) {
+          if (showPdfGroup && (padX * 2.0f + pdfGroupW <= winW)) {
+            // Keep at least the PDF page controls if they still fit
+          } else {
+            m_windowTooNarrow = true;
+          }
+        }
+      }
+    }
+
+    const float centerW = calcCenterWidth();
+    m_minRequiredWidth = calcNeededW(showPdfGroup, showSwatches);
+
+    // 1) Left Segment: Integrated PDF Page-Turn Capsule
+    if (showPdfGroup && !m_windowTooNarrow) {
+      const float gx = padX;
+      const float gy = startY + (barH - pdfGroupH) * 0.5f;
+      m_pdfPageGroupRect = D2D1::RoundedRect(
+          D2D1::RectF(gx, gy, gx + pdfGroupW, gy + pdfGroupH),
+          pdfGroupH * 0.5f, pdfGroupH * 0.5f);
+      m_pdfPageLabelRect = D2D1::RectF(gx + pdfPadX, gy, gx + pdfPadX + pdfLabelW, gy + pdfGroupH);
+
+      float bx = gx + pdfPadX + pdfLabelW + pdfLabelGap;
+      const float by = startY + (barH - pdfBtnSize) * 0.5f;
+      const float indH = pdfBtnSize * 0.86f;
+      const float indY = startY + (barH - indH) * 0.5f;
+
+      for (auto &btn : m_buttons) {
+        if (!isPdfPageNavButton(btn.id)) continue;
+        btn.rect = D2D1::RectF(bx, by, bx + pdfBtnSize, by + pdfBtnSize);
+        const bool beforeInd = (btn.id == ToolbarButtonID::PdfPagePrev);
+        const bool afterInd = (btn.id == ToolbarButtonID::PdfPageNext);
+        const float navGap = (beforeInd || afterInd) ? indicatorGap : gap;
+        bx += pdfBtnSize + navGap;
+        if (beforeInd) {
+          m_pageIndicatorRect = D2D1::RectF(bx, indY, bx + pdfIndW, indY + indH);
+          bx += pdfIndW + indicatorGap;
+        }
+      }
+    }
+
+    // 2) Right Segment: 10 Swatches (strictly right-aligned inside winW - padX)
+    if (showSwatches && !m_windowTooNarrow) {
+      float sx = winW - padX - swatchBlockW;
+      const float sy = startY + (barH - swatchDiameter) * 0.5f;
+      for (int i = 0; i < 10; ++i) {
+        m_swatchRects[i] = D2D1::RectF(sx, sy, sx + swatchDiameter, sy + swatchDiameter);
+        sx += swatchDiameter + swatchGap;
+      }
+    }
+
+    // 3) Center Segment: Balanced centered tools (never colliding with left or right)
+    if (centerW > 0.0f && !m_windowTooNarrow) {
+      const float availLeft = padX + (showPdfGroup ? (pdfGroupW + sectionGap) : 0.0f);
+      const float availRight = winW - padX - (showSwatches ? (swatchBlockW + sectionGap) : 0.0f);
+      float cx = (winW - centerW) * 0.5f;
+      if (cx < availLeft || cx + centerW > availRight) {
+        cx = availLeft + (std::max)(0.0f, (availRight - availLeft - centerW) * 0.5f);
+      }
+      const float cy = startY + padY;
+      const float indH = buttonSize * 0.82f;
+      const float indY = cy + (buttonSize - indH) * 0.5f;
+
+      bool hasPrevVis = false, hasNextVis = false;
+      for (const auto &btn : m_buttons) {
+        if (!isVisibleButton(btn)) continue;
+        if (btn.id == ToolbarButtonID::Prev) hasPrevVis = true;
+        if (btn.id == ToolbarButtonID::Next) hasNextVis = true;
+      }
+
+      auto layoutGroup = [&](auto pred, bool insertInlineIndicator) -> bool {
+        bool placedAny = false;
+        for (auto &btn : m_buttons) {
+          if (!isVisibleButton(btn) || isPdfPageNavButton(btn.id) || !pred(btn.id)) continue;
+          if (placedAny) {
+            bool afterInd = insertInlineIndicator && hasPrevVis && hasNextVis && (btn.id == ToolbarButtonID::Next);
+            cx += afterInd ? 0.0f : gap;
+          }
+          btn.rect = D2D1::RectF(cx, cy, cx + buttonSize, cy + buttonSize);
+          cx += buttonSize;
+          if (insertInlineIndicator && hasPrevVis && hasNextVis && btn.id == ToolbarButtonID::Prev) {
+            cx += indicatorGap;
+            m_pageIndicatorRect = D2D1::RectF(cx, indY, cx + imgIndW, indY + indH);
+            cx += imgIndW + indicatorGap;
+          }
+          placedAny = true;
+        }
+        return placedAny;
+      };
+
+      bool anyPlaced = false;
+      auto emitDividerIfNeeded = [&]() {
+        if (anyPlaced && m_dividerCount < 4) {
+          m_dividerXs[m_dividerCount++] = cx + divSpace * 0.5f;
+          cx += divSpace;
+        }
+      };
+
+      // Group 1: File navigation
+      bool hasFile = false;
+      for (const auto &b : m_buttons) if (isVisibleButton(b) && isFileNavBtn(b.id)) { hasFile = true; break; }
+      if (hasFile) {
+        layoutGroup(isFileNavBtn, hasInlineImgIndicator);
+        anyPlaced = true;
+      }
+
+      // Group 2: Rotate & Flip
+      bool hasTrans = false;
+      for (const auto &b : m_buttons) if (isVisibleButton(b) && isTransformBtn(b.id)) { hasTrans = true; break; }
+      if (hasTrans) {
+        emitDividerIfNeeded();
+        layoutGroup(isTransformBtn, false);
+        anyPlaced = true;
+      }
+
+      // Group 3: Gallery, RAW, Gamut, Thumbnail Panel Toggles
+      auto isViewBtn = [&](ToolbarButtonID id) { return !isFileNavBtn(id) && !isTransformBtn(id); };
+      bool hasView = false;
+      for (const auto &b : m_buttons) if (isVisibleButton(b) && !isPdfPageNavButton(b.id) && isViewBtn(b.id)) { hasView = true; break; }
+      if (hasView) {
+        emitDividerIfNeeded();
+        layoutGroup(isViewBtn, false);
+      }
+    }
+    return;
+  }
+
+  // ===========================================================================
+  // Special Modes (Compare / Animation / Slideshow): Centered linear layout
+  // ===========================================================================
+  auto calcSpecialWidth = [&]() -> float {
     int count = 0;
     bool hasZoom = false;
     bool hasSpeed = (m_animMode || m_slideshowMode);
@@ -330,25 +593,9 @@ void Toolbar::UpdateLayout(float winW, float winH) {
         if (isVisibleButton(btn)) hasZoom = true;
       }
     }
-    // If AnimNextFrame is hidden (responsive), the speed capsule should also vanish
     if (hasSpeed && isResponsiveHidden(ToolbarButtonID::AnimNextFrame)) hasSpeed = false;
 
-    float w = padX * 2 + (count * buttonSize);
-    // Count gaps: (count-1) standard gaps + 1 group gap if PageLast is visible
-    int gapCount = (count > 1) ? (count - 1) : 0;
-    bool hasPageLast = false;
-    for (const auto &btn : m_buttons) {
-      if (isVisibleButton(btn) && btn.id == ToolbarButtonID::PageLast) { hasPageLast = true; break; }
-    }
-    w += gapCount * gap;
-    if (hasPageLast) {
-      w += (GROUP_GAP - GAP) * m_uiScale; // Replace one GAP with GROUP_GAP
-    }
-    // [PDF] Page indicator width — inline between Prev and Next (part of the flow).
-    // In paged-doc mode the indicator moved into the floating page-turn bar.
-    if (m_showPageIndicator && !IsPdfPageBarVisible()) {
-      w += 80.0f * m_uiScale; // page indicator pill width (reduced from 100)
-    }
+    float w = padX * 2 + (count * buttonSize) + ((count > 1) ? (count - 1) * gap : 0.0f);
     if (m_compareMode && hasZoom) {
       const float zoomGap = 2.0f * m_uiScale;
       w += (56.0f * m_uiScale) + (zoomGap * 2.0f) - gap;
@@ -360,281 +607,63 @@ void Toolbar::UpdateLayout(float winW, float winH) {
     return w;
   };
 
-  // --- Responsive Hide Loop ---
   m_responsiveHiddenSet = 0;
   m_windowTooNarrow = false;
-  float totalW = calcTotalWidth();
-
+  float totalW = calcSpecialWidth();
   if (totalW > winW) {
-    // Progressively hide groups until it fits or we exhaust all groups
     for (int g = 0; g < hideOrderCount; ++g) {
-      // Mark all buttons in this group as responsively hidden
       for (int k = 0; k < 4 && hideOrder[g].ids[k] != ToolbarButtonID::None; ++k) {
         auto idx = static_cast<unsigned>(hideOrder[g].ids[k]);
         if (idx < 64) m_responsiveHiddenSet |= (1ULL << idx);
       }
-      totalW = calcTotalWidth();
-      if (totalW <= winW) break;  // Fits now
-
-      // If we just hid the last (core) group and it still doesn't fit → hide entire toolbar
-      if (g == hideOrderCount - 1) {
-        m_windowTooNarrow = true;
-      }
+      totalW = calcSpecialWidth();
+      if (totalW <= winW) break;
+      if (g == hideOrderCount - 1) m_windowTooNarrow = true;
     }
   }
-
-  // [Swatch] Calculate swatch section within toolbar capsule
-  bool showSwatches = !m_compareMode && !m_animMode && !m_slideshowMode && !m_comicMode;
-  const float swatchDiameter = 14.0f * m_uiScale;
-  const float swatchGap = 3.0f * m_uiScale;
-  const float swatchSeparatorGap = 12.0f * m_uiScale;
-  float swatchSectionW = 0.0f;
-  if (showSwatches) {
-    swatchSectionW = swatchSeparatorGap + 9.0f * swatchDiameter + 8.0f * swatchGap;
-    if (totalW + swatchSectionW > winW) {
-      showSwatches = false;
-      swatchSectionW = 0.0f;
-    }
-  }
-  totalW += swatchSectionW;
-
   m_minRequiredWidth = totalW + (PADDING_X * 2 * m_uiScale);
 
-  float startX = (winW - totalW) / 2.0f;
-  float startY = winH - bottomMargin - buttonSize - padY * 2;
-
-  // Full-width docked bar (not floating capsule)
-  m_bgRect =
-      D2D1::RoundedRect(D2D1::RectF(0, startY, winW,
-                                    startY + buttonSize + padY * 2 + bottomMargin),
-                        0.0f, 0.0f // Sharp corners for docked bar
-      );
-
-  // Helper: check if a button is part of the page navigation group
-  auto isPageNavGroup = [](ToolbarButtonID id) {
-    return id == ToolbarButtonID::PageFirst ||
-           id == ToolbarButtonID::Prev ||
-           id == ToolbarButtonID::Next ||
-           id == ToolbarButtonID::PageLast ||
-           id == ToolbarButtonID::PdfPageFirst ||
-           id == ToolbarButtonID::PdfPagePrev ||
-           id == ToolbarButtonID::PdfPageNext ||
-           id == ToolbarButtonID::PdfPageLast;
-  };
-
-  // Layout Buttons
+  float startX = (winW - totalW) * 0.5f;
   float cx = startX + padX;
   float cy = startY + padY;
   const float stepW = 56.0f * m_uiScale;
   const float stepH = buttonSize * 0.78f;
   const float stepY = cy + (buttonSize - stepH) * 0.5f;
   const float zoomGap = 2.0f * m_uiScale;
-  m_compareStepRect = D2D1::RectF(0, 0, 0, 0);
-  m_compareStepUpRect = D2D1::RectF(0, 0, 0, 0);
-  m_compareStepDownRect = D2D1::RectF(0, 0, 0, 0);
-  m_animSpeedRect = D2D1::RectF(0, 0, 0, 0);
-  m_animSpeedUpRect = D2D1::RectF(0, 0, 0, 0);
-  m_animSpeedDownRect = D2D1::RectF(0, 0, 0, 0);
-  m_animProgressRect = D2D1::RectF(0, 0, 0, 0);
   bool stepInserted = false;
   bool speedInserted = false;
-  
-  if (m_animMode) {
-      // Expand upwards to capture pointer tip and frame text, contract downwards to avoid buttons (+2.0f)
-      m_animProgressRect = D2D1::RectF(m_bgRect.rect.left + 20.0f * m_uiScale, m_bgRect.rect.top - 28.0f * m_uiScale, m_bgRect.rect.right - 20.0f * m_uiScale, m_bgRect.rect.top + 2.0f * m_uiScale);
-  }
 
-  // [PDF] When page indicator is visible, use three-segment layout:
-  // Left buttons | [PageFirst][Prev] [页码] [Next][PageLast] | Right buttons
-  // The page nav group is centered in the window.
-  if (m_showPageIndicator && !m_compareMode && !m_animMode && !m_slideshowMode) {
-    const float indicatorW = 80.0f * m_uiScale;
-    const float indicatorH = buttonSize * 0.82f;
-    const float indicatorGap = 1.0f * m_uiScale; // Tight gap between nav buttons and page indicator
+  for (auto &btn : m_buttons) {
+    if (!isVisibleButton(btn)) continue;
+    btn.rect = D2D1::RectF(cx, cy, cx + buttonSize, cy + buttonSize);
+    cx += buttonSize + gap;
 
-    // All non-pagenav buttons go to the right side (since PageFirst is first in m_buttons array)
-
-    // Calculate widths
-    // Center group is always the file-nav group: PageFirst + Prev + [indicator] + Next + PageLast.
-    // In paged-doc (PDF) mode the indicator moves into the floating page-turn bar,
-    // so the toolbar center holds only the four file-nav buttons.
-    const bool pdfMode = IsPdfPageBarVisible();
-    const float centerW = pdfMode
-        ? buttonSize * 4 + gap * 3
-        : buttonSize * 4 + indicatorW + gap * 2 + indicatorGap * 2;
-    const float centerX = winW * 0.5f;
-    float centerStartX = centerX - centerW * 0.5f;
-    float rightStartX = centerStartX + centerW + gap;
-
-    // Layout right-side buttons from rightStartX going right
-    float rx = rightStartX;
-    // Place center group buttons
-    float ccx = centerStartX;
-    for (auto &btn : m_buttons) {
-      bool visible = isVisibleButton(btn);
-      // Sync Pin State
-      if (btn.id == ToolbarButtonID::Pin) {
-        btn.isToggled = m_isPinned;
-        btn.iconGlyph = m_isPinned ? Icons::Unpin : Icons::Pin;
-      }
-      if (btn.id == ToolbarButtonID::LockSize) {
-          btn.isToggled = g_runtime.LockWindowSize;
-          btn.iconGlyph = g_runtime.LockWindowSize ? Icons::Lock : Icons::Unlock;
-      }
-      if (btn.id == ToolbarButtonID::CompareToggle) {
-        btn.iconGlyph = Icons::CompareToggle;
-      }
-
-      if (!visible) {
-        btn.rect = D2D1::RectF(0, 0, 0, 0);
-        continue;
-      }
-
-      // [PDF] Page-turn buttons are placed in the floating bar further below
-      if (isPdfPageNavButton(btn.id)) {
-        btn.rect = D2D1::RectF(0, 0, 0, 0);
-        continue;
-      }
-
-      if (isPageNavGroup(btn.id)) {
-        // Place in center group
-        btn.rect = D2D1::RectF(ccx, cy, ccx + buttonSize, cy + buttonSize);
-        // Use tighter gap between nav buttons and page indicator
-        bool beforeIndicator = (btn.id == ToolbarButtonID::Prev);
-        bool afterIndicator = (btn.id == ToolbarButtonID::Next);
-        float navGap = (beforeIndicator || afterIndicator) ? indicatorGap : gap;
-        ccx += buttonSize + navGap;
-        // Insert page indicator after Prev (image mode only; in paged-doc mode
-        // the indicator lives in the floating page-turn bar below the preview)
-        if (btn.id == ToolbarButtonID::Prev && !pdfMode) {
-          const float indicatorY = cy + (buttonSize - indicatorH) * 0.5f;
-          m_pageIndicatorRect = D2D1::RectF(ccx, indicatorY, ccx + indicatorW, indicatorY + indicatorH);
-          ccx += indicatorW + indicatorGap; // indicator width + tight gap before Next
-        }
-      } else {
-        // Right-side button
-        btn.rect = D2D1::RectF(rx, cy, rx + buttonSize, cy + buttonSize);
-        rx += buttonSize + gap;
-      }
+    if (m_compareMode && btn.id == ToolbarButtonID::CompareZoomIn && !stepInserted) {
+      cx -= gap;
+      cx += zoomGap;
+      m_compareStepRect = D2D1::RectF(cx, stepY, cx + stepW, stepY + stepH);
+      const float stepBtnW = 14.0f * m_uiScale;
+      m_compareStepUpRect = D2D1::RectF(m_compareStepRect.right - stepBtnW, m_compareStepRect.top,
+                                        m_compareStepRect.right, m_compareStepRect.top + (stepH * 0.5f));
+      m_compareStepDownRect = D2D1::RectF(m_compareStepRect.right - stepBtnW, m_compareStepRect.top + (stepH * 0.5f),
+                                          m_compareStepRect.right, m_compareStepRect.bottom);
+      cx += stepW + zoomGap;
+      stepInserted = true;
     }
-  } else {
-    // Standard linear layout (no page indicator or compare/anim/slideshow mode)
-    for (auto &btn : m_buttons) {
-      bool visible = isVisibleButton(btn);
-      // Sync Pin State
-      if (btn.id == ToolbarButtonID::Pin) {
-        btn.isToggled = m_isPinned;
-        btn.iconGlyph = m_isPinned ? Icons::Unpin : Icons::Pin;
-      }
-      if (btn.id == ToolbarButtonID::LockSize) {
-          btn.isToggled = g_runtime.LockWindowSize;
-          btn.iconGlyph = g_runtime.LockWindowSize ? Icons::Lock : Icons::Unlock;
-      }
-
-      if (btn.id == ToolbarButtonID::CompareToggle) {
-        btn.iconGlyph = Icons::CompareToggle;
-      }
-
-      if (visible) {
-        btn.rect = D2D1::RectF(cx, cy, cx + buttonSize, cy + buttonSize);
-        // Use group gap after navigation buttons (PageLast) to separate from function buttons
-        float usedGap = (btn.id == ToolbarButtonID::PageLast) ? (GROUP_GAP * m_uiScale) : gap;
-        cx += buttonSize + usedGap;
-
-        if (m_compareMode && btn.id == ToolbarButtonID::CompareZoomIn && !stepInserted) {
-          cx -= gap; // Backtrack to remove standard gap
-          cx += zoomGap; // Padding before capsule
-          m_compareStepRect = D2D1::RectF(cx, stepY, cx + stepW, stepY + stepH);
-          const float stepBtnW = 14.0f * m_uiScale;
-          m_compareStepUpRect = D2D1::RectF(m_compareStepRect.right - stepBtnW,
-                                            m_compareStepRect.top,
-                                            m_compareStepRect.right,
-                                            m_compareStepRect.top +
-                                                (stepH * 0.5f));
-          m_compareStepDownRect = D2D1::RectF(
-              m_compareStepRect.right - stepBtnW,
-              m_compareStepRect.top + (stepH * 0.5f),
-              m_compareStepRect.right, m_compareStepRect.bottom);
-          cx += stepW + zoomGap; // Capsule width + padding after
-          stepInserted = true;
-        }
-        
-        if ((m_animMode || m_slideshowMode) && btn.id == ToolbarButtonID::AnimNextFrame &&
-            !speedInserted) {
-          cx -= gap; // Backtrack standard gap
-          const float speedGap = 2.0f * m_uiScale;
-          cx += speedGap;
-          m_animSpeedRect = D2D1::RectF(cx, stepY, cx + stepW, stepY + stepH);
-          const float sBtnW = 14.0f * m_uiScale;
-          m_animSpeedUpRect = D2D1::RectF(m_animSpeedRect.right - sBtnW,
-                                          m_animSpeedRect.top,
-                                          m_animSpeedRect.right,
-                                          m_animSpeedRect.top + (stepH * 0.5f));
-          m_animSpeedDownRect = D2D1::RectF(
-              m_animSpeedRect.right - sBtnW,
-              m_animSpeedRect.top + (stepH * 0.5f),
-              m_animSpeedRect.right, m_animSpeedRect.bottom);
-          cx += stepW + speedGap;
-          speedInserted = true;
-        }
-      } else {
-        btn.rect = D2D1::RectF(0, 0, 0, 0); // Hide
-      }
+    if ((m_animMode || m_slideshowMode) && btn.id == ToolbarButtonID::AnimNextFrame && !speedInserted) {
+      cx -= gap;
+      const float speedGap = 2.0f * m_uiScale;
+      cx += speedGap;
+      m_animSpeedRect = D2D1::RectF(cx, stepY, cx + stepW, stepY + stepH);
+      const float sBtnW = 14.0f * m_uiScale;
+      m_animSpeedUpRect = D2D1::RectF(m_animSpeedRect.right - sBtnW, m_animSpeedRect.top,
+                                      m_animSpeedRect.right, m_animSpeedRect.top + (stepH * 0.5f));
+      m_animSpeedDownRect = D2D1::RectF(m_animSpeedRect.right - sBtnW, m_animSpeedRect.top + (stepH * 0.5f),
+                                        m_animSpeedRect.right, m_animSpeedRect.bottom);
+      cx += stepW + speedGap;
+      speedInserted = true;
     }
-    // Page indicator not shown in this mode
-    m_pageIndicatorRect = D2D1::RectF(0, 0, 0, 0);
   }
-
-  // [PDF] Floating page-turn bar — sits directly BELOW the document preview,
-  // in the strip reserved by GetReservedHeight() just above the docked toolbar.
-  // Layout: [首页][上一页] [页码] [下一页][末页]
-  if (IsPdfPageBarVisible() && !m_windowTooNarrow) {
-    const float indicatorW = 80.0f * m_uiScale;
-    const float indicatorH = buttonSize * 0.82f;
-    const float indicatorGap = 1.0f * m_uiScale;
-    const float barPadX = 8.0f * m_uiScale;
-    const float barGapAboveToolbar = 4.0f * m_uiScale;
-    const float barW = barPadX * 2 + buttonSize * 4 + indicatorW + gap * 2 + indicatorGap * 2;
-    const float barH = buttonSize + padY * 2;
-    float barX = (winW - barW) * 0.5f;
-    float barY = m_bgRect.rect.top - barGapAboveToolbar - barH;
-    if (barY < 0.0f) barY = 0.0f;
-    m_pdfPageBarRect = D2D1::RoundedRect(
-        D2D1::RectF(barX, barY, barX + barW, barY + barH), barH * 0.5f, barH * 0.5f);
-
-    float bx = barX + barPadX;
-    const float by = barY + padY;
-    for (auto &btn : m_buttons) {
-      if (!isPdfPageNavButton(btn.id)) continue;
-      btn.rect = D2D1::RectF(bx, by, bx + buttonSize, by + buttonSize);
-      const bool beforeIndicator = (btn.id == ToolbarButtonID::PdfPagePrev);
-      const bool afterIndicator = (btn.id == ToolbarButtonID::PdfPageNext);
-      const float navGap = (beforeIndicator || afterIndicator) ? indicatorGap : gap;
-      bx += buttonSize + navGap;
-      if (beforeIndicator) {
-        const float indicatorY = by + (buttonSize - indicatorH) * 0.5f;
-        m_pageIndicatorRect = D2D1::RectF(bx, indicatorY, bx + indicatorW, indicatorY + indicatorH);
-        bx += indicatorW + indicatorGap;
-      }
-    }
-  } else {
-    m_pdfPageBarRect = D2D1::RoundedRect(D2D1::RectF(0, 0, 0, 0), 0.0f, 0.0f);
-  }
-
-  // [Swatch] Position swatches within the toolbar capsule (right-aligned)
-  if (showSwatches) {
-    float sx = m_bgRect.rect.right - padX - (10.0f * swatchDiameter + 9.0f * swatchGap);
-    float sy = startY + (buttonSize + padY * 2 - swatchDiameter) * 0.5f;
-    for (int i = 0; i < 10; ++i) {
-      m_swatchRects[i] = D2D1::RectF(sx, sy, sx + swatchDiameter, sy + swatchDiameter);
-      sx += swatchDiameter + swatchGap;
-    }
-  } else {
-    for (int i = 0; i < 10; ++i) m_swatchRects[i] = D2D1::RectF(0, 0, 0, 0);
-  }
-
-  // [PDF] Page indicator / page-turn bar position is set during layout
-  // (bar places it between PdfPagePrev and PdfPageNext below the preview)
 }
 
 const wchar_t *GetTooltipText(const ToolbarButton &btn) {
@@ -758,14 +787,14 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
 
   CreateResources(pRT);
 
-  // Toolbar: theme-aware background and icon colors
+  // Toolbar: solid opaque theme surface matching title bar (zero image bleed/overlay)
   bool isLight = IsLightThemeActive();
-  m_brushBg->SetColor(isLight ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f) : D2D1::ColorF(0.12f, 0.12f, 0.14f, 1.0f));
-  m_brushIcon->SetColor(isLight ? D2D1::ColorF(D2D1::ColorF::Black) : D2D1::ColorF(D2D1::ColorF::White));
-  m_brushIconActive->SetColor(D2D1::ColorF(0.4f, 0.6f, 1.0f, 1.0f));
-  m_brushIconDisabled->SetColor(isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.3f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.3f));
+  m_brushBg->SetColor(isLight ? D2D1::ColorF(0.976f, 0.976f, 0.984f, 1.0f) : D2D1::ColorF(0.118f, 0.122f, 0.141f, 1.0f));
+  m_brushIcon->SetColor(isLight ? D2D1::ColorF(0.12f, 0.12f, 0.15f, 1.0f) : D2D1::ColorF(0.93f, 0.93f, 0.96f, 1.0f));
+  m_brushIconActive->SetColor(D2D1::ColorF(0.24f, 0.52f, 0.96f, 1.0f));
+  m_brushIconDisabled->SetColor(isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.30f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.30f));
   m_brushWarning->SetColor(D2D1::ColorF(1.0f, 0.3f, 0.3f, 1.0f));
-  m_brushHover->SetColor(isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.05f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.1f));
+  m_brushHover->SetColor(isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.06f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f));
 
   ComPtr<ID2D1Layer> layer;
   if (SUCCEEDED(pRT->CreateLayer(&layer))) {
@@ -775,90 +804,71 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
     if (m_animMode) {
       params.contentBounds.top -= 10.0f * m_uiScale; // Extra room for progress bar
     }
-    // [PDF] The floating page-turn bar floats above the toolbar — include it in the clip
-    if (m_pdfPageBarRect.rect.right > m_pdfPageBarRect.rect.left) {
-      params.contentBounds.top = (std::min)(params.contentBounds.top, m_pdfPageBarRect.rect.top);
-      params.contentBounds.left = (std::min)(params.contentBounds.left, m_pdfPageBarRect.rect.left);
-      params.contentBounds.right = (std::max)(params.contentBounds.right, m_pdfPageBarRect.rect.right);
-    }
     params.opacity = m_opacity;
 
     pRT->PushLayer(params, layer.Get());
 
-    ComPtr<ID2D1DeviceContext> dc;
-    if (SUCCEEDED(pRT->QueryInterface(IID_PPV_ARGS(&dc))) && m_bgCmdList) {
-        m_geekGlass.InitializeResources(dc.Get());
-        
-        QuickView::UI::GeekGlass::GeekGlassConfig config;
-        config.theme = IsLightThemeActive() ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-        config.panelBounds = m_bgRect.rect;
-        config.cornerRadius = m_bgRect.radiusX;
-        config.enableGeekGlass = g_config.EnableGeekGlass;
-        config.tintProfile = g_config.GlassTintProfile;
-        config.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, g_config.GlassTintAlpha);
-        config.tintAlpha = g_config.GlassTintAlpha;
-        config.specularOpacity = g_config.GlassSpecularOpacity;
-        config.blurStandardDeviation = g_config.GlassBlurSigma * m_uiScale;
-        config.opacity = g_config.GlassPanelsOpacity / 100.0f;
-        if (g_config.EnableGeekGlass) {
-            config.opacity = g_config.GlassPanelsOpacity / 100.0f;
-        } 
-        config.strokeWeight = g_config.GetVectorStrokeWeight();
-        config.shadowOpacity = g_config.GlassShadowOpacity;
-        config.pBackgroundCommandList = m_bgCmdList;
-        config.backgroundTransform = m_bgTransform;
-        
-        m_geekGlass.DrawGeekGlassPanel(dc.Get(), config);
+    // Solid opaque docked toolbar background (no background-image glass bleed)
+    m_brushBg->SetOpacity(1.0f);
+    pRT->FillRectangle(m_bgRect.rect, m_brushBg.Get());
 
-        // [Material Boost] Consistency
-        if (g_config.EnableGeekGlass) {
-            // Theme-aware Material Filler
-            bool isLight = IsLightThemeActive();
-            D2D1_COLOR_F fillerColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-            m_brushBg->SetColor(fillerColor);
-            m_brushBg->SetOpacity(1.0f);
-
-            // [Fix] Match corner radius exactly to prevent straight-edge leaking
-            pRT->FillRoundedRectangle(D2D1::RoundedRect(m_bgRect.rect, config.cornerRadius, config.cornerRadius), m_brushBg.Get());
-            
-            // Restore High-end Reflexes
-            m_geekGlass.DrawGeekGlassToppings(dc.Get(), config);
-        }
-    } else {
-        m_brushBg->SetOpacity(1.0f);
-        pRT->FillRoundedRectangle(m_bgRect, m_brushBg.Get());
-    }
-
-    // Separator line at top of docked toolbar (theme-aware)
+    // Separator line at top of docked toolbar (matches title bar bottom separator)
     {
         ComPtr<ID2D1SolidColorBrush> lineBrush;
         D2D1_COLOR_F lineColor = isLight
-            ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.12f)
-            : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f);
+            ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.11f)
+            : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f);
         pRT->CreateSolidColorBrush(lineColor, &lineBrush);
         if (lineBrush) {
             float lineY = m_bgRect.rect.top;
-            pRT->DrawLine(
-                D2D1::Point2F(0, lineY),
-                D2D1::Point2F(m_bgRect.rect.right, lineY),
-                lineBrush.Get(), 1.0f, nullptr);
+            pRT->FillRectangle(
+                D2D1::RectF(0.0f, lineY, m_bgRect.rect.right, lineY + 1.0f),
+                lineBrush.Get());
         }
     }
 
-    // [PDF] Floating page-turn bar background — solid theme capsule matching
-    // the docked toolbar, with a soft border so it reads as its own control.
-    if (m_pdfPageBarRect.rect.right > m_pdfPageBarRect.rect.left) {
-        m_brushBg->SetColor(isLight ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f) : D2D1::ColorF(0.12f, 0.12f, 0.14f, 1.0f));
-        m_brushBg->SetOpacity(1.0f);
-        pRT->FillRoundedRectangle(m_pdfPageBarRect, m_brushBg.Get());
+    // [Plan A] Integrated PDF page-turn capsule on the left side of the toolbar
+    if (m_pdfPageGroupRect.rect.right > m_pdfPageGroupRect.rect.left) {
+        ComPtr<ID2D1SolidColorBrush> capBgBrush, capBorderBrush, labelBrush;
+        D2D1_COLOR_F capBg = isLight
+            ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.035f)
+            : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.055f);
+        D2D1_COLOR_F capBorder = isLight
+            ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.12f)
+            : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.13f);
+        D2D1_COLOR_F labelCol = isLight
+            ? D2D1::ColorF(0.20f, 0.45f, 0.88f, 0.92f)
+            : D2D1::ColorF(0.45f, 0.68f, 1.0f, 0.95f);
+        pRT->CreateSolidColorBrush(capBg, &capBgBrush);
+        pRT->CreateSolidColorBrush(capBorder, &capBorderBrush);
+        pRT->CreateSolidColorBrush(labelCol, &labelBrush);
+        if (capBgBrush) {
+            pRT->FillRoundedRectangle(m_pdfPageGroupRect, capBgBrush.Get());
+        }
+        if (capBorderBrush) {
+            pRT->DrawRoundedRectangle(m_pdfPageGroupRect, capBorderBrush.Get(), 1.0f);
+        }
+        if (labelBrush && m_textFormatUI && m_pdfPageLabelRect.right > m_pdfPageLabelRect.left) {
+            pRT->DrawText(L"页", 1, m_textFormatUI.Get(), m_pdfPageLabelRect, labelBrush.Get());
+        }
+    }
 
-        ComPtr<ID2D1SolidColorBrush> borderBrush;
-        D2D1_COLOR_F borderColor = isLight
-            ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.15f)
-            : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f);
-        pRT->CreateSolidColorBrush(borderColor, &borderBrush);
-        if (borderBrush) {
-            pRT->DrawRoundedRectangle(m_pdfPageBarRect, borderBrush.Get(), 1.0f * m_uiScale);
+    // Subtle 1px vertical group dividers inside center tool segment
+    if (m_dividerCount > 0) {
+        ComPtr<ID2D1SolidColorBrush> divBrush;
+        D2D1_COLOR_F divColor = isLight
+            ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.13f)
+            : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f);
+        pRT->CreateSolidColorBrush(divColor, &divBrush);
+        if (divBrush) {
+            const float divH = 14.0f * m_uiScale;
+            const float midY = (m_bgRect.rect.top + m_bgRect.rect.bottom) * 0.5f;
+            for (int i = 0; i < m_dividerCount; ++i) {
+                const float x = floorf(m_dividerXs[i]);
+                pRT->FillRectangle(
+                    D2D1::RectF(x, midY - divH * 0.5f, x + 1.0f, midY + divH * 0.5f),
+                    divBrush.Get());
+            }
         }
     }
     
@@ -978,7 +988,13 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
         pBrush = m_brushIconActive.Get();
 
       // Scale down the vector icon to match original font sizes
-      float targetSize = (btn.id == ToolbarButtonID::CompareExit) ? 14.0f * m_uiScale : 16.0f * m_uiScale;
+      bool isPdfNavIcon = (btn.id == ToolbarButtonID::PdfPageFirst ||
+                           btn.id == ToolbarButtonID::PdfPagePrev ||
+                           btn.id == ToolbarButtonID::PdfPageNext ||
+                           btn.id == ToolbarButtonID::PdfPageLast);
+      float targetSize = (btn.id == ToolbarButtonID::CompareExit || isPdfNavIcon)
+                             ? 14.0f * m_uiScale
+                             : 16.0f * m_uiScale;
       float padX = ((btn.rect.right - btn.rect.left) - targetSize) * 0.5f;
       float padY = ((btn.rect.bottom - btn.rect.top) - targetSize) * 0.5f;
       D2D1_RECT_F iconRect = D2D1::RectF(
@@ -1394,6 +1410,8 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       float tipHeight = 22.0f * m_uiScale;
       float tipX = (activeRect.left + activeRect.right) / 2 - tipWidth / 2;
       float tipY = m_bgRect.rect.top - tipHeight - 8.0f * m_uiScale;
+      if (tipX + tipWidth > m_bgRect.rect.right - 5.0f * m_uiScale)
+        tipX = m_bgRect.rect.right - tipWidth - 5.0f * m_uiScale;
       if (tipX < 5.0f * m_uiScale)
         tipX = 5.0f * m_uiScale;
       D2D1_RECT_F tipRect =

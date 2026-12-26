@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "ThumbnailPanelBase.h"
 #include "AppContext.h"
+#include "GalleryOverlay.h"
 #include "Toolbar.h"
 #include "PdfPageThumbnailPanel.h"
 #include "ImageListThumbnailPanel.h"
@@ -8,13 +9,13 @@
 extern float g_uiScale;
 extern AppConfig g_config;
 extern bool IsLightThemeActive();
+extern GalleryOverlay g_gallery;
 extern PdfPageThumbnailPanel g_pdfThumbPanel;
 extern ImageListThumbnailPanel g_imageThumbPanel;
 
 namespace {
-// [Theme] Panels follow the app theme automatically: dark/light mode, the
-// user's custom accent color and the global panel opacity — instead of the
-// old hardcoded dark palette that clashed with light themes.
+// [Theme] Docked thumbnail panels use solid opaque theme surfaces so they
+// form a clean non-overlapping dock grid with the isolated image viewport.
 struct ThemePalette {
     D2D1_COLOR_F bg;
     D2D1_COLOR_F titleBg;
@@ -22,26 +23,28 @@ struct ThemePalette {
     D2D1_COLOR_F text;
     D2D1_COLOR_F hover;
     D2D1_COLOR_F resizeHandle;
+    D2D1_COLOR_F separator;
 };
 
 ThemePalette ResolveThemePalette() {
     ThemePalette p;
     const bool isLight = IsLightThemeActive();
-    const float panelAlpha = (std::clamp)(g_config.GlassPanelsOpacity / 100.0f, 0.30f, 1.0f);
     if (isLight) {
-        p.bg        = D2D1::ColorF(0.95f, 0.95f, 0.97f, panelAlpha);
-        p.titleBg   = D2D1::ColorF(0.90f, 0.91f, 0.94f, panelAlpha);
-        p.thumbBg   = D2D1::ColorF(0.85f, 0.85f, 0.88f, 1.0f);
-        p.text      = D2D1::ColorF(0.12f, 0.12f, 0.15f, 0.95f);
-        p.hover     = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.06f);
-        p.resizeHandle = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.25f);
+        p.bg           = D2D1::ColorF(0.945f, 0.949f, 0.961f, 1.0f);
+        p.titleBg      = D2D1::ColorF(0.922f, 0.925f, 0.941f, 1.0f);
+        p.thumbBg      = D2D1::ColorF(0.865f, 0.870f, 0.895f, 1.0f);
+        p.text         = D2D1::ColorF(0.12f, 0.12f, 0.15f, 0.95f);
+        p.hover        = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.06f);
+        p.resizeHandle = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.22f);
+        p.separator    = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.11f);
     } else {
-        p.bg        = D2D1::ColorF(0.08f, 0.08f, 0.10f, panelAlpha);
-        p.titleBg   = D2D1::ColorF(0.04f, 0.04f, 0.06f, panelAlpha);
-        p.thumbBg   = D2D1::ColorF(0.18f, 0.18f, 0.20f, 1.0f);
-        p.text      = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.88f);
-        p.hover     = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f);
-        p.resizeHandle = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.30f);
+        p.bg           = D2D1::ColorF(0.094f, 0.098f, 0.114f, 1.0f);
+        p.titleBg      = D2D1::ColorF(0.075f, 0.078f, 0.094f, 1.0f);
+        p.thumbBg      = D2D1::ColorF(0.165f, 0.170f, 0.192f, 1.0f);
+        p.text         = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.88f);
+        p.hover        = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f);
+        p.resizeHandle = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.28f);
+        p.separator    = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f);
     }
     return p;
 }
@@ -88,11 +91,15 @@ void ThumbnailPanelBase::UpdateLayout(const D2D1_RECT_F& clientRect) {
     m_panelWidth = std::clamp(m_panelWidth, kMinPanelWidth, kMaxPanelWidth);
     m_panelHeightUser = std::clamp(m_panelHeightUser, kMinPanelHeightBottom, kMaxPanelHeightBottom);
 
-    const float titleBarH = g_isFullScreen ? 0.0f : 36.0f * g_uiScale;
-    // [PDF] Reserve the same strip the toolbar reports so the page-turn bar
-    // below the preview never overlaps a bottom-docked thumbnail panel.
-    const float toolbarH  = g_isFullScreen ? 0.0f : g_toolbar.GetReservedHeight();
     const float clientH = clientRect.bottom - clientRect.top;
+    const float titleBarH = g_isFullScreen ? 0.0f : 36.0f * g_uiScale;
+    const float galleryH = (!g_isFullScreen && g_gallery.IsPinned() && g_gallery.IsVisible())
+        ? g_gallery.GetVisualHeight(clientH)
+        : 0.0f;
+    // Align strictly with docked toolbar reserved height so panels meet the toolbar seamlessly
+    const float toolbarH = (g_isFullScreen || g_toolbar.IsWindowTooNarrow())
+        ? 0.0f
+        : g_toolbar.GetReservedHeight();
 
     if (m_panelSide == 3) {
         // Bottom Mode: height = user setting, positioned above toolbar.
@@ -137,8 +144,8 @@ void ThumbnailPanelBase::UpdateLayout(const D2D1_RECT_F& clientRect) {
         m_panelRect.left = clientRect.right - m_panelWidth;
         m_panelRect.right = clientRect.right;
     }
-    m_panelRect.top = titleBarH;
-    m_panelRect.bottom = clientH - toolbarH;
+    m_panelRect.top = titleBarH + galleryH;
+    m_panelRect.bottom = (std::max)(m_panelRect.top + 1.0f, clientH - toolbarH);
     m_panelHeight = m_panelRect.bottom - m_panelRect.top;
 
     const float itemHeight = kThumbnailTargetHeight * g_uiScale + kPageLabelHeight * g_uiScale + kItemSpacing;
@@ -422,19 +429,23 @@ void ThumbnailPanelBase::Render(ID2D1RenderTarget* pRT) {
     }
 
     // Separator line on the inner edge (towards image area)
-    if (m_brushThumbnailBg) {
-        if (m_panelSide == 3) {
-            float sepY = m_panelRect.top;
-            D2D1_RECT_F sepRect = D2D1::RectF(m_panelRect.left, sepY, m_panelRect.right, sepY + 1.0f);
-            pRT->FillRectangle(sepRect, m_brushThumbnailBg.Get());
-        } else if (m_panelSide == 1) {
-            float sepX = m_panelRect.right - 1.0f;
-            D2D1_RECT_F sepRect = D2D1::RectF(sepX, m_panelRect.top, sepX + 1.0f, m_panelRect.bottom);
-            pRT->FillRectangle(sepRect, m_brushThumbnailBg.Get());
-        } else {
-            float sepX = m_panelRect.left;
-            D2D1_RECT_F sepRect = D2D1::RectF(sepX, m_panelRect.top, sepX + 1.0f, m_panelRect.bottom);
-            pRT->FillRectangle(sepRect, m_brushThumbnailBg.Get());
+    {
+        ComPtr<ID2D1SolidColorBrush> sepBrush;
+        const ThemePalette sepPal = ResolveThemePalette();
+        if (SUCCEEDED(pRT->CreateSolidColorBrush(sepPal.separator, &sepBrush)) && sepBrush) {
+            if (m_panelSide == 3) {
+                float sepY = m_panelRect.top;
+                D2D1_RECT_F sepRect = D2D1::RectF(m_panelRect.left, sepY, m_panelRect.right, sepY + 1.0f);
+                pRT->FillRectangle(sepRect, sepBrush.Get());
+            } else if (m_panelSide == 1) {
+                float sepX = m_panelRect.right - 1.0f;
+                D2D1_RECT_F sepRect = D2D1::RectF(sepX, m_panelRect.top, sepX + 1.0f, m_panelRect.bottom);
+                pRT->FillRectangle(sepRect, sepBrush.Get());
+            } else {
+                float sepX = m_panelRect.left;
+                D2D1_RECT_F sepRect = D2D1::RectF(sepX, m_panelRect.top, sepX + 1.0f, m_panelRect.bottom);
+                pRT->FillRectangle(sepRect, sepBrush.Get());
+            }
         }
     }
 

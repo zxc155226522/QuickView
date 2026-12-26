@@ -271,6 +271,9 @@ private:
     UINT m_lastBgH = 0;
     float m_lastGalleryH = -1.0f;
     bool m_lastSpotlight = false;
+    D2D1_RECT_F m_lastBgViewport = { -1.0f, -1.0f, -1.0f, -1.0f };
+    bool m_lastBgHasViewport = false;
+    bool m_lastBgLightTheme = false;
 
     // PS-style checkerboard state
     bool m_psCheckerboard = false;

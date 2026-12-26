@@ -1355,7 +1355,7 @@ void CompositionEngine::SetCheckerboardMode(bool enabled, D2D1_COLOR_F color1, D
     m_psCheckSquareSize = squareSize;
 }
 
-HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D1_COLOR_F& bgColor, bool showGrid, [[maybe_unused]] const D2D1_RECT_F* viewportRect) {
+HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D1_COLOR_F& bgColor, bool showGrid, const D2D1_RECT_F* viewportRect) {
     if (!m_device) return E_FAIL;
     
     // Ensure visibility
@@ -1370,6 +1370,7 @@ HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D
     if (w == 0 || h == 0) return S_OK;
 
     extern GalleryOverlay g_gallery;
+    extern bool IsLightThemeActive();
     float galleryH =
         g_gallery.IsVisible() ? g_gallery.GetVisualHeight((float)h) : 0.0f;
 
@@ -1377,6 +1378,19 @@ HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D
     extern AppConfig g_config;
     bool isSpotlight =
         g_slideshowState.IsActive && g_config.SlideshowImmersiveMode == 1;
+    const bool isLightTheme = IsLightThemeActive();
+
+    // Resolve strict canvas viewport: outside this rect is solid UI chrome,
+    // inside this rect is the isolated image/checkerboard canvas (no overlap).
+    D2D1_RECT_F vpRect = D2D1::RectF(0.0f, 0.0f, (float)w, (float)h);
+    bool hasViewport = false;
+    if (viewportRect && !isSpotlight) {
+        vpRect.left   = std::clamp(viewportRect->left,   0.0f, (float)w);
+        vpRect.top    = std::clamp(viewportRect->top,    0.0f, (float)h);
+        vpRect.right  = std::clamp(viewportRect->right,  vpRect.left, (float)w);
+        vpRect.bottom = std::clamp(viewportRect->bottom, vpRect.top,  (float)h);
+        hasViewport = true;
+    }
 
     // Check if checkerboard state changed
     bool cbChanged = (m_psCheckerboard != m_lastPsCheckerboard) ||
@@ -1390,12 +1404,20 @@ HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D
           m_psCheckColor2.b != m_lastPsCheckColor2.b ||
           m_psCheckColor2.a != m_lastPsCheckColor2.a));
 
+    bool vpChanged = (hasViewport != m_lastBgHasViewport) ||
+        (hasViewport &&
+         (fabsf(vpRect.left   - m_lastBgViewport.left)   > 0.5f ||
+          fabsf(vpRect.top    - m_lastBgViewport.top)    > 0.5f ||
+          fabsf(vpRect.right  - m_lastBgViewport.right)  > 0.5f ||
+          fabsf(vpRect.bottom - m_lastBgViewport.bottom) > 0.5f));
+
     bool needsRedraw =
         (bgColor.r != m_lastBgColor.r || bgColor.g != m_lastBgColor.g ||
          bgColor.b != m_lastBgColor.b || bgColor.a != m_lastBgColor.a) ||
         (showGrid != m_lastBgGrid) || (w != m_lastBgW || h != m_lastBgH) ||
         (galleryH != m_lastGalleryH) || (isSpotlight != m_lastSpotlight) ||
-        cbChanged ||
+        (isLightTheme != m_lastBgLightTheme) ||
+        cbChanged || vpChanged ||
         (!m_backgroundLayer.surface);
 
     if (!needsRedraw) return S_OK;
@@ -1432,34 +1454,82 @@ HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D
     m_backgroundLayer.context->BeginDraw();
     m_backgroundLayer.context->SetTransform(D2D1::Matrix3x2F::Translation((float)offset.x, (float)offset.y)); 
 
-    // Fill entire window with background color
-    m_backgroundLayer.context->Clear(bgColor);
+    // Fill outer window chrome with opaque theme surface; isolate canvas fill/grid strictly to vpRect
+    if (hasViewport) {
+        const D2D1_COLOR_F chromeBg = isLightTheme
+            ? D2D1::ColorF(0.953f, 0.957f, 0.969f, 1.0f)
+            : D2D1::ColorF(0.094f, 0.098f, 0.114f, 1.0f);
+        m_backgroundLayer.context->Clear(chromeBg);
+    } else {
+        m_backgroundLayer.context->Clear(bgColor);
+    }
 
-    // PS-style checkerboard rendering (full window)
-    if (m_psCheckerboard && !isSpotlight) {
-        ComPtr<ID2D1SolidColorBrush> cbBrush1, cbBrush2;
-        m_backgroundLayer.context->CreateSolidColorBrush(m_psCheckColor1, &cbBrush1);
-        m_backgroundLayer.context->CreateSolidColorBrush(m_psCheckColor2, &cbBrush2);
-
-        // Fill entire background with color1
-        m_backgroundLayer.context->FillRectangle(
-            D2D1::RectF(0, 0, (float)w, (float)h), cbBrush1.Get());
-
-        // Draw alternating squares with color2
-        float startY = 0.0f;
-        if (g_gallery.IsVisible()) {
-            startY = g_gallery.GetVisualHeight((float)h);
+    const bool hasValidVp = (vpRect.right > vpRect.left && vpRect.bottom > vpRect.top);
+    if (!isSpotlight && hasValidVp) {
+        if (hasViewport) {
+            m_backgroundLayer.context->PushAxisAlignedClip(vpRect, D2D1_ANTIALIAS_MODE_ALIASED);
         }
-        const float sq = m_psCheckSquareSize;
-        float alignedStartY = std::floor(startY / sq) * sq;
 
-        for (float y = alignedStartY; y < (float)h; y += sq) {
-            for (float x = 0; x < (float)w; x += sq) {
-                if (((int)(x / sq) + (int)(y / sq)) % 2 != 0) {
-                    m_backgroundLayer.context->FillRectangle(
-                        D2D1::RectF(x, y, x + sq, y + sq), cbBrush2.Get());
+        // Solid canvas color inside viewport (when not using PS checkerboard)
+        if (hasViewport && !m_psCheckerboard) {
+            ComPtr<ID2D1SolidColorBrush> canvasBrush;
+            m_backgroundLayer.context->CreateSolidColorBrush(bgColor, &canvasBrush);
+            if (canvasBrush) {
+                m_backgroundLayer.context->FillRectangle(vpRect, canvasBrush.Get());
+            }
+        }
+
+        // PS-style checkerboard rendering (strictly within canvas viewport)
+        if (m_psCheckerboard) {
+            ComPtr<ID2D1SolidColorBrush> cbBrush1, cbBrush2;
+            m_backgroundLayer.context->CreateSolidColorBrush(m_psCheckColor1, &cbBrush1);
+            m_backgroundLayer.context->CreateSolidColorBrush(m_psCheckColor2, &cbBrush2);
+
+            m_backgroundLayer.context->FillRectangle(vpRect, cbBrush1.Get());
+
+            const float sq = (m_psCheckSquareSize > 1.0f) ? m_psCheckSquareSize : 16.0f;
+            const float x0 = vpRect.left;
+            const float y0 = vpRect.top;
+            int row = 0;
+            for (float y = y0; y < vpRect.bottom; y += sq, ++row) {
+                int col = 0;
+                for (float x = x0; x < vpRect.right; x += sq, ++col) {
+                    if (((row + col) & 1) != 0) {
+                        m_backgroundLayer.context->FillRectangle(
+                            D2D1::RectF(x, y, x + sq, y + sq), cbBrush2.Get());
+                    }
                 }
             }
+        }
+
+        // Grid overlay (strictly within canvas viewport)
+        if (showGrid) {
+            float bgLuma =
+                (bgColor.r * 0.299f + bgColor.g * 0.587f + bgColor.b * 0.114f);
+            D2D1_COLOR_F overlayColor = (bgLuma < 0.5f)
+                                            ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f)
+                                            : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.08f);
+
+            ComPtr<ID2D1SolidColorBrush> brush;
+            m_backgroundLayer.context->CreateSolidColorBrush(overlayColor, &brush);
+
+            const float gridSize = 16.0f;
+            const float x0 = vpRect.left;
+            const float y0 = vpRect.top;
+            int row = 0;
+            for (float y = y0; y < vpRect.bottom; y += gridSize, ++row) {
+                int col = 0;
+                for (float x = x0; x < vpRect.right; x += gridSize, ++col) {
+                    if (((row + col) & 1) != 0) {
+                        m_backgroundLayer.context->FillRectangle(
+                            D2D1::RectF(x, y, x + gridSize, y + gridSize), brush.Get());
+                    }
+                }
+            }
+        }
+
+        if (hasViewport) {
+            m_backgroundLayer.context->PopAxisAlignedClip();
         }
     }
 
@@ -1539,35 +1609,6 @@ HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D
       }
     }
 
-    // 3. Draw Grid
-    if (showGrid && !isSpotlight) {
-        float bgLuma =
-            (bgColor.r * 0.299f + bgColor.g * 0.587f + bgColor.b * 0.114f);
-        D2D1_COLOR_F overlayColor = (bgLuma < 0.5f)
-                                        ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f)
-                                        : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.08f);
-
-        ComPtr<ID2D1SolidColorBrush> brush;
-        m_backgroundLayer.context->CreateSolidColorBrush(overlayColor, &brush);
-
-        float startY = 0.0f;
-        if (g_gallery.IsVisible()) {
-            startY = g_gallery.GetVisualHeight((float)h);
-        }
-
-        const float gridSize = 16.0f;
-        float alignedStartY = std::floor(startY / gridSize) * gridSize;
-
-        for (float y = alignedStartY; y < (float)h; y += gridSize) {
-            for (float x = 0; x < (float)w; x += gridSize) {
-                if (((int)(x / gridSize) + (int)(y / gridSize)) % 2 != 0) {
-                    m_backgroundLayer.context->FillRectangle(
-                        D2D1::RectF(x, y, x + gridSize, y + gridSize), brush.Get());
-                }
-            }
-        }
-    }
-
     m_backgroundLayer.context->EndDraw();
     m_backgroundLayer.context->SetTarget(nullptr);
     m_backgroundLayer.surface->EndDraw();
@@ -1582,6 +1623,9 @@ HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D
     m_lastPsCheckerboard = m_psCheckerboard;
     m_lastPsCheckColor1 = m_psCheckColor1;
     m_lastPsCheckColor2 = m_psCheckColor2;
+    m_lastBgViewport = vpRect;
+    m_lastBgHasViewport = hasViewport;
+    m_lastBgLightTheme = isLightTheme;
 
     return S_OK;
 }

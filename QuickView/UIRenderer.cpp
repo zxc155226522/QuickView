@@ -2005,12 +2005,12 @@ void UIRenderer::DrawTitleBar(ID2D1DeviceContext* dc, HWND hwnd) {
     ComPtr<ID2D1SolidColorBrush> separatorBrush;
     ComPtr<ID2D1SolidColorBrush> textBrush;
     dc->CreateSolidColorBrush(
-        isLight ? D2D1::ColorF(0.96f, 0.96f, 0.98f, 0.94f)
-                : D2D1::ColorF(0.07f, 0.07f, 0.09f, 0.94f),
+        isLight ? D2D1::ColorF(0.976f, 0.976f, 0.984f, 1.0f)
+                : D2D1::ColorF(0.118f, 0.122f, 0.141f, 1.0f),
         &backgroundBrush);
     dc->CreateSolidColorBrush(
-        isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.12f)
-                : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f),
+        isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.11f)
+                : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f),
         &separatorBrush);
     dc->CreateSolidColorBrush(
         isLight ? D2D1::ColorF(0.10f, 0.10f, 0.12f, 1.0f)
