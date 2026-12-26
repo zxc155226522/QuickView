@@ -1,5 +1,5 @@
 ﻿﻿# ===========================================================================
-# QuickView 编译发布脚本
+# QuickView-Z 编译发布脚本
 # 编译 Release-LTO 版本并输出到「发布」文件夹
 # ===========================================================================
 
@@ -18,7 +18,7 @@ $VS_CMAKE = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Comm
 $VCPKG_ROOT = Join-Path $ProjectPath "third_party\vcpkg"
 
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  QuickView 编译发布" -ForegroundColor Cyan
+Write-Host "  QuickView-Z 编译发布" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 
 # 1. 创建无中文路径的 junction
@@ -66,7 +66,7 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-Write-Host "`n[3/4] 编译 QuickView (Release-LTO)..." -ForegroundColor Yellow
+Write-Host "`n[3/4] 编译 QuickView-Z (Release-LTO)..." -ForegroundColor Yellow
 cmake --build out/build/Release-LTO 2>&1 | ForEach-Object { Write-Host $_ }
 if ($LASTEXITCODE -ne 0) {
     Write-Host "编译失败！" -ForegroundColor Red
@@ -81,7 +81,7 @@ $timestamp = Get-Date -Format "yyyy年M月d日H时m分s秒"
 $releaseDir = Join-Path $publishDir $timestamp
 New-Item -ItemType Directory -Force $releaseDir | Out-Null
 
-$exePath = Join-Path $ProjectPath "out\build\Release-LTO\QuickView.exe"
+$exePath = Join-Path $ProjectPath "out\build\Release-LTO\QuickView-Z.exe"
 Copy-Item $exePath $releaseDir -Force
 
 # 复制 PDFium DLL
@@ -96,5 +96,5 @@ cmd /c rmdir $JunctionPath 2>$null
 
 Write-Host "`n[4/4] 发布完成！" -ForegroundColor Green
 Write-Host "  发布目录: $releaseDir" -ForegroundColor Cyan
-Write-Host "  文件: QuickView.exe ($([math]::Round((Get-Item $exePath).Length / 1MB, 2)) MB)" -ForegroundColor Gray
+Write-Host "  文件: QuickView-Z.exe ($([math]::Round((Get-Item $exePath).Length / 1MB, 2)) MB)" -ForegroundColor Gray
 Write-Host "`n========================================" -ForegroundColor Cyan

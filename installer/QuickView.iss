@@ -1,10 +1,10 @@
-; QuickView Inno Setup Script
+; QuickView-Z Inno Setup Script
 ; Version: 1.1.0
-; Author: justnullname
+; Modified from QuickView by justnullname
 
-#define MyAppName "QuickView"
+#define MyAppName "QuickView-Z"
 #ifndef ExePath
-  #define ExePath "..\Release\" + AppArch + "\QuickView.exe"
+  #define ExePath "..\Release\" + AppArch + "\QuickView-Z.exe"
 #endif
 
 #ifndef MyAppVersion
@@ -14,9 +14,9 @@
     #define MyAppVersion "2.1.0"
   #endif
 #endif
-#define MyAppPublisher "justnullname"
-#define MyAppURL "https://github.com/justnullname/QuickView"
-#define MyAppExeName "QuickView.exe"
+#define MyAppPublisher "QuickView-Z"
+#define MyAppURL "https://github.com/zxc155226522/QuickView"
+#define MyAppExeName "QuickView-Z.exe"
 
 ; Architectures: x64, arm64
 #ifndef AppArch
@@ -41,7 +41,7 @@ OutputDir=..\Release\installer
 #ifdef OutputName
   OutputBaseFilename={#OutputName}
 #else
-  OutputBaseFilename=QuickView_Installer_{#AppArch}
+  OutputBaseFilename=QuickView-Z_Installer_{#AppArch}
 #endif
 SetupIconFile=..\QuickView.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}

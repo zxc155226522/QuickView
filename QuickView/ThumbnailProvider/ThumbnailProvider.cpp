@@ -322,7 +322,7 @@ static bool GetHostExePath(std::wstring& outExe) {
     std::wstring dir(dllPath);
     size_t slash = dir.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return false;
-    outExe = dir.substr(0, slash) + L"\\QuickView.exe";
+    outExe = dir.substr(0, slash) + L"\\QuickView-Z.exe";
     return GetFileAttributesW(outExe.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
@@ -1423,7 +1423,7 @@ extern "C" HRESULT __stdcall DllRegisterServer() {
     std::wstring clsidKey = L"Software\\Classes\\CLSID\\" + std::wstring(clsid);
     RegCreateKeyExW(HKEY_CURRENT_USER, clsidKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr);
     if (hKey) {
-        RegSetValueExW(hKey, nullptr, 0, REG_SZ, (const BYTE*)L"QuickView Thumb", sizeof(L"QuickView Thumb"));
+        RegSetValueExW(hKey, nullptr, 0, REG_SZ, (const BYTE*)L"QuickView-Z Thumb", sizeof(L"QuickView-Z Thumb"));
         // DisableProcessIsolation=1: 告诉 Explorer 不要用 IInitializeWithStream（进程隔离模式），
         // 直接用 IInitializeWithFile 传入完整文件路径。这样 Provider 拿到真实路径后
         // worker 可用 MappedFile 按需随机读取，避免网络大文件全量复制到 %TEMP%。
@@ -1451,7 +1451,7 @@ extern "C" HRESULT __stdcall DllRegisterServer() {
     const wchar_t* iconClsid = L"{DAA561A2-0EEA-478F-9C2E-DBC41B59056B}";
     std::wstring iconClsidKey = L"Software\\Classes\\CLSID\\" + std::wstring(iconClsid);
     RegCreateKeyExW(HKEY_CURRENT_USER, iconClsidKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr);
-    if (hKey) { RegSetValueExW(hKey, nullptr, 0, REG_SZ, (const BYTE*)L"QuickView Icon", sizeof(L"QuickView Icon")); RegCloseKey(hKey); }
+    if (hKey) { RegSetValueExW(hKey, nullptr, 0, REG_SZ, (const BYTE*)L"QuickView-Z Icon", sizeof(L"QuickView-Z Icon")); RegCloseKey(hKey); }
     std::wstring iconInprocKey = iconClsidKey + L"\\InprocServer32";
     RegCreateKeyExW(HKEY_CURRENT_USER, iconInprocKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr);
     if (hKey) {

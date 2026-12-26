@@ -142,7 +142,7 @@ else()
     set(QUICKVIEW_LINK_FLAGS "${QUICKVIEW_LINK_FLAGS} /machine:x64")
 endif()
 set(QUICKVIEW_LINK_FLAGS "${QUICKVIEW_LINK_FLAGS} /DELAYLOAD:cdrcraft_ffi.dll")
-set_target_properties(QuickView PROPERTIES LINK_FLAGS "${QUICKVIEW_LINK_FLAGS}")
+set_target_properties(QuickView PROPERTIES OUTPUT_NAME "QuickView-Z" LINK_FLAGS "${QUICKVIEW_LINK_FLAGS}")
 
 # Include paths
 target_include_directories(QuickView PRIVATE QuickView third_party/yyjson third_party/resvg/include third_party/cdrcraft_ffi/include)
@@ -313,12 +313,12 @@ find_package(PDFium REQUIRED)
 add_custom_command(TARGET QuickView POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${PDFium_DIR}/bin/pdfium.dll" $<TARGET_FILE_DIR:QuickView>
-    COMMENT "Copying pdfium.dll next to QuickView.exe")
+    COMMENT "Copying pdfium.dll next to QuickView-Z.exe")
 
 add_custom_command(TARGET QuickView POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_SOURCE_DIR}/third_party/cdrcraft_ffi/lib/cdrcraft_ffi.dll" $<TARGET_FILE_DIR:QuickView>
-    COMMENT "Copying cdrcraft_ffi.dll next to QuickView.exe")
+    COMMENT "Copying cdrcraft_ffi.dll next to QuickView-Z.exe")
 
 # libredwg (DXF/DWG vector format support, GNU LibreDWG)
 find_package(unofficial-libredwg CONFIG REQUIRED)
@@ -467,7 +467,7 @@ add_library(QuickViewThumbnailProvider SHARED
     QuickView/ThumbnailProvider/ThumbnailProvider.def
 )
 set_target_properties(QuickViewThumbnailProvider PROPERTIES
-    OUTPUT_NAME "QuickViewThumbnailProvider"
+    OUTPUT_NAME "QuickView-ZThumbnailProvider"
     PREFIX ""
     LINK_FLAGS ""
 )

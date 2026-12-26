@@ -1,5 +1,5 @@
 ﻿# ===========================================================================
-# QuickView 编译并启动脚本
+# QuickView-Z 编译并启动脚本
 # ===========================================================================
 
 $ErrorActionPreference = "Stop"
@@ -12,15 +12,15 @@ $LLVM_BIN = "C:\Program Files\LLVM\bin"
 $VS_CMAKE = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
 
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  QuickView 编译并启动" -ForegroundColor Cyan
+Write-Host "  QuickView-Z 编译并启动" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 
 # 1. 结束旧进程
 Write-Host "`n[1/5] 结束旧进程..." -ForegroundColor Yellow
-$oldProc = Get-Process -Name "QuickView" -ErrorAction SilentlyContinue
+$oldProc = Get-Process -Name "QuickView-Z","QuickView" -ErrorAction SilentlyContinue
 if ($null -ne $oldProc) {
     $oldProc | Stop-Process -Force
-    Write-Host "  已结束旧 QuickView 进程" -ForegroundColor Green
+    Write-Host "  已结束旧 QuickView-Z / QuickView 进程" -ForegroundColor Green
 }
 
 # 清理 vcpkg 锁
@@ -53,7 +53,7 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-Write-Host "`n[4/5] 编译 QuickView..." -ForegroundColor Yellow
+Write-Host "`n[4/5] 编译 QuickView-Z..." -ForegroundColor Yellow
 cmake --build out/build/Release-LTO
 if ($LASTEXITCODE -ne 0) {
     Write-Host "编译失败！" -ForegroundColor Red
@@ -70,8 +70,8 @@ if (Test-Path $pdfiumDll) {
 }
 
 # 5. 启动
-$exePath = "$ProjectPath\out\build\Release-LTO\QuickView.exe"
-Write-Host "`n[5/5] 启动 QuickView..." -ForegroundColor Yellow
+$exePath = "$ProjectPath\out\build\Release-LTO\QuickView-Z.exe"
+Write-Host "`n[5/5] 启动 QuickView-Z..." -ForegroundColor Yellow
 Write-Host "  $exePath" -ForegroundColor Gray
 
 Set-Location $ProjectPath
@@ -79,5 +79,5 @@ Remove-Item -Recurse -Force $JunctionPath -ErrorAction SilentlyContinue
 
 Start-Process $exePath
 Write-Host "`n========================================" -ForegroundColor Cyan
-Write-Host "  QuickView 已启动！" -ForegroundColor Green
+Write-Host "  QuickView-Z 已启动！" -ForegroundColor Green
 Write-Host "========================================" -ForegroundColor Cyan

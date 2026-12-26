@@ -4,7 +4,9 @@
 
 <br><br>
 
-# ⚡ QuickView
+# ⚡ QuickView-Z
+
+> **开源二次修改版本**：基于原作者 Vivor Loong 的 [justnullname/QuickView](https://github.com/justnullname/QuickView) 进行二次修改与功能增强，遵循 GNU GPL v3.0 协议开源。
 
 ### Windows 平台的高性能图像查看器。
 **为速度而生。为极客打造。**
@@ -23,8 +25,8 @@
     <a href="#">
         <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20(x64)-0078D6.svg?style=flat-square&logo=windows" alt="Platform">
     </a>
-    <a href="https://github.com/justnullname/QuickView/releases/latest">
-        <img src="https://img.shields.io/github/v/release/justnullname/QuickView?style=flat-square&label=latest&color=2ea44f&logo=rocket" alt="Latest Release">
+    <a href="https://github.com/zxc155226522/QuickView/releases/latest">
+        <img src="https://img.shields.io/github/v/release/zxc155226522/QuickView?style=flat-square&label=latest&color=2ea44f&logo=rocket" alt="Latest Release">
     </a>
     <a href="#">
          <img src="https://img.shields.io/badge/arch-ARM64%20%7C%20x64-darkred?style=flat-square&logo=cpu" alt="Architecture Support">
@@ -35,11 +37,11 @@
 </p>
 
 <h3>
-    <a href="https://github.com/justnullname/QuickView/releases/latest">📥 下载最新版</a>
+    <a href="https://github.com/zxc155226522/QuickView/releases/latest">📥 下载最新版</a>
     <span> • </span>
-    <a href="https://github.com/justnullname/QuickView/tree/main/ScreenShot">📸 截图预览</a>
+    <a href="https://github.com/zxc155226522/QuickView/tree/main/ScreenShot">📸 截图预览</a>
     <span> • </span>
-    <a href="https://github.com/justnullname/QuickView/issues">🐛 报告 Bug</a>
+    <a href="https://github.com/zxc155226522/QuickView/issues">🐛 报告 Bug</a>
 </h3>
 
 </div>

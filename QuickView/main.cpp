@@ -177,7 +177,7 @@ void SyncDCompState(HWND hwnd, float winW, float winH, bool animate);
 
 
 static const wchar_t* g_szClassName = L"QuickViewClass";
-static const wchar_t* g_szWindowTitle = L"QuickView";
+static const wchar_t* g_szWindowTitle = L"QuickView-Z";
 
 bool g_wheelPanModeActive = false;
 
@@ -6955,7 +6955,7 @@ if (i + 1 < argc) outPath = argv[++i];
 }
 }
 if (inPath.empty() || outPath.empty()) {
-fwprintf(stderr, L"Usage: QuickView.exe --export-svg <input.cdr> <output.svg>\n");
+fwprintf(stderr, L"Usage: QuickView-Z.exe --export-svg <input.cdr> <output.svg>\n");
 return 2;
 }
 HRESULT hr = QuickView::ExportToSvg(inPath.c_str(), outPath.c_str());
@@ -6995,7 +6995,7 @@ static int RunExportPng(int argc, wchar_t** argv) {
     }
   }
   if (inPath.empty() || outPath.empty()) {
-    fwprintf(stderr, L"Usage: QuickView.exe --export-png <input> <output.png> [maxDim] [--long-side N]\n");
+    fwprintf(stderr, L"Usage: QuickView-Z.exe --export-png <input> <output.png> [maxDim] [--long-side N]\n");
     return 2;
   }
   HRESULT hr = QuickView::ExportToPng(inPath.c_str(), outPath.c_str(), maxDim, true, true, longSide);

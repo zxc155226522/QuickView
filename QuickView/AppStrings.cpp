@@ -576,7 +576,7 @@ const wchar_t *Settings_Option_SlideshowNormal = nullptr;
 const wchar_t *Settings_Option_SlideshowSpotlight = nullptr;
 
 // --- Static Constants ---
-const wchar_t *Settings_Text_Copyright = L"Copyright \u00A9 2025-%s Vivor Loong (Github@justnullname)";
+const wchar_t *Settings_Text_Copyright = L"Copyright \u00A9 2025-%s QuickView-Z (Modified from QuickView by Vivor Loong / GitHub@justnullname)";
 const wchar_t *Settings_Text_License = L"Licensed under GNU GPL v3.0";
 
 // ----------------------------------------------------------------

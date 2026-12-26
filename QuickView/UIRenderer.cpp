@@ -2029,7 +2029,7 @@ void UIRenderer::DrawTitleBar(ID2D1DeviceContext* dc, HWND hwnd) {
     const float textLeft = 12.0f * s;
     const float textRight = (std::max)(textLeft, (float)m_width - controlsW - 8.0f * s);
     if (m_titleBarFormat && textRight > textLeft) {
-        std::wstring title = L"QuickView";
+        std::wstring title = L"QuickView-Z";
         if (!g_imagePath.empty()) {
             const std::wstring fileName = g_imagePath.substr(g_imagePath.find_last_of(L"\\/") + 1);
             if (m_animState.IsAnimated) {
@@ -2075,7 +2075,7 @@ void UIRenderer::DrawTitleBar(ID2D1DeviceContext* dc, HWND hwnd) {
                 }
                 title = buf;
             }
-            if (title.empty()) title = L"QuickView";
+            if (title.empty()) title = L"QuickView-Z";
         }
         title = MakeEndEllipsis(textRight - textLeft, title, m_titleBarFormat.Get());
         dc->DrawText(
@@ -6002,8 +6002,8 @@ void UIRenderer::DrawWelcomeScreen(ID2D1DeviceContext *dc) {
   // 5. Draw App Icon (Rendered via high-fidelity native D2D vectors)
   QuickView::UI::GeekIconRenderer::DrawLogo(dc, iconRect);
 
-  // 6. Draw Title "QuickView"
-  const wchar_t *title = L"QuickView";
+  // 6. Draw Title "QuickView-Z"
+  const wchar_t *title = L"QuickView-Z";
   float titleY = iconY + iconSize + 15.0f * m_uiScale;
   float titleH = 32.0f * m_uiScale;
   D2D1_RECT_F titleRect =
@@ -6015,7 +6015,7 @@ void UIRenderer::DrawWelcomeScreen(ID2D1DeviceContext *dc) {
                                  : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f);
     ComPtr<ID2D1SolidColorBrush> textBrush;
     dc->CreateSolidColorBrush(textColor, &textBrush);
-    dc->DrawText(title, 9, m_welcomeTitleFormat.Get(), titleRect,
+    dc->DrawText(title, (UINT32)wcslen(title), m_welcomeTitleFormat.Get(), titleRect,
                  textBrush.Get());
   }
 

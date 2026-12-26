@@ -4,7 +4,9 @@
 
 <br><br>
 
-# ⚡ QuickView
+# ⚡ QuickView-Z
+
+> **Open-source fork** based on [justnullname/QuickView](https://github.com/justnullname/QuickView) by Vivor Loong, licensed under GNU GPL v3.0.
 
 ### The High-Performance Image Viewer for Windows.
 **Built for Speed. Engineered for Geeks.**
@@ -29,8 +31,8 @@
     <a href="#">
         <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20(x64)-0078D6.svg?style=flat-square&logo=windows" alt="Platform">
     </a>
-    <a href="https://github.com/justnullname/QuickView/releases/latest">
-        <img src="https://img.shields.io/github/v/release/justnullname/QuickView?style=flat-square&label=latest&color=2ea44f&logo=rocket" alt="Latest Release">
+    <a href="https://github.com/zxc155226522/QuickView/releases/latest">
+        <img src="https://img.shields.io/github/v/release/zxc155226522/QuickView?style=flat-square&label=latest&color=2ea44f&logo=rocket" alt="Latest Release">
     </a>
     <a href="#">
          <img src="https://img.shields.io/badge/arch-ARM64%20%7C%20x64-darkred?style=flat-square&logo=cpu" alt="Architecture Support">
@@ -41,11 +43,11 @@
 </p>
 
 <h3>
-    <a href="https://github.com/justnullname/QuickView/releases/latest">📥 Download Latest Release</a>
+    <a href="https://github.com/zxc155226522/QuickView/releases/latest">📥 Download Latest Release</a>
     <span> • </span>
-    <a href="https://github.com/justnullname/QuickView/tree/main/ScreenShot">📸 Screenshots</a>
+    <a href="https://github.com/zxc155226522/QuickView/tree/main/ScreenShot">📸 Screenshots</a>
     <span> • </span>
-    <a href="https://github.com/justnullname/QuickView/issues">🐛 Report Bug</a>
+    <a href="https://github.com/zxc155226522/QuickView/issues">🐛 Report Bug</a>
 </h3>
 
 </div>

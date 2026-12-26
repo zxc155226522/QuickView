@@ -1,4 +1,4 @@
-LIBRARY QuickViewThumbnailProvider
+LIBRARY QuickView-ZThumbnailProvider
 EXPORTS
     DllGetClassObject   PRIVATE
     DllCanUnloadNow     PRIVATE

@@ -636,17 +636,17 @@ bool SettingsOverlay::RegisterAssociations() {
 
         std::wstring owlPath = L"Software\\Classes\\" + extStr + L"\\OpenWithList";
         if (RegCreateKeyExW(HKEY_CURRENT_USER, owlPath.c_str(), 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS) {
-            RegSetValueExW(hKey, L"QuickView.exe", 0, REG_SZ, (const BYTE*)L"", sizeof(wchar_t));
+            RegSetValueExW(hKey, L"QuickView-Z.exe", 0, REG_SZ, (const BYTE*)L"", sizeof(wchar_t));
             RegCloseKey(hKey);
         }
     }
     
     // 5. Register in Applications
-    SafeRegSetString(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\QuickView.exe", L"FriendlyAppName", L"QuickView");
+    SafeRegSetString(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\QuickView-Z.exe", L"FriendlyAppName", L"QuickView-Z");
     
     // 5b. Register SupportedTypes
     if (RegCreateKeyExW(HKEY_CURRENT_USER, 
-        L"Software\\Classes\\Applications\\QuickView.exe\\SupportedTypes",
+        L"Software\\Classes\\Applications\\QuickView-Z.exe\\SupportedTypes",
         0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS) {
         
         for (const auto& extStr : selectedExts) {
@@ -660,11 +660,11 @@ bool SettingsOverlay::RegisterAssociations() {
     }
 
     std::wstring applicationsCmd = L"\"" + exePathStr + L"\" \"%1\"";
-    SafeRegSetString(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\QuickView.exe\\shell\\open\\command", NULL, applicationsCmd);
+    SafeRegSetString(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\QuickView-Z.exe\\shell\\open\\command", NULL, applicationsCmd);
     
     // 6. Register Capabilities
-    SafeRegSetString(HKEY_CURRENT_USER, L"Software\\QuickView\\Capabilities", L"ApplicationDescription", L"QuickView Image Viewer");
-    SafeRegSetString(HKEY_CURRENT_USER, L"Software\\QuickView\\Capabilities", L"ApplicationName", L"QuickView");
+    SafeRegSetString(HKEY_CURRENT_USER, L"Software\\QuickView\\Capabilities", L"ApplicationDescription", L"QuickView-Z Image Viewer");
+    SafeRegSetString(HKEY_CURRENT_USER, L"Software\\QuickView\\Capabilities", L"ApplicationName", L"QuickView-Z");
     
     std::wstring capKey = L"Software\\QuickView\\Capabilities\\FileAssociations";
     if (RegCreateKeyExW(HKEY_CURRENT_USER, capKey.c_str(), 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS) {
@@ -716,7 +716,7 @@ bool SettingsOverlay::RegisterAssociations() {
         size_t lastSlash = dllDir.find_last_of(L"\\/");
         if (lastSlash != std::wstring::npos)
             dllDir = dllDir.substr(0, lastSlash);
-        std::wstring dllPath = dllDir + L"\\QuickViewThumbnailProvider.dll";
+        std::wstring dllPath = dllDir + L"\\QuickView-ZThumbnailProvider.dll";
 
         // Check if DLL exists before registering
         if (GetFileAttributesW(dllPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -725,7 +725,7 @@ bool SettingsOverlay::RegisterAssociations() {
 
             // CLSID registration
             std::wstring clsidKey = L"Software\\Classes\\CLSID\\" + std::wstring(clsid);
-            SafeRegSetString(HKEY_CURRENT_USER, clsidKey.c_str(), NULL, L"QuickView Thumbnail Provider");
+            SafeRegSetString(HKEY_CURRENT_USER, clsidKey.c_str(), NULL, L"QuickView-Z Thumbnail Provider");
             std::wstring inprocKey = clsidKey + L"\\InprocServer32";
             SafeRegSetString(HKEY_CURRENT_USER, inprocKey.c_str(), NULL, dllPath);
             SafeRegSetString(HKEY_CURRENT_USER, inprocKey.c_str(), L"ThreadingModel", L"Apartment");
@@ -785,7 +785,7 @@ bool SettingsOverlay::RegisterAssociations() {
             // ------------------------------------------------------------------
             const wchar_t* iconClsid = L"{DAA561A2-0EEA-478F-9C2E-DBC41B59056B}";
             std::wstring iconClsidKey = L"Software\\Classes\\CLSID\\" + std::wstring(iconClsid);
-            SafeRegSetString(HKEY_CURRENT_USER, iconClsidKey.c_str(), NULL, L"QuickView Icon Provider");
+            SafeRegSetString(HKEY_CURRENT_USER, iconClsidKey.c_str(), NULL, L"QuickView-Z Icon Provider");
             std::wstring iconInprocKey = iconClsidKey + L"\\InprocServer32";
             SafeRegSetString(HKEY_CURRENT_USER, iconInprocKey.c_str(), NULL, dllPath);
             SafeRegSetString(HKEY_CURRENT_USER, iconInprocKey.c_str(), L"ThreadingModel", L"Apartment");
@@ -834,6 +834,7 @@ static void UnregisterAssociationsImpl(bool notifyShell) {
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\QuickView.Vector");
     
     // Delete Applications entry
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\QuickView-Z.exe");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\QuickView.exe");
 
     // Clear Golden Path persistence to avoid false skips if user re-installs later
@@ -862,6 +863,7 @@ static void UnregisterAssociationsImpl(bool notifyShell) {
         // Remove from OpenWithList
         std::wstring owlPath = L"Software\\Classes\\" + extStr + L"\\OpenWithList";
         if (RegOpenKeyExW(HKEY_CURRENT_USER, owlPath.c_str(), 0, KEY_WRITE, &hKey) == ERROR_SUCCESS) {
+            RegDeleteValueW(hKey, L"QuickView-Z.exe");
             RegDeleteValueW(hKey, L"QuickView.exe");
             RegCloseKey(hKey);
         }
@@ -928,7 +930,7 @@ bool SettingsOverlay::IsRegistrationNeeded() {
     std::wstring regPath = ReadRegisteredExePath();
     // Check if SupportedTypes exists. If not, we need to register.
     HKEY hKeyTest;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\QuickView.exe\\SupportedTypes", 0, KEY_READ, &hKeyTest) != ERROR_SUCCESS) {
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\QuickView-Z.exe\\SupportedTypes", 0, KEY_READ, &hKeyTest) != ERROR_SUCCESS) {
         return true;
     }
     RegCloseKey(hKeyTest);
@@ -2883,7 +2885,7 @@ void SettingsOverlay::BuildMenu() {
     
     // 1. Header (Logo + Name + Version)
     // We pass Version string in disabledText to keep it accessible
-    SettingsItem itemHeader = { L"QuickView", OptionType::AboutHeader };
+    SettingsItem itemHeader = { L"QuickView-Z", OptionType::AboutHeader };
     // Use __DATE__ for dynamic build date (Simple conversion)
     auto GetBuildDate = []() -> std::wstring {
         std::string s = __DATE__; // "Mmm dd yyyy" e.g., "Mar 10 2026" or "Mar  5 2026"
@@ -2990,7 +2992,7 @@ void SettingsOverlay::BuildMenu() {
     wchar_t footerBuf[256];
     swprintf_s(footerBuf, AppStrings::Settings_Text_Copyright, buildYear.c_str());
     
-    std::wstring copyrightStr = std::wstring(footerBuf) + L"\n" + AppStrings::Settings_Text_License;
+    std::wstring copyrightStr = std::wstring(footerBuf) + L"\n" + AppStrings::Settings_Text_License + L"  |  二次修改开源版本 (Fork of justnullname/QuickView)";
     SettingsItem itemCopy = { copyrightStr, OptionType::CopyrightLabel };
     tabAbout.items.push_back(itemCopy);
 
@@ -3373,7 +3375,7 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
                 const float s = m_uiScale;
                 float iconSize = 64.0f * s; 
                 float paddingX = 16.0f * s;
-                float titleW = 120.0f * s; // Approx width for "QuickView"
+                float titleW = 145.0f * s; // Approx width for "QuickView-Z"
                 float centerBaseW = iconSize + paddingX + titleW;
                 
                 // Calculate Start X so that (Icon + Title) is centered
@@ -4960,7 +4962,7 @@ SettingsAction SettingsOverlay::OnLButtonDown(float x, float y) {
                  return SettingsAction::RepaintStatic;
              }
              else if (x >= l.btnStar.left && x <= l.btnStar.right && y >= l.btnStar.top && y <= l.btnStar.bottom) {
-                 ShellExecuteW(NULL, L"open", L"https://github.com/justnullname/QuickView", NULL, NULL, SW_SHOWNORMAL);
+                 ShellExecuteW(NULL, L"open", L"https://github.com/zxc155226522/QuickView", NULL, NULL, SW_SHOWNORMAL);
                  return SettingsAction::RepaintStatic;
              }
              else if (x >= l.btnClose.left && x <= l.btnClose.right && y >= l.btnClose.top && y <= l.btnClose.bottom) {
@@ -5258,10 +5260,10 @@ SettingsAction SettingsOverlay::OnLButtonDown(float x, float y) {
         if (m_pHoverItem->type == OptionType::AboutLinks) {
              LinkRects r = GetLinkButtonRects(m_pHoverItem->rect, m_uiScale);
              if (x >= r.github.left && x <= r.github.right && y >= r.github.top && y <= r.github.bottom) {
-                 ShellExecuteW(NULL, L"open", L"https://github.com/justnullname/QuickView", NULL, NULL, SW_SHOWNORMAL);
+                 ShellExecuteW(NULL, L"open", L"https://github.com/zxc155226522/QuickView", NULL, NULL, SW_SHOWNORMAL);
              }
              else if (x >= r.issues.left && x <= r.issues.right && y >= r.issues.top && y <= r.issues.bottom) {
-                 ShellExecuteW(NULL, L"open", L"https://github.com/justnullname/QuickView/issues", NULL, NULL, SW_SHOWNORMAL);
+                 ShellExecuteW(NULL, L"open", L"https://github.com/zxc155226522/QuickView/issues", NULL, NULL, SW_SHOWNORMAL);
              }
              else if (x >= r.keys.left && x <= r.keys.right && y >= r.keys.top && y <= r.keys.bottom) {
                  // Trigger Handoff to Main Window logic
