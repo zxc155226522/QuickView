@@ -1397,12 +1397,8 @@ void ImageEngine::FastLane::QueueWorker() {
           }
         }
 
-        const bool prevPopulateCdrCache = m_loader->m_bPopulateCdrCache;
-        if (isCdrFile && !isCurrentNavTarget) {
-            m_loader->m_bPopulateCdrCache = false;
-        }
+        CImageLoader::ScopedSkipCdrCache skipCdrCacheGuard(isCdrFile && !isCurrentNavTarget);
         HRESULT hr = m_loader->LoadToFrame(cmd.path.c_str(), &rawFrame, &arena, targetW, targetH, &loaderName, {}, &decodeMeta, true, false, cmd.targetHdrHeadroomStops);
-        m_loader->m_bPopulateCdrCache = prevPopulateCdrCache;
             
             int decodeMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - start).count();
 
@@ -1541,7 +1537,10 @@ void ImageEngine::FastLane::QueueWorker() {
                 else QV_LOG("FastLane_Output", TraceLoggingString("PreviewReady", "Action"), TraceLoggingInt32(targetW, "TargetW"), TraceLoggingInt32(rawFrame.width, "RawW"));
                 
                 // [v3.1] If Fast Pass produced clear image, cancel Heavy Lane
-                if (isClear) {
+                // [CRITICAL FIX] ONLY cancel HeavyLane if FastLane decoded the CURRENT target image!
+                // Background prefetch jobs on FastLane MUST NEVER kill an active HeavyLane decode
+                // of the user's current large CDR / TIF / PSD.
+                if (isClear && cmd.id == m_parent->GetCurrentImageId(cmd.targetSlot)) {
                     m_parent->CancelHeavy();
                 }
             } else {
@@ -1737,6 +1736,10 @@ void ImageEngine::ScheduleJob(int index, QuickView::Priority pri) {
     }
     
     if (info.type == CImageLoader::ImageType::TypeA_Sprint) {
+        // Do not contend with an active HeavyLane decode of the current large image.
+        if (pri != QuickView::Priority::Critical && m_heavyPool && !m_heavyPool->IsIdle()) {
+            return;
+        }
         // Small image: push to FastLane
         {
             std::lock_guard lock(m_pendingMutex);

@@ -780,6 +780,23 @@ private:
   // caching.
   bool m_bPopulateCdrCache = true;
 
+  // Thread-local guard so background prefetch threads can suppress touching the
+  // active document's global CDR page cache without racing on m_bPopulateCdrCache.
+  struct ScopedSkipCdrCache {
+    bool prev;
+    explicit ScopedSkipCdrCache(bool skip = true) : prev(GetThreadSkipCdrCache()) {
+      if (skip) SetThreadSkipCdrCache(true);
+    }
+    ~ScopedSkipCdrCache() { SetThreadSkipCdrCache(prev); }
+    ScopedSkipCdrCache(const ScopedSkipCdrCache&) = delete;
+    ScopedSkipCdrCache& operator=(const ScopedSkipCdrCache&) = delete;
+  };
+  bool ShouldPopulateCdrCache() const noexcept {
+    return m_bPopulateCdrCache && !GetThreadSkipCdrCache();
+  }
+  static bool GetThreadSkipCdrCache() noexcept;
+  static void SetThreadSkipCdrCache(bool skip) noexcept;
+
 private:
   // [大文件防卡死] PeekHeader 结果缓存：一次导航中 PeekHeader 会被 UI 线程
   // 多次调用（Titan 判定×2、占位链、DispatchImageLoad、FastLane worker），

@@ -1273,6 +1273,7 @@ void HeavyLanePool::PerformDecode(int workerId, const JobInfo& job, std::stop_to
               // main viewport shows the image immediately while full/base decoding runs.
               const bool isCurrentTarget =
                   (job.imageId == m_parent->GetCurrentImageId(job.targetSlot));
+              CImageLoader::ScopedSkipCdrCache skipCdrCacheGuard(!isCurrentTarget);
               if (isCurrentTarget && !cancelPred()) {
                   const auto ext = QuickView::ExtensionOf(job.path);
                   const bool isCdrOrCmx = QuickView::ExtEqualsIgnoreCase(ext, L".cdr") ||
@@ -1973,6 +1974,7 @@ tile_decode_done: ; // [P14] Jump target for fast path (skip legacy TJ decode)
                     safeFrame->formatDetails = rawFrame.formatDetails; // 主视图据此选 D2D 矢量/MuPDF 通道
                     safeFrame->width = rawFrame.width;
                     safeFrame->height = rawFrame.height;
+                    safeFrame->pageCount = rawFrame.pageCount;
                     safeFrame->svg = std::make_unique<QuickView::RawImageFrame::SvgData>(*rawFrame.svg);
                 } else {
                     bufferSize = rawFrame.GetBufferSize();

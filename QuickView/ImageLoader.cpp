@@ -14508,21 +14508,34 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
       memcmp(filePtr, "RIFF", 4) == 0 &&
       memcmp(filePtr + 8, "CMX1", 4) == 0;
   const bool isThumbnailTarget = (targetWidth > 0 || targetHeight > 0);
+  const bool populateCdrCache = ShouldPopulateCdrCache();
   const uint32_t craftLongPx =
       isThumbnailTarget
           ? static_cast<uint32_t>((std::max)(targetWidth, targetHeight))
           : 2048u;
   if (!isCmxExt && !isCmxMagic) {
     HRESULT craftHr = E_FAIL;
-    if (TryLoadCdrWithCdrCraft(filePtr, fileSize, m_bPopulateCdrCache, outFrame,
+    if (TryLoadCdrWithCdrCraft(filePtr, fileSize, populateCdrCache, outFrame,
                                pLoaderName, pMetadata, checkCancel, &craftHr,
                                craftLongPx, !isThumbnailTarget)) {
       return craftHr;
     }
   }
 
+  // librevenge::RVNGStringStream takes an unsigned 32-bit length; guard >4GB files.
+  if (fileSize > static_cast<size_t>(UINT_MAX)) {
+    if (populateCdrCache)
+      ClearCdrPageCache();
+    if (EmitCdrEmbeddedPreviewFrame(filePtr, fileSize, !isCmxExt && !isCmxMagic,
+                                    outFrame, pLoaderName, pMetadata, 1))
+      return S_OK;
+    if (pMetadata)
+      pMetadata->Format = L"CDR (File Too Large for libcdr)";
+    return E_FAIL;
+  }
+
   librevenge::RVNGStringStream input(filePtr,
-                                     (unsigned)fileSize);
+                                     static_cast<unsigned>(fileSize));
 
   // Check format support (fallback to libcdr)
   bool isCdr = libcdr::CDRDocument::isSupported(&input);
@@ -14532,8 +14545,8 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
     if (!isCmx) {
       // [Fix] 与解析失败分支一致：容器里若还有 CorelDRAW 内嵌预览就直接
       // 成帧返回，让加载态总能收场（损坏 root.dat/未支持版本都走这里）。
-      if (m_bPopulateCdrCache)
-        g_cdrPageCache.clear();
+      if (populateCdrCache)
+        ClearCdrPageCache();
       if (EmitCdrEmbeddedPreviewFrame(filePtr, fileSize, isCdr, outFrame,
                                       pLoaderName, pMetadata, 1))
         return S_OK;
@@ -14574,8 +14587,8 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
     // 容器里若有 CorelDRAW 自己渲染的内嵌预览，直接成帧返回，让加载态
     // 总能收场；真没有预览才报错。
     // 同时清掉可能残留的上一文件页缓存，防止翻页串页。
-    if (m_bPopulateCdrCache)
-      g_cdrPageCache.clear();
+    if (populateCdrCache)
+      ClearCdrPageCache();
     if (EmitCdrEmbeddedPreviewFrame(filePtr, fileSize, isCdr, outFrame,
                                     pLoaderName, pMetadata, 1))
       return S_OK;
@@ -14613,7 +14626,7 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
   }
 
   CdrPageData firstPageDataLocal;
-  if (m_bPopulateCdrCache) {
+  if (populateCdrCache) {
     std::lock_guard<std::mutex> cacheLock(g_cdrPageCacheMutex);
     g_cdrPageCache = std::move(processedPages);
   } else if (!processedPages.empty()) {
@@ -14622,12 +14635,12 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
 
   // Use first page for the output frame
   CdrPageData firstPageCopy;
-  if (m_bPopulateCdrCache) {
+  if (populateCdrCache) {
     std::lock_guard<std::mutex> cacheLock(g_cdrPageCacheMutex);
     firstPageCopy = g_cdrPageCache[0];
   }
   const CdrPageData& firstPage =
-      (m_bPopulateCdrCache ? firstPageCopy : firstPageDataLocal);
+      (populateCdrCache ? firstPageCopy : firstPageDataLocal);
   float svgW = firstPage.viewBoxW;
   float svgH = firstPage.viewBoxH;
   float svgVbX = firstPage.viewBoxX;
@@ -14682,16 +14695,16 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
       // selecting/deduplicating <image> tags: it drops page vectors/text and can
       // alter placement geometry. Prefer CorelDRAW's complete page preview.
       const uint32_t collapsedPageCount = static_cast<uint32_t>(
-          m_bPopulateCdrCache ? g_cdrPageCache.size() : svgPages.size());
-      if (m_bPopulateCdrCache && collapsedPageCount == 1 &&
+          populateCdrCache ? g_cdrPageCache.size() : svgPages.size());
+      if (populateCdrCache && collapsedPageCount == 1 &&
           EmitCdrEmbeddedPreviewFrame(filePtr, fileSize, isCdr, outFrame,
                                       pLoaderName, pMetadata, collapsedPageCount)) {
-        if (m_bPopulateCdrCache) g_cdrPageCache.clear();
+        if (populateCdrCache) ClearCdrPageCache();
         QV_CDR_TIME("X7 collapsed: embedded preview pages=%u\n",
                     collapsedPageCount);
         return S_OK;
       }
-      if (m_bPopulateCdrCache) {
+      if (populateCdrCache) {
         bitmapsOnly = !g_cdrPageCache.empty() &&
                       SynthCdrBitmapsOnlyPage(g_cdrPageCache[0]);
         for (size_t k = 1; k < g_cdrPageCache.size(); ++k)
@@ -14747,8 +14760,8 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
                 pMetadata->Width = (UINT)td.width;
                 pMetadata->Height = (UINT)td.height;
                 pMetadata->pageCount = static_cast<uint32_t>(
-                    m_bPopulateCdrCache ? g_cdrPageCache.size()
-                                        : svgPages.size());
+                    populateCdrCache ? g_cdrPageCache.size()
+                                     : svgPages.size());
                 outFrame->pageCount = pMetadata->pageCount;
               }
               return S_OK;
@@ -14821,7 +14834,7 @@ HRESULT CImageLoader::LoadCDR(LPCWSTR filePath,
     pMetadata->Width = (UINT)svgW;
     pMetadata->Height = (UINT)svgH;
     pMetadata->pageCount = static_cast<uint32_t>(
-        m_bPopulateCdrCache ? g_cdrPageCache.size() : svgPages.size());
+        populateCdrCache ? g_cdrPageCache.size() : svgPages.size());
     outFrame->pageCount = pMetadata->pageCount;
   }
 
@@ -14911,6 +14924,18 @@ HRESULT CImageLoader::LoadPsdEmbeddedPreviewFrame(
 
 bool CImageLoader::CanDecodePsdRegionNatively(const uint8_t *data, size_t size) {
   return QuickView::Codec::PsdComposite::CanNativeRegion(data, size);
+}
+
+namespace {
+thread_local bool g_tlsSkipCdrCache = false;
+}
+
+bool CImageLoader::GetThreadSkipCdrCache() noexcept {
+  return g_tlsSkipCdrCache;
+}
+
+void CImageLoader::SetThreadSkipCdrCache(bool skip) noexcept {
+  g_tlsSkipCdrCache = skip;
 }
 
 // [CDR/CMX Page Switch] Output a cached SVG page as SVG_XML frame.
@@ -18397,7 +18422,7 @@ HRESULT CImageLoader::LoadToFrame(
     // ========================================================================
     if (QuickView::ExtEqualsIgnoreCase(ext, L".eps")) {
       HRESULT epsHr = E_FAIL;
-      if (TryLoadEpsWithCdrCraft(filePath, m_bPopulateCdrCache, outFrame,
+      if (TryLoadEpsWithCdrCraft(filePath, ShouldPopulateCdrCache(), outFrame,
                                  pLoaderName, pMetadata, checkCancel, &epsHr,
                                  false)) {
         return epsHr;
@@ -18418,7 +18443,7 @@ HRESULT CImageLoader::LoadToFrame(
         // Fallback for legacy PostScript-based .ai files that PDFium cannot open.
         if (isAi) {
           HRESULT aiHr = E_FAIL;
-          if (TryLoadEpsWithCdrCraft(filePath, m_bPopulateCdrCache, outFrame,
+          if (TryLoadEpsWithCdrCraft(filePath, ShouldPopulateCdrCache(), outFrame,
                                      pLoaderName, pMetadata, checkCancel,
                                      &aiHr, true)) {
             return aiHr;
