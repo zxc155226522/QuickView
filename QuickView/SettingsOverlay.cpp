@@ -494,61 +494,79 @@ static void NotifyAssocChangedIfEnabled() {
     }
 }
 
-static bool IsExplorerRunning() {
+static bool IsExplorerShellReady() {
+    return FindWindowW(L"Shell_TrayWnd", nullptr) != nullptr;
+}
+
+static std::vector<HANDLE> OpenExplorerProcesses(DWORD access) {
+    std::vector<HANDLE> handles;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
+    if (snap == INVALID_HANDLE_VALUE) return handles;
     PROCESSENTRY32W pe = {};
     pe.dwSize = sizeof(pe);
-    bool found = false;
     if (Process32FirstW(snap, &pe)) {
         do {
             if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0) {
-                found = true;
-                break;
+                HANDLE hProc = OpenProcess(access, FALSE, pe.th32ProcessID);
+                if (hProc) handles.push_back(hProc);
             }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
-    return found;
+    return handles;
 }
 
-static void RestartWindowsExplorer() {
-    std::vector<HANDLE> handles;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap != INVALID_HANDLE_VALUE) {
-        PROCESSENTRY32W pe = {};
-        pe.dwSize = sizeof(pe);
-        if (Process32FirstW(snap, &pe)) {
-            do {
-                if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0) {
-                    HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
-                    if (hProc) {
-                        TerminateProcess(hProc, 1);
-                        handles.push_back(hProc);
-                    }
-                }
-            } while (Process32NextW(snap, &pe));
-        }
-        CloseHandle(snap);
+static bool RestartWindowsExplorer() {
+    // 1. 优先发送 Windows 标准退出消息 (WM_USER + 436) 请求优雅关闭
+    std::vector<HANDLE> handles = OpenExplorerProcesses(PROCESS_TERMINATE | SYNCHRONIZE);
+    HWND hTray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (hTray) {
+        PostMessageW(hTray, WM_USER + 436, 0, 0);
     }
+
+    // 2. 等待旧进程自然退出（最多 3 秒）；若仍残留再强制结束
     if (!handles.empty()) {
-        WaitForMultipleObjects((DWORD)handles.size(), handles.data(), TRUE, 1500);
+        DWORD waitRes = WaitForMultipleObjects((DWORD)handles.size(), handles.data(), TRUE, 3000);
+        if (waitRes == WAIT_TIMEOUT) {
+            for (HANDLE h : handles) {
+                TerminateProcess(h, 1);
+            }
+            WaitForMultipleObjects((DWORD)handles.size(), handles.data(), TRUE, 2000);
+        }
         for (HANDLE h : handles) CloseHandle(h);
     }
-    Sleep(300);
-    if (!IsExplorerRunning()) {
-        wchar_t winDir[MAX_PATH] = {};
-        if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
-            std::wstring explorerPath = std::wstring(winDir) + L"\\explorer.exe";
-            STARTUPINFOW si = {};
-            si.cb = sizeof(si);
-            PROCESS_INFORMATION pi = {};
-            if (CreateProcessW(explorerPath.c_str(), nullptr, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
-            }
+
+    // 3. 给系统 shell 留短暂释放窗口期
+    Sleep(500);
+
+    // 4. 若任务栏尚未自动恢复，则通过 ShellExecuteW 启动 explorer.exe 并轮询校验（最多重试 1 次）
+    wchar_t winDir[MAX_PATH] = {};
+    if (GetWindowsDirectoryW(winDir, MAX_PATH) == 0) {
+        return false;
+    }
+    std::wstring explorerPath = std::wstring(winDir) + L"\\explorer.exe";
+
+    auto WaitForShell = [](DWORD timeoutMs) -> bool {
+        DWORD elapsed = 0;
+        while (elapsed < timeoutMs) {
+            if (IsExplorerShellReady()) return true;
+            Sleep(250);
+            elapsed += 250;
+        }
+        return IsExplorerShellReady();
+    };
+
+    if (IsExplorerShellReady()) {
+        return true;
+    }
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ShellExecuteW(nullptr, L"open", explorerPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (WaitForShell(attempt == 0 ? 5000 : 3000)) {
+            return true;
         }
     }
+    return IsExplorerShellReady();
 }
 
 void SettingsOverlay::ReassertDefaultTakeover() {
@@ -2759,8 +2777,12 @@ void SettingsOverlay::BuildMenu() {
     itemRestartExplorer.buttonText = L"重启资源管理器";
     itemRestartExplorer.buttonActivatedText = L"已重启";
     itemRestartExplorer.tooltipText = L"立即重启 Windows 资源管理器 (explorer.exe)，使文件关联、图标或缩略图角标更改立即生效。";
-    itemRestartExplorer.onChange = []([[maybe_unused]] SettingsOverlay* overlay, [[maybe_unused]] SettingsItem* item) {
-        RestartWindowsExplorer();
+    itemRestartExplorer.onChange = [](SettingsOverlay* overlay, SettingsItem* item) {
+        bool ok = RestartWindowsExplorer();
+        if (item) {
+            item->statusText = ok ? L"已重启" : L"重启失败";
+        }
+        if (overlay && overlay->m_hwnd) InvalidateRect(overlay->m_hwnd, nullptr, FALSE);
     };
     tabAdvanced.items.push_back(itemRestartExplorer);
 

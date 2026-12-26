@@ -88,12 +88,30 @@ foreach ($ext in $exts) {
 }
 Write-Host ("Registered IconHandler .ext ShellEx for " + $okI + " extensions")
 
-# --- Clear thumbnail cache + restart Explorer (only if it was running) ---
+# --- Clear thumbnail cache + reliably restart Explorer ---
+Add-Type -Namespace QvShell -Name Win32 -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto)]
+public static extern System.IntPtr FindWindow(string lpClassName, string lpWindowName);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool PostMessage(System.IntPtr hWnd, uint Msg, System.IntPtr wParam, System.IntPtr lParam);
+"@ -ErrorAction SilentlyContinue
+
 $wasRunning = Get-Process -Name explorer -ErrorAction SilentlyContinue
 if ($wasRunning) {
-    Write-Host "Stopping Explorer to release thumbnail cache..."
-    taskkill /f /im explorer.exe | Out-Null
-    Start-Sleep -Seconds 2
+    Write-Host "Stopping Explorer gracefully..."
+    $tray = [QvShell.Win32]::FindWindow("Shell_TrayWnd", $null)
+    if ($tray -ne [IntPtr]::Zero) {
+        [void][QvShell.Win32]::PostMessage($tray, 0x05B4, [IntPtr]::Zero, [IntPtr]::Zero)
+    }
+    $deadline = (Get-Date).AddSeconds(3)
+    while ((Get-Process -Name explorer -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (Get-Process -Name explorer -ErrorAction SilentlyContinue) {
+        Write-Host "Explorer did not exit gracefully; forcing termination..."
+        Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 800
+    }
 }
 $cacheDir = Join-Path $env:LOCALAPPDATA "Microsoft\Windows\Explorer"
 $removed = 0
@@ -103,8 +121,30 @@ Get-ChildItem -Path $cacheDir -Filter "thumbcache_*.db" -ErrorAction SilentlyCon
 }
 Write-Host ("Cleared " + $removed + " thumbnail cache db files")
 if ($wasRunning) {
-    Write-Host "Restarting Explorer..."
-    Start-Process explorer.exe
+    $explorerExe = Join-Path $env:WINDIR "explorer.exe"
+    $shellReady = $false
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        if ([QvShell.Win32]::FindWindow("Shell_TrayWnd", $null) -ne [IntPtr]::Zero) {
+            $shellReady = $true
+            break
+        }
+        Write-Host ("Starting Explorer (attempt " + $attempt + ")...")
+        Start-Process -FilePath $explorerExe
+        $waitEnd = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $waitEnd) {
+            if ([QvShell.Win32]::FindWindow("Shell_TrayWnd", $null) -ne [IntPtr]::Zero) {
+                $shellReady = $true
+                break
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if ($shellReady) { break }
+    }
+    if ($shellReady) {
+        Write-Host "Explorer taskbar verified ready."
+    } else {
+        Write-Host "WARNING: Explorer taskbar did not appear in time. Press Ctrl+Shift+Esc -> Run new task -> explorer.exe"
+    }
 }
 
 Write-Host "=== Done. Explorer will now show QuickView-Z badges for all formats. ==="
